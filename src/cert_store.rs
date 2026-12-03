@@ -7,7 +7,7 @@ use crate::cli::{
 use anyhow::{Context, Result, anyhow};
 use base64::Engine as _;
 use picky::key::PrivateKey;
-pub use psign_portable_core::cert_store::{
+pub use psign_signing::cert_store::{
     ENV_CERT_STORE, SigningIdentity, canonical_pkcs8_key_pem, ensure_key_matches_cert,
     normalize_sha1_hex, normalize_store_name, resolve_base_dir, resolve_signing_identity,
     validate_pkcs8_key_pem,
@@ -385,7 +385,7 @@ fn write_private_key_file(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 pub(crate) fn load_pfx_cert_and_key(bytes: &[u8], password: &str) -> Result<(Vec<u8>, String)> {
-    let parsed = psign_authenticode_trust::pkcs12::parse_pfx_identity(bytes, password)?;
+    let parsed = psign_signing::pkcs12::parse_pfx_identity(bytes, password)?;
     Ok((parsed.signer_cert_der, parsed.private_key_pem))
 }
 

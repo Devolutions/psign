@@ -1,7 +1,7 @@
 use assert_cmd::Command;
 use predicates::prelude::*;
-use psign_opc_sign::nuget;
-use psign_sip_digest::{pkcs7, verify_pe};
+use psign_core::nuget;
+use psign_core::{pkcs7, verify_pe};
 use rand::rngs::OsRng;
 use rsa::RsaPrivateKey;
 use rsa::pkcs1v15::SigningKey;

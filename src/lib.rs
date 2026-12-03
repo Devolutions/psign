@@ -3,7 +3,7 @@
 //! apply cleanly across the entire Win32 surface.
 //!
 //! The **`win`** module is **`cfg(windows)`** only; non-Windows builds expose CLI parsing (`cli`, `native_argv`,
-//! `response_argv`) and depend on **`psign-sip-digest`** for portable digest code.
+//! `response_argv`) and depend on **`psign-core`** and **`psign-signing`** for portable digest, trust, and signing code.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 pub mod artifact_signing_verify;
@@ -11,6 +11,7 @@ pub mod cert_store;
 pub mod cli;
 pub mod code;
 pub mod native_argv;
+pub mod portable_cli;
 pub mod portable_remove;
 pub mod portable_sign;
 pub mod rdp;
@@ -126,7 +127,7 @@ fn run_portable_args(args: &[std::ffi::OsString]) -> anyhow::Result<CommandOutpu
     std::thread::Builder::new()
         .name("psign-portable-cli".to_string())
         .stack_size(8 * 1024 * 1024)
-        .spawn(move || psign_digest_cli::run_from(argv))
+        .spawn(move || crate::portable_cli::run_from(argv))
         .map_err(|e| anyhow::anyhow!("spawn portable CLI runner: {e}"))?
         .join()
         .map_err(|_| anyhow::anyhow!("portable CLI runner panicked"))??;
@@ -302,7 +303,7 @@ fn portable_verify_explicit_trust_requested(args: &crate::cli::VerifyArgs) -> bo
 }
 
 fn portable_auto_trust_enabled() -> bool {
-    !psign_authenticode_trust::authroot_cache::is_auto_trust_disabled()
+    !psign_core::authroot_cache::is_auto_trust_disabled()
 }
 
 /// Trust command used when explicit trust inputs are given; also covers formats whose automatic
@@ -480,7 +481,7 @@ fn execute_portable_timestamp(args: &crate::cli::TimestampArgs) -> anyhow::Resul
     for path in &args.files {
         let image =
             std::fs::read(path).map_err(|e| anyhow::anyhow!("read {}: {e}", path.display()))?;
-        psign_sip_digest::verify_pe::pe_nth_pkcs7_signed_data_der(&image, 0).map_err(|e| {
+        psign_core::verify_pe::pe_nth_pkcs7_signed_data_der(&image, 0).map_err(|e| {
             anyhow::anyhow!(
                 "--mode portable timestamp supports only PE/WinMD files with a primary embedded Authenticode signature ({}): {e}",
                 path.display()

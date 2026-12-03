@@ -15,7 +15,7 @@
 //! Rust would duplicate the Office runtime — out of scope. This crate does not load **VBE7**; verification stays on
 //! **`WinVerifyTrust`**. See **`docs/windows-signing-components.md`**.
 
-pub use psign_sip_digest::{
+pub use psign_core::{
     cab_digest, catalog_digest, esd_digest, msi_digest, msix_digest, page_hashes, pe_digest,
     pe_embed, pkcs7, ps_script, timestamp, verify_pe, verify_script_digest_consistency, wsh_script,
 };

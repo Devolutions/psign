@@ -1,6 +1,6 @@
 use crate::cli::GlobalOpts;
 use anyhow::{Context, Result};
-use psign_sip_digest::cab_digest;
+use psign_core::cab_digest;
 use std::path::Path;
 
 pub fn post_sign_cab_digest_parity_check(target: &Path, global: &GlobalOpts) -> Result<()> {

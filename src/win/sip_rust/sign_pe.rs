@@ -1,8 +1,6 @@
 use crate::cli::GlobalOpts;
 use anyhow::{Context, Result};
-use psign_sip_digest::verify_pe::{
-    PeDigestConsistencyResult, verify_pe_authenticode_digest_consistency,
-};
+use psign_core::verify_pe::{PeDigestConsistencyResult, verify_pe_authenticode_digest_consistency};
 use std::path::Path;
 
 /// After OS signing, validate PKCS#7 indirect digest vs Rust PE Authenticode digest recomputation.

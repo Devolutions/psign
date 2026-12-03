@@ -19,7 +19,7 @@ pub fn remove_command(args: &RemoveArgs, global: &GlobalOpts) -> Result<CommandO
         let ext = extension_lower(path);
         let removed = if is_pe_winmd_extension(&ext) {
             remove_pe_signature(path)?
-        } else if psign_sip_digest::ps_script::extension_supported(&ext) {
+        } else if psign_core::ps_script::extension_supported(&ext) {
             remove_powershell_signature(path, &ext)?
         } else {
             return Err(anyhow!(
@@ -48,14 +48,12 @@ pub fn remove_command(args: &RemoveArgs, global: &GlobalOpts) -> Result<CommandO
 fn remove_pe_signature(path: &Path) -> Result<bool> {
     let bytes = std::fs::read(path).with_context(|| format!("read '{}'", path.display()))?;
     let (unsigned, removed_count) =
-        psign_sip_digest::pe_embed::pe_remove_authenticode_certificates(bytes).with_context(
-            || {
-                format!(
-                    "remove PE/WinMD Authenticode signature from '{}'",
-                    path.display()
-                )
-            },
-        )?;
+        psign_core::pe_embed::pe_remove_authenticode_certificates(bytes).with_context(|| {
+            format!(
+                "remove PE/WinMD Authenticode signature from '{}'",
+                path.display()
+            )
+        })?;
     if removed_count > 0 {
         std::fs::write(path, unsigned)
             .with_context(|| format!("write unsigned PE/WinMD '{}'", path.display()))?;

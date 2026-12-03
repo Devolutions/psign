@@ -1,6 +1,6 @@
 use crate::cli::GlobalOpts;
 use anyhow::{Context, Result};
-use psign_sip_digest::msi_digest;
+use psign_core::msi_digest;
 use std::path::Path;
 
 pub fn post_sign_msi_digest_parity_check(target: &Path, global: &GlobalOpts) -> Result<()> {

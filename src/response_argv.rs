@@ -1,8 +1,8 @@
 //! Expand native `signtool @responsefile` argument lists (see `signtool-help-root.txt`).
 //!
-//! Delegates response-file parsing and expansion to [`psign_portable_core::response_file`].
+//! Delegates response-file parsing and expansion to [`psign_signing::response_file`].
 
-pub use psign_portable_core::response_file::{
+pub use psign_signing::response_file::{
     decode_response_arg_token, expand_inline_args, expand_invocations, read_response_args,
 };
 

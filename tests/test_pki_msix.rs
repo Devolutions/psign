@@ -229,7 +229,7 @@ fn portable_test_pki_signs_msix_with_embedded_chain_and_passes_portable_verify_i
 
 #[test]
 fn portable_test_pki_3tier_pfx_embeds_intermediate_and_verifies_against_root_only() {
-    use psign_authenticode_trust::test_pki::{
+    use psign_signing::test_pki::{
         CaIssuerMaterial, CodeSigningCertSpec, RootCaSpec, encode_pfx_der, generate_root_ca,
         issue_code_signing_cert, parse_distinguished_name,
     };
@@ -327,7 +327,7 @@ fn portable_test_pki_3tier_pfx_embeds_intermediate_and_verifies_against_root_onl
         subject_unique_id: None,
         extensions: Some(sub_exts),
     };
-    let root_key = psign_sip_digest::rdp::parse_rsa_private_key(root.private_key_pem.as_bytes())
+    let root_key = psign_core::rdp::parse_rsa_private_key(root.private_key_pem.as_bytes())
         .expect("root RSA key");
     let root_signer = SigningKey::<Sha256>::new(root_key);
     let sub_sig = root_signer.sign(&sub_tbs.to_der().expect("sub TBS DER"));
@@ -655,7 +655,7 @@ Write-Output 'WIN32_PFXIMPORT_EMPTY_PW_OK'
 
 #[test]
 fn code_command_pe_signing_embeds_explicit_chain_cert_with_cert_and_key() {
-    use psign_authenticode_trust::test_pki::{
+    use psign_signing::test_pki::{
         CaIssuerMaterial, CodeSigningCertSpec, RootCaSpec, generate_root_ca,
         issue_code_signing_cert, parse_distinguished_name,
     };
@@ -750,8 +750,8 @@ fn code_command_pe_signing_embeds_explicit_chain_cert_with_cert_and_key() {
         subject_unique_id: None,
         extensions: Some(sub_exts),
     };
-    let root_key = psign_sip_digest::rdp::parse_rsa_private_key(root.private_key_pem.as_bytes())
-        .expect("root key");
+    let root_key =
+        psign_core::rdp::parse_rsa_private_key(root.private_key_pem.as_bytes()).expect("root key");
     let root_signer = SigningKey::<Sha256>::new(root_key);
     let sub_sig = root_signer.sign(&sub_tbs.to_der().expect("sub TBS DER"));
     let sub_cert = Certificate {

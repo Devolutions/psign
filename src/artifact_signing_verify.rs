@@ -6,8 +6,8 @@
 
 use crate::cli::{PortableRevocationMode, VerifyArgs};
 use anyhow::{Context, Result, anyhow};
-use psign_authenticode_trust::policy::{OnlineTrustOptions, RevocationMode};
-use psign_authenticode_trust::{
+use psign_core::policy::{OnlineTrustOptions, RevocationMode};
+use psign_core::{
     ArtifactSigningPolicy, TrustVerifyPeOptions, TrustVerifyPeReport, parse_verification_date_ymd,
     trust_verify_catalog_bytes, trust_verify_detached_bytes, trust_verify_path,
 };

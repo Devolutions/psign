@@ -7,7 +7,7 @@ use crate::win::sign_core::{
     merge_additional_cert_file, open_memory_cert_store, validate_cert_constraints,
 };
 use anyhow::{Result, anyhow};
-use psign_azure_kv_rest::{
+use psign_signing::azure_kv::{
     KvAuthParams, KvHashAlg, KvPublicKeyKind, acquire_kv_access_token, fetch_kv_certificate,
     kv_decode_cer_b64, kv_jws_alg, kv_public_key_kind_from_cer_der, kv_sign_digest,
     kv_sign_url_from_kid,

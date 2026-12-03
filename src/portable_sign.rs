@@ -341,15 +341,15 @@ fn target_should_skip_signed(target: &Path) -> Result<bool> {
         "cab" => {
             let bytes =
                 std::fs::read(target).with_context(|| format!("read '{}'", target.display()))?;
-            Ok(psign_sip_digest::cab_digest::cab_signature_pkcs7_der(&bytes).is_ok())
+            Ok(psign_core::cab_digest::cab_signature_pkcs7_der(&bytes).is_ok())
         }
         "msi" | "msp" => {
             let bytes =
                 std::fs::read(target).with_context(|| format!("read '{}'", target.display()))?;
-            Ok(psign_sip_digest::msi_digest::msi_digital_signature_pkcs7_der(&bytes).is_ok())
+            Ok(psign_core::msi_digest::msi_digital_signature_pkcs7_der(&bytes).is_ok())
         }
         "msix" | "appx" | "msixbundle" | "appxbundle" => {
-            Ok(psign_sip_digest::msix_digest::verify_msix_digest_consistency(target).is_ok())
+            Ok(psign_core::msix_digest::verify_msix_digest_consistency(target).is_ok())
         }
         _ => Ok(false),
     }
@@ -601,9 +601,9 @@ fn portable_sign_request(
     target: &Path,
     output: PathBuf,
     args: &SignArgs,
-) -> Result<psign_portable_core::PortableSignRequest> {
+) -> Result<psign_signing::PortableSignRequest> {
     validate_portable_core_target(target, args.append_signature)?;
-    Ok(psign_portable_core::PortableSignRequest {
+    Ok(psign_signing::PortableSignRequest {
         path: target.to_path_buf(),
         append_signature: args.append_signature,
         skip_signed: args.skip_signed,
@@ -622,9 +622,9 @@ fn portable_sign_request(
 fn validate_portable_core_target(
     target: &Path,
     append_signature: bool,
-) -> Result<psign_portable_core::PortableFileFormat> {
+) -> Result<psign_signing::PortableFileFormat> {
     let ext = target_extension_lower(target);
-    if psign_sip_digest::msix_digest::is_encrypted_msix_extension(&ext) {
+    if psign_core::msix_digest::is_encrypted_msix_extension(&ext) {
         return Err(anyhow!(
             "portable signing does not support encrypted MSIX/AppX packages (.{ext}); encrypted packages require Windows AppxSip OS delegation: {}",
             target.display()
@@ -636,20 +636,20 @@ fn validate_portable_core_target(
             target.display()
         ));
     }
-    let format = psign_portable_core::infer_format(target);
+    let format = psign_signing::infer_format(target);
     match format {
-        psign_portable_core::PortableFileFormat::Catalog => {
+        psign_signing::PortableFileFormat::Catalog => {
             return Err(anyhow!(
                 "portable native-shaped signing does not support catalog targets; use `psign-tool portable sign-catalog` with an explicit subject list"
             ));
         }
-        psign_portable_core::PortableFileFormat::WshScript => {
+        psign_signing::PortableFileFormat::WshScript => {
             return Err(anyhow!(
                 "portable native-shaped signing does not support WSH script targets (.vbs, .js, .wsf): {}",
                 target.display()
             ));
         }
-        psign_portable_core::PortableFileFormat::Unknown => {
+        psign_signing::PortableFileFormat::Unknown => {
             return Err(anyhow!(
                 "portable native-shaped signing supports PE/WinMD, CAB, MSI/MSP, MSIX/AppX packages and bundles, NuGet, VSIX, ClickOnce manifests, App Installer, ZIP, and PowerShell scripts; got {}",
                 target.display()
@@ -657,7 +657,7 @@ fn validate_portable_core_target(
         }
         _ => {}
     }
-    if append_signature && format != psign_portable_core::PortableFileFormat::Pe {
+    if append_signature && format != psign_signing::PortableFileFormat::Pe {
         return Err(anyhow!(
             "--as/--append-signature is only supported for portable PE/WinMD signing"
         ));
@@ -666,7 +666,7 @@ fn validate_portable_core_target(
 }
 
 fn run_portable_core_sign(
-    request: psign_portable_core::PortableSignRequest,
+    request: psign_signing::PortableSignRequest,
     operation: &str,
 ) -> Result<()> {
     let target = request.path.clone();
@@ -675,9 +675,9 @@ fn run_portable_core_sign(
         .clone()
         .expect("portable sign output is set");
     let format = validate_portable_core_target(&target, request.append_signature)?;
-    let companion = (format == psign_portable_core::PortableFileFormat::AppInstaller)
+    let companion = (format == psign_signing::PortableFileFormat::AppInstaller)
         .then(|| appinstaller_companion_path(&output));
-    let result = psign_portable_core::portable_sign(request)
+    let result = psign_signing::portable_sign(request)
         .with_context(|| format!("{operation} '{}'", target.display()))
         .and_then(|response| ensure_valid_signature_response(&response, &target))
         .and_then(|_| {
@@ -708,7 +708,7 @@ fn run_portable_core_sign(
 /// would still copy the (possibly corrupted) staged output over the original
 /// target, discarding the only signal that something went wrong.
 fn ensure_valid_signature_response(
-    response: &psign_portable_core::PortableSignResponse,
+    response: &psign_signing::PortableSignResponse,
     target: &Path,
 ) -> Result<()> {
     // Do NOT special-case `response.skipped`: a skip (e.g. `--skip-signed`) can
@@ -719,7 +719,7 @@ fn ensure_valid_signature_response(
     // exists to prevent; a genuinely valid skipped file already reports
     // `Valid` here.
     match response.signature.status {
-        psign_portable_core::PortableSignatureStatus::Valid => Ok(()),
+        psign_signing::PortableSignatureStatus::Valid => Ok(()),
         status => Err(anyhow!(
             "portable sign produced a signature that failed self-verification for '{}': {status:?} ({})",
             target.display(),
@@ -794,7 +794,7 @@ fn is_pe_winmd_extension(ext: &str) -> bool {
 }
 
 fn is_portable_powershell_script_extension(ext: &str) -> bool {
-    psign_sip_digest::ps_script::extension_supported(ext)
+    psign_core::ps_script::extension_supported(ext)
 }
 
 fn target_has_valid_existing_pe_signature(target: &Path) -> Result<bool> {
@@ -804,7 +804,7 @@ fn target_has_valid_existing_pe_signature(target: &Path) -> Result<bool> {
     }
     let bytes = std::fs::read(target).with_context(|| format!("read '{}'", target.display()))?;
     Ok(
-        psign_sip_digest::verify_pe::verify_pe_authenticode_digest_consistency_if_signed(&bytes)
+        psign_core::verify_pe::verify_pe_authenticode_digest_consistency_if_signed(&bytes)
             .with_context(|| {
                 format!(
                     "check existing PE/WinMD Authenticode signature on '{}'",
@@ -934,7 +934,7 @@ fn run_portable_sign_pe_artifact_signing(
     std::thread::Builder::new()
         .name("psign-portable-sign-pe-artifact".to_string())
         .stack_size(8 * 1024 * 1024)
-        .spawn(move || psign_digest_cli::run_from(argv))
+        .spawn(move || crate::portable_cli::run_from(argv))
         .map_err(|e| anyhow!("spawn portable Artifact Signing sign-pe runner: {e}"))?
         .join()
         .map_err(|_| anyhow!("portable Artifact Signing sign-pe runner panicked"))?
@@ -964,7 +964,7 @@ fn run_portable_sign_cab_artifact_signing(
     std::thread::Builder::new()
         .name("psign-portable-sign-cab-artifact".to_string())
         .stack_size(8 * 1024 * 1024)
-        .spawn(move || psign_digest_cli::run_from(argv))
+        .spawn(move || crate::portable_cli::run_from(argv))
         .map_err(|e| anyhow!("spawn portable Artifact Signing sign-cab runner: {e}"))?
         .join()
         .map_err(|_| anyhow!("portable Artifact Signing sign-cab runner panicked"))?
@@ -994,7 +994,7 @@ fn run_portable_sign_msi_artifact_signing(
     std::thread::Builder::new()
         .name("psign-portable-sign-msi-artifact".to_string())
         .stack_size(8 * 1024 * 1024)
-        .spawn(move || psign_digest_cli::run_from(argv))
+        .spawn(move || crate::portable_cli::run_from(argv))
         .map_err(|e| anyhow!("spawn portable Artifact Signing sign-msi runner: {e}"))?
         .join()
         .map_err(|_| anyhow!("portable Artifact Signing sign-msi runner panicked"))?
@@ -1034,7 +1034,7 @@ fn run_portable_sign_portable_core_artifact_signing(
         })
         .or_else(|| {
             text_opt(args.artifact_signing_region.as_deref())
-                .map(psign_portable_core::artifact_signing_endpoint_from_region)
+                .map(psign_signing::artifact_signing_endpoint_from_region)
         })
         .ok_or_else(|| {
             anyhow!(
@@ -1060,7 +1060,7 @@ fn run_portable_sign_portable_core_artifact_signing(
     let credential_type = args
         .artifact_signing_credential_type
         .map(|value| value.to_possible_value().unwrap().get_name().to_string());
-    let request = psign_portable_core::PortableSignRequest {
+    let request = psign_signing::PortableSignRequest {
         path: target.to_path_buf(),
         output_path: Some(output.to_path_buf()),
         hash_algorithm: portable_core_digest(args.digest)?,
@@ -1104,7 +1104,7 @@ fn run_portable_sign_portable_core_artifact_signing(
         .map(ToOwned::to_owned),
         ..Default::default()
     };
-    let response = psign_portable_core::portable_sign(request).with_context(|| {
+    let response = psign_signing::portable_sign(request).with_context(|| {
         format!(
             "portable Artifact Signing {target_kind} target '{}'",
             target.display()
@@ -1138,23 +1138,23 @@ fn run_portable_sign_script_artifact_signing(
 #[cfg(feature = "artifact-signing-rest")]
 fn artifact_signing_metadata(
     args: &SignArgs,
-) -> Result<Option<psign_portable_core::ArtifactSigningMetadata>> {
+) -> Result<Option<psign_signing::ArtifactSigningMetadata>> {
     let metadata_path = args
         .artifact_signing_metadata
         .as_ref()
         .or(args.dmdf.as_ref());
     metadata_path
-        .map(|path| psign_portable_core::ArtifactSigningMetadata::load(path))
+        .map(|path| psign_signing::ArtifactSigningMetadata::load(path))
         .transpose()
 }
 
 fn portable_core_digest(
     digest: crate::cli::DigestAlgorithm,
-) -> Result<psign_portable_core::PortableDigestAlgorithm> {
+) -> Result<psign_signing::PortableDigestAlgorithm> {
     Ok(match digest {
-        crate::cli::DigestAlgorithm::Sha256 => psign_portable_core::PortableDigestAlgorithm::Sha256,
-        crate::cli::DigestAlgorithm::Sha384 => psign_portable_core::PortableDigestAlgorithm::Sha384,
-        crate::cli::DigestAlgorithm::Sha512 => psign_portable_core::PortableDigestAlgorithm::Sha512,
+        crate::cli::DigestAlgorithm::Sha256 => psign_signing::PortableDigestAlgorithm::Sha256,
+        crate::cli::DigestAlgorithm::Sha384 => psign_signing::PortableDigestAlgorithm::Sha384,
+        crate::cli::DigestAlgorithm::Sha512 => psign_signing::PortableDigestAlgorithm::Sha512,
         crate::cli::DigestAlgorithm::Sha1 | crate::cli::DigestAlgorithm::CertHash => {
             return Err(anyhow!(
                 "portable signing supports SHA256, SHA384, and SHA512 file digests"
@@ -1165,19 +1165,17 @@ fn portable_core_digest(
 
 fn portable_core_timestamp_digest(
     digest: crate::cli::DigestAlgorithm,
-) -> Result<psign_portable_core::PortableTimestampDigestAlgorithm> {
+) -> Result<psign_signing::PortableTimestampDigestAlgorithm> {
     Ok(match digest {
-        crate::cli::DigestAlgorithm::Sha1 => {
-            psign_portable_core::PortableTimestampDigestAlgorithm::Sha1
-        }
+        crate::cli::DigestAlgorithm::Sha1 => psign_signing::PortableTimestampDigestAlgorithm::Sha1,
         crate::cli::DigestAlgorithm::Sha256 => {
-            psign_portable_core::PortableTimestampDigestAlgorithm::Sha256
+            psign_signing::PortableTimestampDigestAlgorithm::Sha256
         }
         crate::cli::DigestAlgorithm::Sha384 => {
-            psign_portable_core::PortableTimestampDigestAlgorithm::Sha384
+            psign_signing::PortableTimestampDigestAlgorithm::Sha384
         }
         crate::cli::DigestAlgorithm::Sha512 => {
-            psign_portable_core::PortableTimestampDigestAlgorithm::Sha512
+            psign_signing::PortableTimestampDigestAlgorithm::Sha512
         }
         crate::cli::DigestAlgorithm::CertHash => {
             return Err(anyhow!(
@@ -1619,7 +1617,7 @@ mod tests {
 
     #[test]
     fn ensure_valid_signature_response_accepts_valid_status() {
-        let response = fake_sign_response(psign_portable_core::PortableSignatureStatus::Valid);
+        let response = fake_sign_response(psign_signing::PortableSignatureStatus::Valid);
         super::ensure_valid_signature_response(&response, Path::new("target.msix"))
             .expect("Valid status must not be rejected");
     }
@@ -1630,8 +1628,7 @@ mod tests {
         // replace the original file when the internal digest self-check
         // (AXPC/AXCD/AXCT/AXBM consistency for MSIX, or equivalent for other
         // formats) reports anything other than `Valid`.
-        let response =
-            fake_sign_response(psign_portable_core::PortableSignatureStatus::HashMismatch);
+        let response = fake_sign_response(psign_signing::PortableSignatureStatus::HashMismatch);
         let err = super::ensure_valid_signature_response(&response, Path::new("target.msix"))
             .expect_err("HashMismatch status must fail the sign command");
         let message = err.to_string();
@@ -1653,8 +1650,7 @@ mod tests {
         // verification (`target_should_skip_signed` only checks for
         // `AppxSignature.p7x` presence, not validity). The status must still
         // gate the CLI even when `skipped` is set.
-        let mut response =
-            fake_sign_response(psign_portable_core::PortableSignatureStatus::HashMismatch);
+        let mut response = fake_sign_response(psign_signing::PortableSignatureStatus::HashMismatch);
         response.skipped = true;
         let err = super::ensure_valid_signature_response(&response, Path::new("target.msix"))
             .expect_err("a skipped response with a failed self-check must still fail");
@@ -1666,24 +1662,24 @@ mod tests {
 
     #[test]
     fn ensure_valid_signature_response_accepts_valid_status_when_skipped() {
-        let mut response = fake_sign_response(psign_portable_core::PortableSignatureStatus::Valid);
+        let mut response = fake_sign_response(psign_signing::PortableSignatureStatus::Valid);
         response.skipped = true;
         super::ensure_valid_signature_response(&response, Path::new("target.msix"))
             .expect("a genuinely valid skipped file must still pass");
     }
 
     fn fake_sign_response(
-        status: psign_portable_core::PortableSignatureStatus,
-    ) -> psign_portable_core::PortableSignResponse {
-        psign_portable_core::PortableSignResponse {
+        status: psign_signing::PortableSignatureStatus,
+    ) -> psign_signing::PortableSignResponse {
+        psign_signing::PortableSignResponse {
             schema_version: 1,
             input_path: PathBuf::from("target.msix"),
             output_path: PathBuf::from("target.msix"),
-            format: psign_portable_core::PortableFileFormat::Msix,
-            signature: psign_portable_core::PortableSignatureResponse {
+            format: psign_signing::PortableFileFormat::Msix,
+            signature: psign_signing::PortableSignatureResponse {
                 schema_version: 1,
                 path: PathBuf::from("target.msix"),
-                format: psign_portable_core::PortableFileFormat::Msix,
+                format: psign_signing::PortableFileFormat::Msix,
                 status,
                 status_message: "test fixture".to_string(),
                 trust_status: None,

@@ -46,7 +46,7 @@ jobs:
           cargo build -p psign --bin psign-tool --locked
           cargo build -p psign --features timestamp-server --bin psign-server --locked
           cargo build -p psign --bin psign-depgraph --locked
-          cargo build -p psign-portable-ffi --features "azure-kv-sign artifact-signing-rest" --locked
+          cargo build -p psign-ffi --features "azure-kv artifact-signing" --locked
 
       - name: Restore
         run: dotnet restore dotnet/Devolutions.Psign.slnx

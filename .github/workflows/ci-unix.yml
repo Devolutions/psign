@@ -36,17 +36,14 @@ jobs:
       - name: Cache cargo artifacts
         uses: Swatinem/rust-cache@v2.9.1
 
-      - name: clippy (portable digest + trust + core + Azure REST crates)
-        run: cargo clippy -p psign-sip-digest -p psign-digest-cli -p psign-authenticode-trust -p psign-portable-core -p psign-portable-ffi -p psign-codesigning-rest -p psign-azure-kv-rest --all-targets --locked -- -D warnings
+      - name: clippy (portable core + signing + FFI crates)
+        run: cargo clippy -p psign-core -p psign-signing -p psign-ffi --all-targets --locked -- -D warnings
 
-      - name: clippy (digest-cli with artifact-signing-rest)
-        run: cargo clippy -p psign-digest-cli --all-targets --features artifact-signing-rest --locked -- -D warnings
+      - name: clippy (psign-signing minimal features)
+        run: cargo clippy -p psign-signing --no-default-features --all-targets --locked -- -D warnings
 
-      - name: clippy (digest-cli with azure-kv-sign-portable)
-        run: cargo clippy -p psign-digest-cli --all-targets --features azure-kv-sign-portable --locked -- -D warnings
-
-      - name: clippy (digest-cli with timestamp-http)
-        run: cargo clippy -p psign-digest-cli --all-targets --features timestamp-http --locked -- -D warnings
+      - name: clippy (psign-signing all features)
+        run: cargo clippy -p psign-signing --all-features --all-targets --locked -- -D warnings
 
       - name: clippy (psign portable lib)
         run: cargo clippy -p psign --lib --locked -- -D warnings
@@ -64,23 +61,16 @@ jobs:
       - name: Cache cargo artifacts
         uses: Swatinem/rust-cache@v2.9.1
 
-      - name: SIP digest crate tests (no Win32)
-        run: cargo test -p psign-sip-digest --lib --locked
+      - name: psign-core tests (no Win32)
+        run: cargo test -p psign-core --locked
 
-      - name: Authenticode trust crate tests (no Win32)
-        run: cargo test -p psign-authenticode-trust --lib --locked
+      - name: psign-signing tests (no-default-features & all-features, no Win32)
+        run: |
+          cargo test -p psign-signing --no-default-features --locked
+          cargo test -p psign-signing --all-features --locked
 
-      - name: Portable core crate tests (no Win32)
-        run: cargo test -p psign-portable-core --locked
-
-      - name: Portable FFI crate tests (no Win32)
-        run: cargo test -p psign-portable-ffi --locked
-
-      - name: Codesigning REST crate tests (no Win32)
-        run: cargo test -p psign-codesigning-rest --locked
-
-      - name: Azure KV REST crate tests (no Win32)
-        run: cargo test -p psign-azure-kv-rest --locked
+      - name: psign-ffi tests (no Win32)
+        run: cargo test -p psign-ffi --all-features --locked
 
       - name: Check psign stub binary + portable lib
         run: cargo check -p psign --bins --lib --locked

@@ -13,43 +13,27 @@ echo "== Cargo.lock =="
 cargo metadata --locked --format-version 1 >/dev/null
 
 echo "== clippy portable crates =="
-cargo clippy -p psign-sip-digest -p psign-digest-cli -p psign-authenticode-trust \
-  -p psign-portable-core -p psign-portable-ffi \
-  -p psign-codesigning-rest -p psign-azure-kv-rest -p psign-opc-sign \
+cargo clippy -p psign-core -p psign-signing -p psign-ffi \
   --all-targets --locked -- -D warnings
 
-echo "== clippy digest-cli (artifact-signing-rest) =="
-cargo clippy -p psign-digest-cli --all-targets --features artifact-signing-rest --locked -- -D warnings
+echo "== clippy psign-signing (no-default-features) =="
+cargo clippy -p psign-signing --no-default-features --all-targets --locked -- -D warnings
 
-echo "== clippy digest-cli (azure-kv-sign-portable) =="
-cargo clippy -p psign-digest-cli --all-targets --features azure-kv-sign-portable --locked -- -D warnings
+echo "== clippy psign-signing (all-features) =="
+cargo clippy -p psign-signing --all-features --all-targets --locked -- -D warnings
 
-echo "== clippy digest-cli (timestamp-http) =="
-cargo clippy -p psign-digest-cli --all-targets --features timestamp-http --locked -- -D warnings
-
-echo "== clippy psign lib (stub on Unix) =="
+echo "== clippy psign lib =="
 cargo clippy -p psign --lib --locked -- -D warnings
 
-echo "== unit tests: sip-digest =="
-cargo test -p psign-sip-digest --lib --locked
+echo "== unit tests: psign-core =="
+cargo test -p psign-core --locked
 
-echo "== unit tests: authenticode-trust =="
-cargo test -p psign-authenticode-trust --lib --locked
+echo "== unit & integration tests: psign-signing (no-default-features & all-features) =="
+cargo test -p psign-signing --no-default-features --locked
+cargo test -p psign-signing --all-features --locked
 
-echo "== unit tests: portable-core =="
-cargo test -p psign-portable-core --locked
-
-echo "== unit tests: portable-ffi =="
-cargo test -p psign-portable-ffi --locked
-
-echo "== unit tests: codesigning-rest =="
-cargo test -p psign-codesigning-rest --lib --locked
-
-echo "== unit tests: azure-kv-rest =="
-cargo test -p psign-azure-kv-rest --lib --locked
-
-echo "== unit tests: opc package signing =="
-cargo test -p psign-opc-sign --lib --locked
+echo "== unit tests: psign-ffi =="
+cargo test -p psign-ffi --all-features --locked
 
 echo "== integration: psign-tool portable (digest-cli) =="
 cargo test -p psign --test cli_pe_digest --locked

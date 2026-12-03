@@ -6,7 +6,7 @@
 use crate::CommandOutput;
 use crate::cli::{ArtifactSigningSubmitArgs, AzureCredentialType, GlobalOpts};
 use anyhow::{Result, anyhow};
-use psign_codesigning_rest::{
+use psign_signing::artifact_signing::{
     CodesigningAuth, CodesigningAuthInput, CodesigningCredentialType, CodesigningSubmitParams,
     resolve_codesigning_auth, submit_codesign_hash_blocking,
 };

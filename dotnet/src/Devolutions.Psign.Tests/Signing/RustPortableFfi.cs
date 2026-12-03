@@ -4,9 +4,9 @@ using System.Text;
 namespace Devolutions.Psign.Tests.Signing;
 
 /// <summary>
-/// Differential-testing bridge to the Rust <c>psign-portable-ffi</c> shared library (<c>psign_core.dll</c> /
-/// <c>libpsign_core.so</c> / <c>libpsign_core.dylib</c>). Test-only interop: the library under test is pure C#. Set
-/// <c>PSIGN_RUST_FFI</c> to the library path or build <c>cargo build -p psign-portable-ffi</c> at the repo root; tests skip
+/// Differential-testing bridge to the Rust <c>psign-ffi</c> shared library (<c>psign_ffi.dll</c> /
+/// <c>libpsign_ffi.so</c> / <c>libpsign_ffi.dylib</c>). Test-only interop: the library under test is pure C#. Set
+/// <c>PSIGN_RUST_FFI</c> to the library path or build <c>cargo build -p psign-ffi</c> at the repo root; tests skip
 /// when it is unavailable.
 /// </summary>
 internal static class RustPortableFfi
@@ -43,10 +43,17 @@ internal static class RustPortableFfi
             candidates.Add(env);
         }
 
-        var name = OperatingSystem.IsWindows() ? "psign_core.dll" : OperatingSystem.IsMacOS() ? "libpsign_core.dylib" : "libpsign_core.so";
+        var names = OperatingSystem.IsWindows()
+            ? new[] { "psign_ffi.dll", "psign_core.dll" }
+            : OperatingSystem.IsMacOS()
+                ? new[] { "libpsign_ffi.dylib", "libpsign_core.dylib" }
+                : new[] { "libpsign_ffi.so", "libpsign_core.so" };
         foreach (var profile in new[] { "debug", "release" })
         {
-            candidates.Add(Path.Combine(Fixtures.RepoRoot, "target", profile, name));
+            foreach (var name in names)
+            {
+                candidates.Add(Path.Combine(Fixtures.RepoRoot, "target", profile, name));
+            }
         }
 
         foreach (var candidate in candidates)
@@ -64,7 +71,7 @@ internal static class RustPortableFfi
 
     /// <summary>Skip the current test when the Rust FFI library is unavailable.</summary>
     public static void Require() =>
-        Xunit.Skip.If(!Available, "Rust psign-portable-ffi not built (set PSIGN_RUST_FFI or run cargo build -p psign-portable-ffi)");
+        Xunit.Skip.If(!Available, "Rust psign-ffi not built (set PSIGN_RUST_FFI or run cargo build -p psign-ffi)");
 
     /// <summary>Call <c>psign_core_{operation}</c> with <paramref name="requestJson"/> (ignored for <c>version</c>).</summary>
     public static (uint StatusCode, string Json) Invoke(string operation, string? requestJson)

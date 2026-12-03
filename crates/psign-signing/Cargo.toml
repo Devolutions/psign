@@ -1,0 +1,42 @@
+[package]
+name = "psign-signing"
+version.workspace = true
+edition.workspace = true
+description = "Portable Authenticode and package signing, PKCS#12/cert-store loading, timestamping, and Azure remote signing APIs"
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = ["timestamp-http"]
+## RFC 3161 TSA HTTP POST support during portable signing.
+timestamp-http = ["dep:reqwest"]
+## Azure Key Vault certificate metadata and `keys/sign` REST signing.
+azure-kv = ["dep:reqwest", "dep:url"]
+## Azure Artifact Signing / Trusted Signing data-plane hash signing LRO.
+artifact-signing = ["dep:reqwest", "dep:url"]
+
+[dependencies]
+anyhow = "1"
+authenticode = { version = "0.5.0", features = ["std", "object"] }
+base64 = "0.22"
+cms = { version = "0.2.3", features = ["builder"] }
+der = { version = "0.7", features = ["derive"] }
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+picky = { version = "7.0.0-rc.23", default-features = false, features = ["pkcs12"] }
+psign-core = { workspace = true }
+quick-xml = "0.38"
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"], optional = true }
+rsa = { version = "0.9.10", features = ["sha2"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = { version = "0.10", default-features = false }
+sha2 = "0.10"
+url = { version = "2", optional = true }
+x509-cert = { version = "0.2.5", default-features = false, features = ["pem"] }
+zip = { version = "0.6.6", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+mockito = "1.6"
+rcgen = "0.13"
+tempfile = "3"

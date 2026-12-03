@@ -588,7 +588,7 @@ fn append_signature_pe_nested_pkcs7_visible_to_inspector() {
     );
 
     let bytes = std::fs::read(&second).expect("read double-signed pe");
-    let rep = psign_authenticode_trust::inspect_pe_authenticode(&bytes).expect("inspect");
+    let rep = psign_core::inspect_pe_authenticode(&bytes).expect("inspect");
     let outer = &rep.entries[0].pkcs7;
     assert!(
         !outer.nested_signatures.is_empty(),
