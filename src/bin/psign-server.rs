@@ -1882,7 +1882,7 @@ fn push_oid(out: &mut Vec<u8>, oid: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use psign_sip_digest::timestamp::{
+    use psign_core::timestamp::{
         Rfc3161TimestampRequestPlan, build_timestamp_request_bytes, parse_time_stamp_resp_der,
         parse_time_stamp_token_tst_info,
     };
@@ -1917,7 +1917,7 @@ mod tests {
         let der = build_status_only_response(2, Some("bad"), Some(0));
         let parsed = parse_time_stamp_resp_der(&der).expect("response parse");
         assert_eq!(parsed.pki_status.as_raw_integer(), 2);
-        let labels = psign_sip_digest::timestamp::pkifailure_info_flag_labels_from_bit_string_tlv(
+        let labels = psign_core::timestamp::pkifailure_info_flag_labels_from_bit_string_tlv(
             parsed.fail_info_tlv.expect("failInfo"),
         )
         .expect("failInfo labels");

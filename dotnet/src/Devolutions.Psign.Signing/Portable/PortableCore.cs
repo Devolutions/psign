@@ -49,7 +49,7 @@ public static partial class PortableCore
     public const uint SchemaVersion = 1;
 
     /// <summary>Crate name reported by <see cref="Version"/>.</summary>
-    public const string CrateName = "psign-portable-core";
+    public const string CrateName = "psign-signing";
 
     private static readonly string[] MsixFlatExtensions = ["msix", "appx"];
     private static readonly string[] MsixBundleExtensions = ["msixbundle", "appxbundle"];

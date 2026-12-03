@@ -15,9 +15,9 @@ public sealed class PortableCoreJsonTests
     {
         var (status, json) = PortableCoreJson.Invoke("version", null);
         Assert.Equal(PortableCoreJson.StatusOk, status);
-        Assert.Contains("psign-portable-core", json, StringComparison.Ordinal);
+        Assert.Contains("psign-signing", json, StringComparison.Ordinal);
         var v = typeof(PortableCore).Assembly.GetName().Version!;
-        Assert.Equal($"{{\"schema_version\":1,\"crate_name\":\"psign-portable-core\",\"crate_version\":\"{v.Major}.{v.Minor}.{v.Build}\"}}", json);
+        Assert.Equal($"{{\"schema_version\":1,\"crate_name\":\"psign-signing\",\"crate_version\":\"{v.Major}.{v.Minor}.{v.Build}\"}}", json);
     }
 
     [Fact]

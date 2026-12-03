@@ -4,15 +4,15 @@ use assert_cmd::Command;
 #[cfg(feature = "artifact-signing-rest")]
 use base64::Engine as _;
 use predicates::prelude::*;
-use psign_authenticode_trust::pe_first_pkcs7_terminal_root;
-use psign_authenticode_trust::{inspect_authenticode_pkcs7_der, inspect_pe_authenticode};
-use psign_opc_sign::nuget;
-use psign_sip_digest::cab_digest;
-use psign_sip_digest::catalog_digest;
-use psign_sip_digest::msi_digest;
-use psign_sip_digest::pkcs7;
-use psign_sip_digest::rdp;
-use psign_sip_digest::verify_pe;
+use psign_core::cab_digest;
+use psign_core::catalog_digest;
+use psign_core::msi_digest;
+use psign_core::nuget;
+use psign_core::pe_first_pkcs7_terminal_root;
+use psign_core::pkcs7;
+use psign_core::rdp;
+use psign_core::verify_pe;
+use psign_core::{inspect_authenticode_pkcs7_der, inspect_pe_authenticode};
 use rand::rngs::OsRng;
 use rsa::RsaPrivateKey;
 use rsa::pkcs1v15::SigningKey;
@@ -3020,7 +3020,7 @@ fn inspect_authenticode_pe_outputs_json_with_signers() {
 fn extract_pe_pkcs7_stdout_matches_verify_pe_helper() {
     let pe = std::fs::read(tiny32_fixture()).expect("read tiny32");
     let expected =
-        psign_sip_digest::verify_pe::pe_first_pkcs7_signed_data_der(&pe).expect("library extract");
+        psign_core::verify_pe::pe_first_pkcs7_signed_data_der(&pe).expect("library extract");
     let mut cmd = portable_cmd();
     cmd.arg("extract-pe-pkcs7").arg(tiny32_fixture());
     let assert = cmd.assert().success();
@@ -3035,7 +3035,7 @@ fn extract_pe_pkcs7_stdout_matches_verify_pe_helper() {
 fn extract_pe_pkcs7_output_file_matches_verify_pe_helper() {
     let pe = std::fs::read(tiny32_fixture()).expect("read tiny32");
     let expected =
-        psign_sip_digest::verify_pe::pe_first_pkcs7_signed_data_der(&pe).expect("library extract");
+        psign_core::verify_pe::pe_first_pkcs7_signed_data_der(&pe).expect("library extract");
     let dir = tempfile::tempdir().expect("tempdir");
     let out_path = dir.path().join("embedded.p7");
     let mut cmd = portable_cmd();
@@ -3237,7 +3237,7 @@ fn sign_cab_creates_portable_authenticode_signature() {
     let indirect = pkcs7::signed_data_spc_indirect_message_digest_octets(&sd).expect("indirect");
     let expected = cab_digest::cab_authenticode_digest_for_signing(
         &unsigned,
-        psign_sip_digest::pe_digest::PeAuthenticodeHashKind::Sha256,
+        psign_core::pe_digest::PeAuthenticodeHashKind::Sha256,
     )
     .expect("CAB signing digest");
     assert_eq!(indirect, expected);
@@ -3296,7 +3296,7 @@ fn sign_msi_creates_portable_authenticode_signature() {
     let indirect = pkcs7::signed_data_spc_indirect_message_digest_octets(&sd).expect("indirect");
     let expected = msi_digest::compute_msi_authenticode_digest(
         &signed,
-        psign_sip_digest::pe_digest::PeAuthenticodeHashKind::Sha256,
+        psign_core::pe_digest::PeAuthenticodeHashKind::Sha256,
     )
     .expect("MSI signing digest");
     assert_eq!(indirect, expected);
@@ -3314,7 +3314,7 @@ fn remote_rsa_signature_injection_creates_authenticode_pkcs7() {
     write_test_rsa_cert_key(&cert_path, &key_path);
 
     let pe = std::fs::read(tiny32_unsigned_fixture()).expect("read unsigned PE");
-    let pe_digest = psign_sip_digest::pe_digest::pe_authenticode_digest(
+    let pe_digest = psign_core::pe_digest::pe_authenticode_digest(
         &pe,
         pkcs7::AuthenticodeSigningDigest::Sha256.pe_hash_kind(),
     )
@@ -3675,7 +3675,7 @@ fn artifact_signing_metadata_check_rejects_empty_profile_name() {
 
 /// Minimal packed WIM header (`EsdSip.dll` **208**-byte prefix) with **MSWIM** magic but **no** PKCS#7 (`cb=0`).
 fn minimal_unsigned_wim_header_bytes() -> Vec<u8> {
-    const WIM_HEADER_PACKED_SIZE: usize = psign_sip_digest::esd_digest::WIM_HEADER_PACKED_SIZE;
+    const WIM_HEADER_PACKED_SIZE: usize = psign_core::esd_digest::WIM_HEADER_PACKED_SIZE;
     let mut h = vec![0u8; WIM_HEADER_PACKED_SIZE];
     h[0..8].copy_from_slice(b"MSWIM\0\0\0");
     h[8..12].copy_from_slice(&(WIM_HEADER_PACKED_SIZE as u32).to_le_bytes());
@@ -4898,7 +4898,7 @@ fn post_timestamp_request(
 fn timestamp_detached_pkcs7(pkcs7_der: &[u8], tsa_url: &str, resp_path: &Path) -> Vec<u8> {
     use cms::signed_data::UnsignedAttributes;
     use der::asn1::{Any, ObjectIdentifier, OctetStringRef, SetOfVec};
-    use psign_sip_digest::timestamp::parse_time_stamp_resp_der;
+    use psign_core::timestamp::parse_time_stamp_resp_der;
     use x509_cert::attr::Attribute;
 
     const ID_AA_TIME_STAMP_TOKEN: ObjectIdentifier =
@@ -5246,8 +5246,8 @@ fn mode_portable_sign_azure_key_vault_signs_portable_formats_in_ordered_batch() 
         .expect("signed MSI");
     msi_digest::msi_digital_signature_pkcs7_der(&std::fs::read(&paths[2]).expect("read MSP"))
         .expect("signed MSP");
-    psign_sip_digest::msix_digest::verify_msix_digest_consistency(&paths[3]).expect("signed MSIX");
-    psign_sip_digest::msix_digest::verify_msix_digest_consistency(&paths[4]).expect("signed AppX");
+    psign_core::msix_digest::verify_msix_digest_consistency(&paths[3]).expect("signed MSIX");
+    psign_core::msix_digest::verify_msix_digest_consistency(&paths[4]).expect("signed AppX");
     assert!(
         std::fs::read_to_string(&paths[8])
             .expect("read signed script")
@@ -6384,7 +6384,7 @@ fn mode_portable_sign_uses_azure_key_vault_for_msixbundle() {
         .success()
         .stdout(predicate::str::contains("Signed:"));
 
-    psign_sip_digest::msix_digest::verify_msix_digest_consistency(&bundle_path)
+    psign_core::msix_digest::verify_msix_digest_consistency(&bundle_path)
         .expect("signed MSIX bundle verifies with portable AppxBundleSip digest semantics");
 
     // --skip-signed must detect the freshly signed bundle as signed.

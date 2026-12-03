@@ -1,6 +1,6 @@
 use assert_cmd::Command;
 use predicates::prelude::*;
-use psign_sip_digest::pe_embed;
+use psign_core::pe_embed;
 use std::path::Path;
 
 fn portable_remove(path: &Path) -> Command {

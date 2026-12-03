@@ -1,9 +1,9 @@
-//! JSON inspection of Authenticode PKCS#7 (see [`psign_authenticode_trust::inspect`]).
+//! JSON inspection of Authenticode PKCS#7 (see [`psign_core::inspect`]).
 
 use crate::CommandOutput;
 use crate::cli::{GlobalOpts, InspectSignatureArgs, InspectSignatureInput};
 use anyhow::{Context as _, Result};
-use psign_authenticode_trust::{inspect_authenticode_pkcs7_der, inspect_pe_authenticode};
+use psign_core::{inspect_authenticode_pkcs7_der, inspect_pe_authenticode};
 
 pub fn inspect_signature_command(
     args: &InspectSignatureArgs,

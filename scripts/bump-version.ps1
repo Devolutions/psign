@@ -84,11 +84,47 @@ function Update-RequiredRegex {
     }
 }
 
+function Update-WorkspaceCargoVersion {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Path
+    )
+
+    Update-RequiredRegex `
+        -Path $Path `
+        -Pattern '(?ms)(^\[workspace\.package\].*?^version\s*=\s*")([^"]+)(")' `
+        -Description "Cargo workspace package version" `
+        -Replacement {
+            param($match)
+            "$($match.Groups[1].Value)$Version$($match.Groups[3].Value)"
+        }
+
+    foreach ($dep in @('psign-core', 'psign-signing')) {
+        $escaped = [regex]::Escape($dep)
+        Update-RequiredRegex `
+            -Path $Path `
+            -Pattern "(?m)^($escaped\s*=\s*\{[^\r\n]*version\s*=\s*`"?)([^`"\s,\}]+)(`"[^\r\n]*\})" `
+            -Description "Cargo workspace dependency version ($dep)" `
+            -Replacement {
+                param($match)
+                "$($match.Groups[1].Value)$Version$($match.Groups[3].Value)"
+            }
+    }
+}
+
 function Update-CargoPackageVersion {
     param(
         [Parameter(Mandatory = $true)]
         [string]$Path
     )
+
+    $text = [System.IO.File]::ReadAllText($Path)
+    if ([regex]::IsMatch($text, '(?ms)^\[package\].*?^version\.workspace\s*=\s*true\b')) {
+        if ($Check) {
+            Write-Host "Verified workspace-inherited version in $Path"
+        }
+        return
+    }
 
     Update-RequiredRegex `
         -Path $Path `
@@ -211,7 +247,10 @@ function Assert-CargoLockVersions {
     }
 }
 
-$cargoManifests = @((Join-Path $repoRoot "Cargo.toml"))
+$rootCargoManifest = Join-Path $repoRoot "Cargo.toml"
+Update-WorkspaceCargoVersion -Path $rootCargoManifest
+
+$cargoManifests = @($rootCargoManifest)
 $cratesRoot = Join-Path $repoRoot "crates"
 if (Test-Path -LiteralPath $cratesRoot) {
     $cargoManifests += Get-ChildItem -LiteralPath $cratesRoot -Directory |

@@ -3,9 +3,9 @@ use crate::cli::{GlobalOpts, SignArgs, VerifyArgs};
 use crate::win::verify::output_with_verify_warnings;
 use crate::win::verify::run_embedded_for_target;
 use anyhow::{Context as _, Result, anyhow};
-use psign_sip_digest::pkcs7;
-use psign_sip_digest::rdp;
-use psign_sip_digest::zip_authenticode;
+use psign_core::pkcs7;
+use psign_core::rdp;
+use psign_core::zip_authenticode;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -99,7 +99,7 @@ fn sign_zip_comment_from_pfx(args: &SignArgs, digest: &str) -> Result<Option<Str
         .as_ref()
         .expect("can_sign_zip_directly_from_pfx checked PFX");
     let pfx_bytes = std::fs::read(pfx).with_context(|| format!("read PFX {}", pfx.display()))?;
-    let parsed_pfx = psign_authenticode_trust::pkcs12::parse_pfx_identity(
+    let parsed_pfx = psign_signing::pkcs12::parse_pfx_identity(
         &pfx_bytes,
         args.password.as_deref().unwrap_or_default(),
     )

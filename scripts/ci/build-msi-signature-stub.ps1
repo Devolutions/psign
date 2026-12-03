@@ -15,7 +15,7 @@ if (-not (Test-Path -LiteralPath $pe)) { throw "Missing PE fixture: $pe" }
 
 Push-Location $WorkspaceRoot
 try {
-    cargo run -p psign-sip-digest --bin psign-gen-msi-signature-stub --locked -- $pe $out
+    cargo run -p psign --bin psign-gen-msi-signature-stub --locked -- $pe $out
     if ($LASTEXITCODE -ne 0) { throw "psign-gen-msi-signature-stub failed" }
 }
 finally {

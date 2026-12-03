@@ -2,20 +2,20 @@ use crate::CommandOutput;
 use crate::cli::{AzureCredentialType, CodeArgs, DigestAlgorithm};
 use anyhow::{Context, Result, anyhow};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
+use psign_core::timestamp::{build_timestamp_request_bytes, parse_time_stamp_resp_der};
+use psign_core::{nuget, opc, vsix};
+use psign_core::{pe_digest, pe_embed, pkcs7, rdp, verify_pe};
+#[cfg(feature = "artifact-signing-rest")]
+use psign_signing::artifact_signing::{
+    CodesigningAuth, CodesigningAuthInput, CodesigningCredentialType, CodesigningSubmitParams,
+    DEFAULT_API_VERSION, resolve_codesigning_auth, submit_codesign_hash_signature_blocking,
+};
 #[cfg(feature = "azure-kv-sign")]
-use psign_azure_kv_rest::{
+use psign_signing::azure_kv::{
     KeyVaultCertificate, KvAuthParams, KvHashAlg, KvPublicKeyKind, acquire_kv_access_token,
     fetch_kv_certificate, kv_decode_cer_b64, kv_public_key_kind_from_cer_der,
     kv_sign_digest_from_certificate,
 };
-#[cfg(feature = "artifact-signing-rest")]
-use psign_codesigning_rest::{
-    CodesigningAuth, CodesigningAuthInput, CodesigningCredentialType, CodesigningSubmitParams,
-    DEFAULT_API_VERSION, resolve_codesigning_auth, submit_codesign_hash_signature_blocking,
-};
-use psign_opc_sign::{nuget, opc, vsix};
-use psign_sip_digest::timestamp::{build_timestamp_request_bytes, parse_time_stamp_resp_der};
-use psign_sip_digest::{pe_digest, pe_embed, pkcs7, rdp, verify_pe};
 use rsa::signature::{SignatureEncoding as _, Signer as _, hazmat::PrehashSigner as _};
 use serde::{Deserialize, Serialize};
 use sha2::Digest as _;
@@ -1249,15 +1249,13 @@ fn prepare_msix_family_bytes(
     }
     if has_flat_manifest || has_bundle_manifest {
         updated = if let Some(publisher) = publisher {
-            psign_sip_digest::appx_package::set_unsigned_msix_family_publisher_bytes(
+            psign_core::appx_package::set_unsigned_msix_family_publisher_bytes(
                 &updated, ext_hint, publisher,
             )
             .with_context(|| format!("update MSIX/AppX publisher for {label}"))?
         } else {
-            psign_sip_digest::appx_package::restage_unsigned_msix_family_bytes(
-                &updated, ext_hint, None,
-            )
-            .with_context(|| format!("restage unsigned MSIX/AppX layout for {label}"))?
+            psign_core::appx_package::restage_unsigned_msix_family_bytes(&updated, ext_hint, None)
+                .with_context(|| format!("restage unsigned MSIX/AppX layout for {label}"))?
         };
     }
     Ok(updated)
@@ -1455,8 +1453,7 @@ fn find_xml_root_start_tag(text: &str) -> Result<XmlStartTagSpan> {
 }
 
 fn pe_has_signature(bytes: &[u8]) -> bool {
-    psign_sip_digest::verify_pe::pe_pkcs7_signed_data_entry_count(bytes)
-        .is_ok_and(|count| count > 0)
+    psign_core::verify_pe::pe_pkcs7_signed_data_entry_count(bytes).is_ok_and(|count| count > 0)
 }
 
 fn package_has_signature(bytes: &[u8], format: &CodeFormat) -> Result<bool> {
@@ -1683,7 +1680,7 @@ fn post_rfc3161_timestamp_request(
     algorithm: DigestAlgorithm,
     message_imprint: &[u8],
 ) -> Result<Vec<u8>> {
-    let plan = psign_sip_digest::timestamp::Rfc3161TimestampRequestPlan {
+    let plan = psign_core::timestamp::Rfc3161TimestampRequestPlan {
         digest_alg_oid: timestamp_digest_oid(algorithm)?,
         nonce: None,
         cert_req: true,
@@ -2007,7 +2004,7 @@ impl CodeSigner {
             let key_bytes =
                 std::fs::read(key).with_context(|| format!("read {}", key.display()))?;
             if self.chain_certs.is_empty() {
-                return psign_sip_digest::pe_sign::sign_pe_image_rsa_sha256(
+                return psign_signing::pe_sign::sign_pe_image_rsa_sha256(
                     input_bytes,
                     &cert_bytes,
                     &key_bytes,
@@ -2241,7 +2238,7 @@ fn resolve_code_signer(args: &CodeArgs) -> Result<CodeSigner> {
     if let Some(pfx) = args.pfx.as_deref() {
         let bytes = std::fs::read(pfx).with_context(|| format!("read PFX '{}'", pfx.display()))?;
         let password = args.password.as_deref().unwrap_or("");
-        let parsed = psign_authenticode_trust::pkcs12::parse_pfx_identity(&bytes, password)
+        let parsed = psign_signing::pkcs12::parse_pfx_identity(&bytes, password)
             .with_context(|| format!("extract signer identity from PFX '{}'", pfx.display()))?;
         let mut chain_certs =
             Vec::with_capacity(parsed.chain_certs_der.len() + cli_chain_certs.len());

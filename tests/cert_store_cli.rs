@@ -1,7 +1,7 @@
 use assert_cmd::Command;
 use base64::Engine as _;
 use predicates::prelude::*;
-use psign_sip_digest::{cab_digest, pe_digest, pkcs7, verify_pe};
+use psign_core::{cab_digest, pe_digest, pkcs7, verify_pe};
 use rand::rngs::OsRng;
 use rsa::RsaPrivateKey;
 use rsa::pkcs1v15::SigningKey;
