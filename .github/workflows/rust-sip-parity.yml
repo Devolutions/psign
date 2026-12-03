@@ -80,7 +80,7 @@ jobs:
         run: cargo test -p psign-signing --features artifact-signing --test codesign_rest_mock --locked
 
       - name: Azure Key Vault REST helpers (library unit tests)
-        run: cargo test -p psign-signing --features azure-kv --lib azure_kv:: --locked
+        run: 'cargo test -p psign-signing --features azure-kv --lib azure_kv:: --locked'
 
   rust-sip-golden:
     runs-on: windows-2022
