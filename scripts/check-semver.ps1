@@ -1,13 +1,18 @@
 #requires -Version 7.0
 <#
 .SYNOPSIS
-Checks a release version against the previous release with cargo-semver-checks.
+Checks a release version against the previous release for Rust crates and NuGet packages.
 
 .DESCRIPTION
 Finds the previous release tag (highest stable vX.Y.Z tag lower than -Version), derives the
 Cargo SemVer release type of the bump (0.y.z: a y bump is breaking), and runs
-`cargo semver-checks` on every publishable workspace crate. Crates that did not exist in the
-previous release have no baseline and are skipped.
+`cargo semver-checks` on every publishable workspace crate.
+
+The managed NuGet libraries (Devolutions.Psign.Core, Devolutions.Psign.Signing) follow the same
+rules: they are packed with .NET SDK package validation against the previous release on
+nuget.org. Removed or changed APIs require a major release; additions require a minor release.
+
+Crates and packages that did not exist in the previous release have no baseline and are skipped.
 
 With -Suggest, prints the smallest version the current source allows instead of checking one.
 
@@ -146,6 +151,108 @@ function Invoke-SemverChecks {
     [pscustomobject]@{ ExitCode = $exitCode; Output = ($output -join "`n") }
 }
 
+$releaseTypeRank = @{ patch = 0; minor = 1; major = 2 }
+
+# Managed libraries published to nuget.org. Devolutions.Psign.Tool wraps the native CLI and has no managed API.
+$dotnetPackages = @('Devolutions.Psign.Core', 'Devolutions.Psign.Signing')
+
+function Test-NuGetPackageVersion {
+    param(
+        [Parameter(Mandatory = $true)][string]$Id,
+        [Parameter(Mandatory = $true)][string]$Version
+    )
+
+    $uri = "https://api.nuget.org/v3-flatcontainer/$($Id.ToLowerInvariant())/index.json"
+    try {
+        $index = Invoke-RestMethod -Uri $uri
+    }
+    catch {
+        $response = $_.Exception.PSObject.Properties['Response']
+        if ($response -and $response.Value -and [int]$response.Value.StatusCode -eq 404) {
+            return $false
+        }
+        throw
+    }
+    @($index.versions) -contains $Version.ToLowerInvariant()
+}
+
+# Packs the project with SDK package validation against the baseline from nuget.org and returns
+# the API compatibility diagnostics. Strict mode also reports additions.
+function Invoke-PackageValidation {
+    param(
+        [Parameter(Mandatory = $true)][string]$Project,
+        [Parameter(Mandatory = $true)][string]$PackageVersion,
+        [Parameter(Mandatory = $true)][string]$BaselineVersion,
+        [switch]$Strict
+    )
+
+    $outputDir = Join-Path $repoRoot ('target/semver-nuget/' + [guid]::NewGuid().ToString('N'))
+    $arguments = @(
+        'pack', $Project, '-c', 'Release', '-o', $outputDir, '-nologo', '-tl:off',
+        '-consoleLoggerParameters:NoSummary;ForceNoAlign',
+        "-p:Version=$PackageVersion",
+        '-p:EnablePackageValidation=true',
+        "-p:PackageValidationBaselineVersion=$BaselineVersion"
+    )
+    if ($Strict) {
+        $arguments += '-p:EnableStrictModeForBaselineValidation=true'
+    }
+
+    Write-Host "dotnet $($arguments -join ' ')"
+    # Package validation is incremental; without its semaphore a re-run (e.g. strict mode) would be skipped.
+    $objDir = Join-Path (Split-Path -Parent $Project) 'obj'
+    if (Test-Path -LiteralPath $objDir) {
+        Get-ChildItem -LiteralPath $objDir -Recurse -File -Filter 'Microsoft.NET.ApiCompat.ValidatePackage.semaphore' |
+            Remove-Item -Force
+    }
+    try {
+        $output = & dotnet @arguments 2>&1 | ForEach-Object { "$_" }
+        $exitCode = $LASTEXITCODE
+    }
+    finally {
+        if (Test-Path -LiteralPath $outputDir) {
+            Remove-Item -LiteralPath $outputDir -Recurse -Force
+        }
+    }
+
+    $diagnostics = @($output | Where-Object { $_ -match 'error (CP|PKV)\d{4}' } | Sort-Object -Unique)
+    if ($exitCode -ne 0 -and $diagnostics.Count -eq 0) {
+        $output | ForEach-Object { Write-Host $_ }
+        throw "dotnet pack failed for $Project with exit code $exitCode."
+    }
+
+    # Strict mode requires identical assembly versions, which a release never has.
+    @($diagnostics | Where-Object { $_ -notmatch 'error CP0003' })
+}
+
+# Returns the smallest release type the managed API changes require: removals or signature changes
+# are 'major', additions are 'minor'. Additions are only probed when -ReleaseType is 'patch'.
+function Get-DotnetRequiredReleaseType {
+    param(
+        [Parameter(Mandatory = $true)][string]$Package,
+        [Parameter(Mandatory = $true)][string]$PackageVersion,
+        [Parameter(Mandatory = $true)][string]$BaselineVersion,
+        [Parameter(Mandatory = $true)][string]$ReleaseType
+    )
+
+    $project = Join-Path $repoRoot "dotnet/src/$Package/$Package.csproj"
+    $breaking = @(Invoke-PackageValidation -Project $project -PackageVersion $PackageVersion -BaselineVersion $BaselineVersion)
+    if ($breaking.Count -gt 0) {
+        $breaking | ForEach-Object { Write-Host $_ }
+        return 'major'
+    }
+    if ($ReleaseType -ne 'patch') {
+        return 'minor'
+    }
+
+    $additions = @(Invoke-PackageValidation -Project $project -PackageVersion $PackageVersion -BaselineVersion $BaselineVersion -Strict)
+    if ($additions.Count -gt 0) {
+        $additions | ForEach-Object { Write-Host $_ }
+        return 'minor'
+    }
+    'patch'
+}
+
 cargo semver-checks --version *> $null
 if ($LASTEXITCODE -ne 0) {
     throw 'cargo-semver-checks is not installed. Install it with: cargo install cargo-semver-checks --locked'
@@ -190,6 +297,24 @@ foreach ($crate in $crates) {
     }
 }
 
+$baselinePackageVersion = $baselineVersion.ToString()
+$dotnetChecked = @()
+foreach ($package in $dotnetPackages) {
+    if (Test-NuGetPackageVersion -Id $package -Version $baselinePackageVersion) {
+        $dotnetChecked += $package
+    }
+    else {
+        Write-Host "${package}: $baselinePackageVersion is not on nuget.org; no baseline to check."
+    }
+}
+
+if ($dotnetChecked.Count -gt 0) {
+    dotnet --version *> $null
+    if ($LASTEXITCODE -ne 0) {
+        throw 'The .NET SDK is required to validate the NuGet packages against the previous release.'
+    }
+}
+
 if ($Suggest) {
     $minimum = 'patch'
     if ($checked.Count -gt 0) {
@@ -201,6 +326,16 @@ if ($Suggest) {
             else {
                 throw "cargo semver-checks failed with exit code $($result.ExitCode)."
             }
+        }
+    }
+
+    $packageVersion = Get-NextVersion -From $baselineVersion -ReleaseType 'major'
+    foreach ($package in $dotnetChecked) {
+        if ($minimum -eq 'major') { break }
+        $required = Get-DotnetRequiredReleaseType -Package $package -PackageVersion $packageVersion -BaselineVersion $baselinePackageVersion -ReleaseType 'patch'
+        Write-Host "${package}: requires a $required release."
+        if ($releaseTypeRank[$required] -gt $releaseTypeRank[$minimum]) {
+            $minimum = $required
         }
     }
 
@@ -218,14 +353,37 @@ if ($Suggest) {
 $releaseType = Get-ReleaseType -From $baselineVersion -To $target
 Write-Host "Previous release: $baselineTag; $baselineVersion -> $target is a $releaseType release (Cargo SemVer)."
 
+$violations = @()
 if ($checked.Count -eq 0) {
     Write-Host 'No published crates to check.'
-    return
+}
+else {
+    $result = Invoke-SemverChecks -Crates $checked -Revision $baselineTag -ReleaseType $releaseType
+    if ($result.ExitCode -ne 0) {
+        $violations += 'Rust crates (see the cargo semver-checks report above)'
+    }
 }
 
-$result = Invoke-SemverChecks -Crates $checked -Revision $baselineTag -ReleaseType $releaseType
-if ($result.ExitCode -ne 0) {
-    throw "Version $target violates semantic versioning against $baselineTag; see the cargo semver-checks report above. Run scripts/check-semver.ps1 -Suggest for the minimum version."
+if ($releaseType -eq 'major') {
+    Write-Host 'Major release: NuGet package API changes are allowed.'
+}
+elseif ($dotnetChecked.Count -eq 0) {
+    Write-Host 'No published NuGet packages to check.'
+}
+else {
+    foreach ($package in $dotnetChecked) {
+        $required = Get-DotnetRequiredReleaseType -Package $package -PackageVersion $target.ToString() -BaselineVersion $baselinePackageVersion -ReleaseType $releaseType
+        if ($releaseTypeRank[$required] -gt $releaseTypeRank[$releaseType]) {
+            $violations += "$package (requires a $required release; see the package validation errors above)"
+        }
+        else {
+            Write-Host "${package}: API changes are compatible with a $releaseType release."
+        }
+    }
+}
+
+if ($violations.Count -gt 0) {
+    throw "Version $target violates semantic versioning against ${baselineTag}: $($violations -join '; '). Run scripts/check-semver.ps1 -Suggest for the minimum version."
 }
 
 Write-Host "Version $target satisfies semantic versioning against $baselineTag."

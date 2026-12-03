@@ -6,7 +6,7 @@ param(
 
     [switch]$Check,
 
-    # Skip the cargo-semver-checks gate against the previous release tag (scripts/check-semver.ps1).
+    # Skip the semantic versioning gate against the previous release (scripts/check-semver.ps1).
     [switch]$SkipSemverCheck
 )
 

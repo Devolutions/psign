@@ -45,7 +45,7 @@ On Linux/macOS, match **`ci-unix`** by running **`bash scripts/linux-portable-va
 
 **Windows-only parity** (when changing verify/sign/timestamp behavior): build **`psign`** and run **`scripts/run-parity-diff.ps1`** or **`scripts/ci/run-exhaustive-parity-ci.ps1`** with env vars described in **`docs/ci-parity.md`**.
 
-**Version bumps:** only through **`pwsh ./scripts/bump-version.ps1 -Version <version>`**, which enforces Rust semantic versioning against the previous release tag via **`scripts/check-semver.ps1`** (needs **`cargo-semver-checks`**). Follow **`.github/skills/bump-version/SKILL.md`**.
+**Version bumps:** only through **`pwsh ./scripts/bump-version.ps1 -Version <version>`**, which enforces semantic versioning for the Rust crates (**`cargo-semver-checks`**) and the managed NuGet libraries (.NET SDK package validation) against the previous release via **`scripts/check-semver.ps1`**. Follow **`.github/skills/bump-version/SKILL.md`**.
 
 ## Documentation map
 

@@ -69,6 +69,13 @@ jobs:
           rustup default stable
           cargo install cargo-semver-checks --locked
 
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+
       - name: Enforce semantic versioning against the previous release
         shell: pwsh
         env:
