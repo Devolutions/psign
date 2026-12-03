@@ -4,7 +4,10 @@ param(
 
     [switch]$SkipCargoLock,
 
-    [switch]$Check
+    [switch]$Check,
+
+    # Skip the cargo-semver-checks gate against the previous release tag (scripts/check-semver.ps1).
+    [switch]$SkipSemverCheck
 )
 
 $ErrorActionPreference = "Stop"
@@ -22,6 +25,10 @@ if ($Version -notmatch '^\d+\.\d+\.\d+([-.][0-9A-Za-z.-]+)?$') {
 
 if ($Check -and $SkipCargoLock) {
     throw "-Check cannot be combined with -SkipCargoLock."
+}
+
+if (-not $Check -and -not $SkipSemverCheck) {
+    & (Join-Path $PSScriptRoot "check-semver.ps1") -Version $Version
 }
 
 function Set-FileText {
