@@ -28,6 +28,9 @@ BeforeDiscovery {
     }
     catch {
     }
+
+    # Only Windows key storage honours a non-exportable PKCS#12 import; Unix runtimes always allow export.
+    $script:SkipNotExportable = $script:SkipCertificateObject -or -not $IsWindows
 }
 
 BeforeAll {
@@ -118,7 +121,7 @@ Describe 'Set-PsignSignature with ML-DSA' {
         $sig.Status | Should -Be 'Valid'
     }
 
-    It 'reports a clear error for a non-exportable ML-DSA key' -Skip:$script:SkipCertificateObject {
+    It 'reports a clear error for a non-exportable ML-DSA key' -Skip:$script:SkipNotExportable {
         $path = New-UnsignedScript 'not-exportable.ps1'
         $cert = Get-MlDsaCertificate 'ml-dsa-44' -NotExportable
 

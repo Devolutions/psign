@@ -644,7 +644,17 @@ public sealed class SetPsignSignatureCommand : PSCmdlet
                 VerificationFlags = X509VerificationFlags.AllowUnknownCertificateAuthority,
             },
         };
-        chain.Build(cert);
+        try
+        {
+            chain.Build(cert);
+        }
+        catch (CryptographicException ex)
+        {
+            // Chain building only adds intermediates the platform can find; platforms that do not know the key or
+            // signature algorithm (for example ML-DSA before Windows Server 2025) throw instead of returning a status.
+            WriteVerbose($"Skipping platform chain building for {cert.Subject}: {ex.Message}");
+            return [];
+        }
 
         List<string> encoded = [];
         foreach (X509ChainElement element in chain.ChainElements)
