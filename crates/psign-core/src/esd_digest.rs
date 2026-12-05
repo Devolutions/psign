@@ -193,6 +193,99 @@ pub fn read_embedded_pkcs7(path: &Path, header: &[u8; WIM_HEADER_PACKED_SIZE]) -
     Ok(out)
 }
 
+/// DWORD at `0xB8` written by `EsdSip` signing next to the PKCS#7 length (excluded from the hash).
+const OFF_SIGNATURE_VERSION: usize = 0xB8;
+const SIGNATURE_VERSION: u32 = 0x0001_0001;
+
+/// A WIM/ESD image staged for signing: the packed header with the signature offset filled in.
+#[derive(Clone, Debug)]
+pub struct PreparedWimSignature {
+    header: [u8; WIM_HEADER_PACKED_SIZE],
+    signature_offset: u64,
+}
+
+impl PreparedWimSignature {
+    /// File offset where the PKCS#7 is written; every byte before it is hashed.
+    pub fn signature_offset(&self) -> u64 {
+        self.signature_offset
+    }
+
+    /// `EsdSip` image digest of `path` as it will be hashed once signed.
+    pub fn digest(&self, path: &Path, kind: PeAuthenticodeHashKind) -> Result<Vec<u8>> {
+        compute_wim_image_digest_from_header(path, &self.header, kind)
+    }
+
+    /// Write the signed image to `output`: the hashed prefix of `source`, the updated header and the
+    /// PKCS#7 blob. `source` and `output` may be the same path.
+    pub fn write_signed(&self, source: &Path, output: &Path, pkcs7_der: &[u8]) -> Result<()> {
+        let pkcs7_len = u32::try_from(pkcs7_der.len())
+            .map_err(|_| anyhow!("WIM/ESD signature is too large"))?;
+        if source != output {
+            std::fs::copy(source, output)
+                .map_err(|e| anyhow!("copy {} to {}: {e}", source.display(), output.display()))?;
+        }
+        let mut header = self.header;
+        header[OFF_PKCS7_CB..OFF_PKCS7_CB + 4].copy_from_slice(&pkcs7_len.to_le_bytes());
+        header[OFF_SIGNATURE_VERSION..OFF_SIGNATURE_VERSION + 4]
+            .copy_from_slice(&SIGNATURE_VERSION.to_le_bytes());
+        let mut f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(output)
+            .map_err(|e| anyhow!("open {}: {e}", output.display()))?;
+        f.set_len(self.signature_offset)?;
+        f.seek(std::io::SeekFrom::Start(0))?;
+        std::io::Write::write_all(&mut f, &header)?;
+        f.seek(std::io::SeekFrom::Start(self.signature_offset))?;
+        std::io::Write::write_all(&mut f, pkcs7_der)?;
+        std::io::Write::flush(&mut f)?;
+        Ok(())
+    }
+}
+
+/// Stage a WIM/ESD image for (re-)signing the way `EsdSip.dll` does: the signature goes at the end
+/// of the hashed image (`GetHashDataOffset`, or the existing signature offset when re-signing) and
+/// that offset is recorded in the header QWORD at `0xBC`, which is part of the hash.
+pub fn prepare_wim_for_signing(path: &Path) -> Result<PreparedWimSignature> {
+    let mut f = File::open(path)?;
+    let len = f.metadata()?.len();
+    let mut header = [0u8; WIM_HEADER_PACKED_SIZE];
+    f.read_exact(&mut header)
+        .map_err(|e| anyhow!("read WIM/ESD header: {e}"))?;
+    validate_wim_header_prefix(&header)?;
+    let existing_cb = read_u32_le(header.as_slice(), OFF_PKCS7_CB)?;
+    let existing_off = read_u64_le(header.as_slice(), OFF_HASH_END_OR_SIG_OFF)?;
+    let signature_offset = if existing_cb != 0 && existing_off != 0 {
+        if existing_off > len {
+            return Err(anyhow!(
+                "existing WIM/ESD signature offset {existing_off} exceeds file size {len}"
+            ));
+        }
+        existing_off
+    } else {
+        let end = get_hash_data_offset(&header)?;
+        if end < WIM_HEADER_PACKED_SIZE as u64 || end > len {
+            return Err(anyhow!(
+                "WIM/ESD header resources end at {end}, outside the {len}-byte file"
+            ));
+        }
+        if end != len {
+            return Err(anyhow!(
+                "WIM/ESD image has {} bytes after its last header resource; refusing to overwrite them with a signature",
+                len - end
+            ));
+        }
+        end
+    };
+    header[OFF_PKCS7_CB..OFF_HASH_END_OR_SIG_OFF].fill(0);
+    header[OFF_HASH_END_OR_SIG_OFF..OFF_HASH_END_OR_SIG_OFF + 8]
+        .copy_from_slice(&signature_offset.to_le_bytes());
+    Ok(PreparedWimSignature {
+        header,
+        signature_offset,
+    })
+}
+
 /// Compare PKCS#7 indirect digest with a Rust ESD/WIM SIP prefix hash (`EsdSipVerifyHash` semantics).
 pub fn verify_wim_esd_digest_consistency(path: &Path) -> Result<()> {
     let mut head = [0u8; WIM_HEADER_PACKED_SIZE];
@@ -219,6 +312,40 @@ pub fn verify_wim_esd_digest_consistency(path: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn prepared_wim_re_sign_reuses_signature_offset_and_digest() {
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/generated-unsigned/wim-esd");
+        let dir = tempfile::tempdir().expect("tempdir");
+        for name in ["tiny.wim", "tiny.esd"] {
+            let unsigned = fixtures.join(name);
+            let prepared = prepare_wim_for_signing(&unsigned).expect("prepare unsigned");
+            let kind = PeAuthenticodeHashKind::Sha256;
+            let digest = prepared.digest(&unsigned, kind).expect("digest");
+            let once = dir.path().join(format!("once-{name}"));
+            prepared
+                .write_signed(&unsigned, &once, &[0x30, 0x03, 1, 2, 3])
+                .expect("sign");
+            let bytes = std::fs::read(&once).unwrap();
+            let offset = prepared.signature_offset() as usize;
+            assert_eq!(bytes.len(), offset + 5);
+            assert_eq!(&bytes[0xB4..0xB8], &5u32.to_le_bytes());
+            assert_eq!(&bytes[0xB8..0xBC], &0x0001_0001u32.to_le_bytes());
+
+            let again = prepare_wim_for_signing(&once).expect("prepare signed");
+            assert_eq!(again.signature_offset(), prepared.signature_offset());
+            assert_eq!(again.digest(&once, kind).unwrap(), digest);
+            let twice = dir.path().join(format!("twice-{name}"));
+            again
+                .write_signed(&once, &twice, &[0x30, 0x01, 9])
+                .expect("re-sign");
+            assert_eq!(
+                std::fs::metadata(&twice).unwrap().len() as usize,
+                offset + 3
+            );
+        }
+    }
 
     fn write_temp_wim(name: &str, bytes: &[u8]) -> std::path::PathBuf {
         let p = std::env::temp_dir().join(format!(

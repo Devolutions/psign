@@ -87,6 +87,8 @@ After merging, dispatch the release workflow on `master` with `publish_nuget=tru
 
 The canonical **`psign-tool`** CLI (package **`psign`**) supports an optional backend selector: **`--mode auto|windows|portable`**. When omitted, **`auto`** is used; **`PSIGN_TOOL_MODE`** can set the same default for parity automation. Windows mode uses Win32 APIs and registered SIP DLLs. Portable mode and the **`psign-tool portable ...`** namespace use the cross-platform Rust libraries **`psign-core`** and **`psign-signing`** without **`WinVerifyTrust`** or the OS trust store.
 
+**Post-quantum signatures:** pure ML-DSA-44/65/87 Authenticode signing and verification (the AD CS code-signing parameter sets) — see [`docs/ml-dsa-authenticode.md`](docs/ml-dsa-authenticode.md).
+
 **Feature gaps vs native `signtool`, AzureSignTool, and Azure Artifact Signing:** [`docs/gap-analysis-signing-platforms.md`](docs/gap-analysis-signing-platforms.md). **Linux workflows (verify, REST hash sign, hybrid embed):** [`docs/linux-signing-pipelines.md`](docs/linux-signing-pipelines.md). For Key Vault **`RS256`** over CMS authenticated attributes (not the PE image hash), use **`psign-tool portable pe-signer-rs256-prehash`** — see [`docs/migration-azuresigntool.md`](docs/migration-azuresigntool.md).
 
 From the repo root (see [`docs/roadmap-authenticode-linux.md`](docs/roadmap-authenticode-linux.md)):

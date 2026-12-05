@@ -27,6 +27,9 @@ public enum PortableFileFormat
     AppInstaller,
     PowerShellScript,
     WshScript,
+
+    /// <summary>Windows imaging (<c>.wim</c>) and electronic software download (<c>.esd</c>) images (<c>EsdSip</c>).</summary>
+    Wim,
     Unknown,
 }
 

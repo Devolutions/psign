@@ -178,7 +178,9 @@ public class PortableCertStoreTests
         Assert.Equal($"private key for SHA1 thumbprint {report.ThumbprintSha1} was not found in CurrentUser\\MY", e.Message);
 
         var mismatch = Assert.Throws<PsignException>(() => store.Import(new CertStoreSelection(storeDir), signer.CertPath, dir.File("other.key")));
-        Assert.Equal("private key does not match certificate public key", mismatch.Message);
+        Assert.Equal(
+            $"parse private key '{dir.File("other.key")}'; expected PEM unencrypted PKCS#8 (BEGIN PRIVATE KEY): private key does not match certificate public key",
+            mismatch.FullMessage);
 
         var resolve = Assert.Throws<PsignException>(() => store.ResolveSigningIdentity(storeDir, false, "MY", report.ThumbprintSha1));
         Assert.StartsWith($"resolve private key for SHA1 {report.ThumbprintSha1} in CurrentUser\\MY", resolve.Message, StringComparison.Ordinal);

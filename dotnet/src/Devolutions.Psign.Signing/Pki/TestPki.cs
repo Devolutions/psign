@@ -5,6 +5,7 @@ using System.Text;
 using System.Text.Json.Nodes;
 using Devolutions.Psign.Core;
 using Devolutions.Psign.Core.Asn1;
+using Devolutions.Psign.Core.Crypto;
 using Devolutions.Psign.Core.Json;
 using Devolutions.Psign.Core.X509;
 using Devolutions.Psign.Signing.Internal;
@@ -26,7 +27,66 @@ public sealed record TlsServerCertSpec(
     uint ValidityDays = 365,
     int KeyBits = 2048);
 
-/// <summary>CA signing material used to issue leaf certificates (Rust <c>CaIssuerMaterial</c>).</summary>
+/// <summary>
+/// Public-key algorithm of a generated test certificate key (Rust <c>TestPkiKeyAlgorithm</c>). RSA (the default) uses the
+/// spec's <c>KeyBits</c>; ML-DSA keys are pure FIPS 204 keys whose size is fixed by the parameter set (ML-DSA-44, -65,
+/// -87). Certificates issued by an ML-DSA CA are signed with <c>id-ml-dsa-*</c> (RFC 9881, absent parameters); those
+/// issued by an RSA CA keep <c>sha256WithRSAEncryption</c>.
+/// </summary>
+public readonly record struct TestPkiKeyAlgorithm
+{
+    private TestPkiKeyAlgorithm(MlDsaParameterSet? mlDsa) => MlDsa = mlDsa;
+
+    /// <summary>The ML-DSA parameter set, or <c>null</c> for RSA.</summary>
+    public MlDsaParameterSet? MlDsa { get; }
+
+    /// <summary>RSA with the spec's key size (2048, 3072, or 4096).</summary>
+    public static TestPkiKeyAlgorithm Rsa => default;
+
+    /// <summary>Every supported algorithm, in CLI listing order.</summary>
+    public static IReadOnlyList<TestPkiKeyAlgorithm> All { get; } =
+        [Rsa, FromMlDsa(MlDsaParameterSet.MlDsa44), FromMlDsa(MlDsaParameterSet.MlDsa65), FromMlDsa(MlDsaParameterSet.MlDsa87)];
+
+    /// <summary>Whether this is RSA.</summary>
+    public bool IsRsa => MlDsa is null;
+
+    /// <summary>Canonical lower-case name (<c>rsa</c>, <c>ml-dsa-44</c>, <c>ml-dsa-65</c>, <c>ml-dsa-87</c>).</summary>
+    public string Name => MlDsa switch
+    {
+        null => "rsa",
+        MlDsaParameterSet.MlDsa44 => "ml-dsa-44",
+        MlDsaParameterSet.MlDsa65 => "ml-dsa-65",
+        _ => "ml-dsa-87",
+    };
+
+    /// <summary>Pure ML-DSA with <paramref name="set"/>.</summary>
+    public static TestPkiKeyAlgorithm FromMlDsa(MlDsaParameterSet set) => new(set);
+
+    /// <summary>Parse <c>rsa</c> or an ML-DSA name (see <see cref="MlDsaX509.FromName"/>); Rust <c>FromStr</c>.</summary>
+    public static TestPkiKeyAlgorithm Parse(string value)
+    {
+        var trimmed = value.Trim();
+        if (trimmed.Equals("rsa", StringComparison.OrdinalIgnoreCase))
+        {
+            return Rsa;
+        }
+
+        return MlDsaX509.FromName(trimmed) is { } set
+            ? FromMlDsa(set)
+            : throw new PsignException($"unsupported key algorithm '{trimmed}'; supported values are rsa, ml-dsa-44, ml-dsa-65, ml-dsa-87");
+    }
+
+    /// <summary>Algorithm of PKCS#8 key material (RSA or ML-DSA).</summary>
+    public static TestPkiKeyAlgorithm Of(PrivateKeyMaterial key) =>
+        key.MlDsaKey is { } mlDsa ? FromMlDsa(mlDsa.ParameterSet) : Rsa;
+
+    public override string ToString() => Name;
+}
+
+/// <summary>
+/// CA signing material used to issue leaf certificates (Rust <c>CaIssuerMaterial</c> / <c>TestCaIssuer</c>): an RSA or
+/// ML-DSA CA key.
+/// </summary>
 public sealed class CaIssuerMaterial
 {
     internal CaIssuerMaterial(CertificateInfo certificate, PrivateKeyMaterial privateKey, IReadOnlyList<byte[]> extraChainCertificatesDer)
@@ -41,6 +101,9 @@ public sealed class CaIssuerMaterial
     public byte[] CertificateDer => Certificate.RawData;
 
     public PrivateKeyMaterial PrivateKey { get; }
+
+    /// <summary>Key algorithm of <see cref="PrivateKey"/>.</summary>
+    public TestPkiKeyAlgorithm KeyAlgorithm => TestPkiKeyAlgorithm.Of(PrivateKey);
 
     public IReadOnlyList<byte[]> ExtraChainCertificatesDer { get; }
 }
@@ -155,18 +218,29 @@ public static class TestPki
     /// <summary>Time source (overridable for tests).</summary>
     internal static Func<DateTimeOffset> UtcNow { get; set; } = () => DateTimeOffset.UtcNow;
 
-    /// <summary>Load CA signing material from a PKCS#12 archive (Rust <c>load_ca_issuer_from_pfx</c>).</summary>
-    public static CaIssuerMaterial LoadCaIssuerFromPfx(byte[] pfx, string password)
+    /// <summary>Load RSA CA signing material from a PKCS#12 archive (Rust <c>load_ca_issuer_from_pfx</c>).</summary>
+    public static CaIssuerMaterial LoadCaIssuerFromPfx(byte[] pfx, string password) =>
+        RequireRsaIssuer(LoadTestCaIssuerFromPfx(pfx, password));
+
+    /// <summary>
+    /// Load RSA CA signing material from separate certificate (DER / PEM) and RSA private key (DER / PEM) bytes
+    /// (Rust <c>load_ca_issuer_from_cert_and_key</c>).
+    /// </summary>
+    public static CaIssuerMaterial LoadCaIssuerFromCertAndKey(byte[] certBytes, byte[] keyBytes, IReadOnlyList<byte[]>? extraChainCertificatesDer = null) =>
+        RequireRsaIssuer(LoadTestCaIssuerFromCertAndKey(certBytes, keyBytes, extraChainCertificatesDer));
+
+    /// <summary>Load RSA or ML-DSA CA signing material from a PKCS#12 archive (Rust <c>load_test_ca_issuer_from_pfx</c>).</summary>
+    public static CaIssuerMaterial LoadTestCaIssuerFromPfx(byte[] pfx, string password)
     {
         var parsed = Pkcs12Identity.Parse(pfx, password);
-        return BuildCaIssuerMaterial(parsed.SignerCertificateDer, parsed.PrivateKey, parsed.ChainCertificatesDer.ToList());
+        return BuildTestCaIssuer(parsed.SignerCertificateDer, Encoding.ASCII.GetBytes(parsed.PrivateKeyPem), parsed.ChainCertificatesDer.ToList());
     }
 
     /// <summary>
-    /// Load CA signing material from separate certificate (DER / PEM) and RSA private key (DER / PEM) bytes
-    /// (Rust <c>load_ca_issuer_from_cert_and_key</c>).
+    /// Load RSA or ML-DSA CA signing material from separate certificate (DER / PEM) and PKCS#8 / PKCS#1 private key
+    /// (DER / PEM) bytes (Rust <c>load_test_ca_issuer_from_cert_and_key</c>).
     /// </summary>
-    public static CaIssuerMaterial LoadCaIssuerFromCertAndKey(byte[] certBytes, byte[] keyBytes, IReadOnlyList<byte[]>? extraChainCertificatesDer = null)
+    public static CaIssuerMaterial LoadTestCaIssuerFromCertAndKey(byte[] certBytes, byte[] keyBytes, IReadOnlyList<byte[]>? extraChainCertificatesDer = null)
     {
         CertificateInfo cert;
         try
@@ -178,20 +252,63 @@ public static class TestPki
             throw new PsignException("parse CA certificate", e);
         }
 
-        PrivateKeyMaterial key;
+        return BuildTestCaIssuer(cert.RawData, keyBytes, extraChainCertificatesDer?.ToList() ?? []);
+    }
+
+    private static CaIssuerMaterial RequireRsaIssuer(CaIssuerMaterial issuer)
+    {
+        if (!issuer.KeyAlgorithm.IsRsa)
+        {
+            throw new PsignException($"CA private key is {issuer.KeyAlgorithm.Name}, not RSA; load it with load_test_ca_issuer_from_pfx / load_test_ca_issuer_from_cert_and_key");
+        }
+
+        return issuer;
+    }
+
+    /// <summary>Rust <c>build_test_ca_issuer</c>: CA check, then an ML-DSA key (if the bytes carry one) or an RSA key.</summary>
+    private static CaIssuerMaterial BuildTestCaIssuer(byte[] certDer, byte[] keyBytes, List<byte[]> extraChain)
+    {
+        var cert = ParseCaCertificate(certDer);
+        MlDsaPrivateKey? mlDsa;
         try
         {
-            key = PrivateKeyLoader.ParseRsaPrivateKeyMaterial(keyBytes);
+            mlDsa = MlDsaPrivateKey.FromPemOrDer(keyBytes);
         }
         catch (PsignException e)
         {
-            throw new PsignException("parse CA RSA private key", e);
+            throw new PsignException("parse CA ML-DSA private key", e);
         }
 
-        return BuildCaIssuerMaterial(cert.RawData, key, extraChainCertificatesDer?.ToList() ?? []);
+        PrivateKeyMaterial key;
+        if (mlDsa is not null)
+        {
+            key = PrivateKeyMaterial.FromMlDsa(mlDsa);
+        }
+        else
+        {
+            try
+            {
+                key = PrivateKeyLoader.ParseRsaPrivateKeyMaterial(keyBytes);
+            }
+            catch (PsignException e)
+            {
+                throw new PsignException("parse CA RSA private key", e);
+            }
+        }
+
+        try
+        {
+            key.EnsureMatchesCertificate(cert);
+        }
+        catch (PsignException e)
+        {
+            throw new PsignException("verify CA private key matches CA certificate", e);
+        }
+
+        return new CaIssuerMaterial(cert, key, extraChain);
     }
 
-    internal static CaIssuerMaterial BuildCaIssuerMaterial(byte[] certDer, PrivateKeyMaterial key, List<byte[]> extraChain)
+    private static CertificateInfo ParseCaCertificate(byte[] certDer)
     {
         CertificateInfo cert;
         try
@@ -208,7 +325,14 @@ public static class TestPki
             throw new PsignException($"issuer certificate '{DistinguishedName.FormatWindows(cert.Subject)}' is not a CA certificate (BasicConstraints CA=true required)");
         }
 
-        if (key.Algorithm != PrivateKeyAlgorithm.Rsa)
+        return cert;
+    }
+
+    /// <summary>CA material from an already-parsed RSA or ML-DSA key (used by <see cref="GeneratedCertMaterial.AsIssuer"/>).</summary>
+    internal static CaIssuerMaterial BuildCaIssuerMaterial(byte[] certDer, PrivateKeyMaterial key, List<byte[]> extraChain)
+    {
+        var cert = ParseCaCertificate(certDer);
+        if (key.Algorithm is not (PrivateKeyAlgorithm.Rsa or PrivateKeyAlgorithm.MlDsa))
         {
             throw new PsignException("parse CA RSA private key", new PsignException($"private key algorithm {key.AlgorithmOid} is not RSA"));
         }
@@ -226,18 +350,26 @@ public static class TestPki
     }
 
     /// <summary>Generate a self-signed X.509 v3 Root CA certificate and RSA key (Rust <c>generate_root_ca</c>).</summary>
-    public static GeneratedCertMaterial GenerateRootCa(RootCaSpec spec)
+    public static GeneratedCertMaterial GenerateRootCa(RootCaSpec spec) => GenerateRootCa(spec, TestPkiKeyAlgorithm.Rsa);
+
+    /// <summary>
+    /// Generate a self-signed X.509 v3 Root CA certificate with an RSA (<c>spec.KeyBits</c>) or ML-DSA key (Rust
+    /// <c>generate_root_ca_with_key_algorithm</c>).
+    /// </summary>
+    public static GeneratedCertMaterial GenerateRootCa(RootCaSpec spec, TestPkiKeyAlgorithm keyAlgorithm)
     {
-        ValidateKeyBits(spec.KeyBits);
+        if (keyAlgorithm.IsRsa)
+        {
+            ValidateKeyBits(spec.KeyBits);
+        }
+
         if (spec.ValidityDays == 0)
         {
             throw new PsignException("validity_days must be at least 1");
         }
 
         var subject = DistinguishedName.Parse(spec.Subject);
-        using var rsa = RSA.Create(spec.KeyBits);
-        var key = PrivateKeyMaterial.FromRsa(rsa);
-        var spki = rsa.ExportSubjectPublicKeyInfo();
+        var (key, spki) = GenerateKey(keyAlgorithm, spec.KeyBits);
 
         var now = UtcNow();
         var notBefore = now - NotBeforeClockSkew;
@@ -250,7 +382,7 @@ public static class TestPki
             Extension(OidKeyUsage, true, KeyUsage(KuKeyCertSign, KuCrlSign)),
         };
 
-        var certDer = BuildAndSign(subject, subject, notBefore, notAfter, spki, extensions, rsa);
+        var certDer = BuildAndSign(subject, subject, notBefore, notAfter, spki, extensions, key);
         return Finalize(certDer, key, [], [], [], []);
     }
 
@@ -258,9 +390,22 @@ public static class TestPki
     /// Issue an X.509 v3 Code Signing leaf certificate chained to <paramref name="ca"/> (Rust <c>issue_code_signing_cert</c>):
     /// SKI, AKI, <c>BasicConstraints(CA=false)</c>, <c>KeyUsage(DigitalSignature)</c>, <c>ExtendedKeyUsage(codeSigning, ...)</c>.
     /// </summary>
-    public static GeneratedCertMaterial IssueCodeSigningCert(CaIssuerMaterial ca, CodeSigningCertSpec spec)
+    public static GeneratedCertMaterial IssueCodeSigningCert(CaIssuerMaterial ca, CodeSigningCertSpec spec) =>
+        IssueCodeSigningCert(ca, spec, TestPkiKeyAlgorithm.Rsa);
+
+    /// <summary>
+    /// Issue an X.509 v3 Code Signing leaf certificate with an RSA (<c>spec.KeyBits</c>) or ML-DSA key, chained to an RSA or
+    /// ML-DSA <paramref name="ca"/> and signed with the CA key's algorithm (Rust
+    /// <c>issue_code_signing_cert_with_key_algorithm</c>). Extensions match
+    /// <see cref="IssueCodeSigningCert(CaIssuerMaterial, CodeSigningCertSpec)"/>.
+    /// </summary>
+    public static GeneratedCertMaterial IssueCodeSigningCert(CaIssuerMaterial ca, CodeSigningCertSpec spec, TestPkiKeyAlgorithm keyAlgorithm)
     {
-        ValidateKeyBits(spec.KeyBits);
+        if (keyAlgorithm.IsRsa)
+        {
+            ValidateKeyBits(spec.KeyBits);
+        }
+
         if (spec.ValidityDays == 0)
         {
             throw new PsignException("validity_days must be at least 1");
@@ -282,9 +427,7 @@ public static class TestPki
             }
         }
 
-        using var rsa = RSA.Create(spec.KeyBits);
-        var key = PrivateKeyMaterial.FromRsa(rsa);
-        var spki = rsa.ExportSubjectPublicKeyInfo();
+        var (key, spki) = GenerateKey(keyAlgorithm, spec.KeyBits);
         var (notBefore, notAfter) = LeafValidityClampedToCa(ca, spec.ValidityDays);
 
         var extensions = new List<byte[]>
@@ -296,8 +439,7 @@ public static class TestPki
             Extension(OidExtendedKeyUsage, !ekuOids.Contains(OidAnyExtendedKeyUsage), Der.EncodeSequence(ekuOids.Select(Der.EncodeOid).ToArray())),
         };
 
-        using var caKey = ca.PrivateKey.CreateRsa();
-        var certDer = BuildAndSign(ca.Certificate.Subject, subject, notBefore, notAfter, spki, extensions, caKey);
+        var certDer = BuildAndSign(ca.Certificate.Subject, subject, notBefore, notAfter, spki, extensions, ca.PrivateKey);
         var chain = new List<byte[]> { ca.CertificateDer };
         chain.AddRange(ca.ExtraChainCertificatesDer);
         return Finalize(certDer, key, chain, ekuOids, [], []);
@@ -309,6 +451,11 @@ public static class TestPki
     /// </summary>
     public static GeneratedCertMaterial IssueTlsServerCert(CaIssuerMaterial ca, TlsServerCertSpec spec)
     {
+        if (!ca.KeyAlgorithm.IsRsa)
+        {
+            throw new PsignException($"issue-tls-server-cert requires an RSA issuing CA (got {ca.KeyAlgorithm.Name})");
+        }
+
         ValidateKeyBits(spec.KeyBits);
         if (spec.ValidityDays == 0)
         {
@@ -369,8 +516,7 @@ public static class TestPki
             Extension(OidSubjectAltName, false, Der.EncodeSequence(sanEntries.ToArray())),
         };
 
-        using var caKey = ca.PrivateKey.CreateRsa();
-        var certDer = BuildAndSign(ca.Certificate.Subject, subject, notBefore, notAfter, spki, extensions, caKey);
+        var certDer = BuildAndSign(ca.Certificate.Subject, subject, notBefore, notAfter, spki, extensions, ca.PrivateKey);
         var chain = new List<byte[]> { ca.CertificateDer };
         chain.AddRange(ca.ExtraChainCertificatesDer);
         return Finalize(certDer, key, chain, [OidEkuServerAuth], normalizedDns, normalizedIps);
@@ -422,6 +568,20 @@ public static class TestPki
 
         var children = Der.Children(bc.Value, seq.Value);
         return children is { Count: > 0 } && children[0].Tag == 0x01 && children[0].Value(bc.Value) is [not 0];
+    }
+
+    /// <summary>Generate a key (Rust <c>TestPkiPrivateKey::generate</c>) and its DER <c>SubjectPublicKeyInfo</c>.</summary>
+    private static (PrivateKeyMaterial Key, byte[] Spki) GenerateKey(TestPkiKeyAlgorithm algorithm, int keyBits)
+    {
+        if (algorithm.MlDsa is { } set)
+        {
+            var mlDsa = MlDsaPrivateKey.Generate(set);
+            return (PrivateKeyMaterial.FromMlDsa(mlDsa), mlDsa.SubjectPublicKeyInfoDer());
+        }
+
+        ValidateKeyBits(keyBits);
+        using var rsa = RSA.Create(keyBits);
+        return (PrivateKeyMaterial.FromRsa(rsa), rsa.ExportSubjectPublicKeyInfo());
     }
 
     private static void ValidateKeyBits(int keyBits)
@@ -529,14 +689,18 @@ public static class TestPki
         }
     }
 
-    private static byte[] BuildAndSign(byte[] issuer, byte[] subject, DateTimeOffset notBefore, DateTimeOffset notAfter, byte[] spki, List<byte[]> extensions, RSA signer)
+    private static byte[] BuildAndSign(byte[] issuer, byte[] subject, DateTimeOffset notBefore, DateTimeOffset notAfter, byte[] spki, List<byte[]> extensions, PrivateKeyMaterial issuerKey)
     {
         if (TruncateSeconds(notAfter) <= TruncateSeconds(notBefore))
         {
             throw new PsignException("certificate not_after must be strictly after not_before");
         }
 
-        var sigAlg = Der.EncodeSequence(Der.EncodeOid(OidSha256WithRsa), Der.Null);
+        // Certificate signatureAlgorithm follows the issuer key: sha256WithRSAEncryption (NULL) or id-ml-dsa-* (absent).
+        var mlDsa = issuerKey.MlDsaKey;
+        var sigAlg = mlDsa is not null
+            ? mlDsa.SignatureAlgorithm.Encode()
+            : Der.EncodeSequence(Der.EncodeOid(OidSha256WithRsa), Der.Null);
         var tbs = Der.EncodeSequence(
             Der.EncodeTlv(0xA0, [0x02, 0x01, 0x02]),
             Der.EncodeTlv(0x02, RandomSerialNumber()),
@@ -546,7 +710,17 @@ public static class TestPki
             subject,
             spki,
             Der.EncodeTlv(0xA3, Der.EncodeSequence(extensions.ToArray())));
-        var signature = signer.SignData(tbs, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        byte[] signature;
+        if (mlDsa is not null)
+        {
+            signature = mlDsa.Sign(tbs);
+        }
+        else
+        {
+            using var rsa = issuerKey.CreateRsa();
+            signature = rsa.SignData(tbs, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        }
+
         return Der.EncodeSequence(tbs, sigAlg, Der.EncodeTlv(0x03, [0x00, .. signature]));
     }
 

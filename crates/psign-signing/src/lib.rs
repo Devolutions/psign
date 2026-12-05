@@ -9,8 +9,10 @@ pub mod artifact_signing;
 #[cfg(feature = "azure-kv")]
 pub mod azure_kv;
 pub mod cert_store;
+pub mod ml_dsa_key;
 pub mod pe_sign;
 pub mod pkcs12;
+mod pkcs8_pbe;
 pub mod response_file;
 pub mod test_pki;
 
@@ -44,8 +46,9 @@ use psign_core::{
     verify_vsix_signature_bytes,
 };
 use psign_core::{
-    appx_package, cab_digest, catalog_digest, msi_digest, msix_digest, pe_digest, pe_embed, pkcs7,
-    ps_script, rdp, verify_script_digest_consistency, zip_authenticode,
+    appx_package, cab_digest, catalog_digest, esd_digest, msi_digest, msix_digest, pe_digest,
+    pe_embed, pkcs7, ps_script, rdp, verify_script_digest_consistency, wsh_script,
+    zip_authenticode,
 };
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "timestamp-http")]
@@ -71,6 +74,8 @@ pub enum PortableFileFormat {
     AppInstaller,
     PowerShellScript,
     WshScript,
+    /// Windows imaging (`.wim`) and electronic software download (`.esd`) images (`EsdSip`).
+    Wim,
     Unknown,
 }
 
@@ -706,10 +711,18 @@ pub fn portable_sign(request: PortableSignRequest) -> Result<PortableSignRespons
             sign_script(&request, &output_path)?;
             false
         }
-        PortableFileFormat::WshScript => bail!("portable WSH script signing is not supported yet"),
-        PortableFileFormat::Catalog => bail!(
-            "portable catalog signing requires an explicit subject list and is not available through PortableSignRequest yet"
-        ),
+        PortableFileFormat::WshScript => {
+            sign_wsh_script(&request, &output_path)?;
+            false
+        }
+        PortableFileFormat::Catalog => {
+            sign_catalog_file(&request, &output_path)?;
+            false
+        }
+        PortableFileFormat::Wim => {
+            sign_wim(&request, &output_path)?;
+            false
+        }
         PortableFileFormat::Unknown => {
             bail!(
                 "unsupported portable signing format: {}",
@@ -901,6 +914,7 @@ pub fn portable_get_signature(
             inspect_script(&request.path, &data)
         }
         PortableFileFormat::Catalog => inspect_pkcs7_file(&request.path, format),
+        PortableFileFormat::Wim => inspect_wim(&request.path),
         PortableFileFormat::Unknown => Ok(base_response(
             request.path.clone(),
             format,
@@ -1158,6 +1172,7 @@ pub fn infer_format(path: &Path) -> PortableFileFormat {
             PortableFileFormat::PowerShellScript
         }
         "vbs" | "vbe" | "js" | "jse" | "wsf" => PortableFileFormat::WshScript,
+        "wim" | "esd" => PortableFileFormat::Wim,
         _ => PortableFileFormat::Unknown,
     }
 }
@@ -1480,8 +1495,221 @@ enum SigningProvider {
 
 struct LocalSigningProvider {
     signer_cert: x509_cert::Certificate,
-    private_key: rsa::RsaPrivateKey,
+    private_key: LocalSigningKey,
     chain: Vec<x509_cert::Certificate>,
+}
+
+/// Local signing key: RSA (PKCS#1 v1.5) or pure ML-DSA-44/65/87 (FIPS 204; RFC 9882 in CMS).
+///
+/// ML-DSA signers sign the DER `SignedAttributes` directly (pure mode, empty context,
+/// deterministic), set `SignerInfo.signatureAlgorithm` to `id-ml-dsa-*` with absent parameters, and
+/// keep the Authenticode SHA-2 `digestAlgorithm`.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub enum LocalSigningKey {
+    Rsa(Box<rsa::RsaPrivateKey>),
+    MlDsa(Box<crate::ml_dsa_key::MlDsaPrivateKey>),
+}
+
+impl LocalSigningKey {
+    /// Parse a PKCS#8 / PKCS#1 private key (PEM or DER) for `signer_cert`: ML-DSA keys are
+    /// recognized by their `id-ml-dsa-*` PKCS#8 algorithm and must match the certificate; anything
+    /// else is parsed as RSA.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the key cannot be parsed, or an ML-DSA key does not match `signer_cert`
+    /// (or the certificate is ML-DSA but the key is not).
+    pub fn from_pem_or_der(key_bytes: &[u8], signer_cert: &x509_cert::Certificate) -> Result<Self> {
+        if let Some(key) = crate::ml_dsa_key::MlDsaPrivateKey::from_pem_or_der(key_bytes)
+            .context("parse ML-DSA private key")?
+        {
+            key.ensure_matches_certificate(signer_cert)?;
+            return Ok(Self::MlDsa(Box::new(key)));
+        }
+        if psign_core::ml_dsa::certificate_parameter_set(signer_cert).is_some() {
+            bail!("signer certificate has an ML-DSA public key but the private key is not ML-DSA");
+        }
+        rdp::parse_rsa_private_key(key_bytes)
+            .context("parse RSA private key")
+            .map(|key| Self::Rsa(Box::new(key)))
+    }
+
+    /// Whether this is an ML-DSA key.
+    #[must_use]
+    pub fn is_ml_dsa(&self) -> bool {
+        matches!(self, Self::MlDsa(_))
+    }
+
+    /// RSA key, or an error naming `format` when this key is ML-DSA (for RSA-only formats such as
+    /// XMLDSig or RDP signatures).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when this key is not RSA.
+    pub fn require_rsa(&self, format: &str) -> Result<&rsa::RsaPrivateKey> {
+        match self {
+            Self::Rsa(key) => Ok(key),
+            Self::MlDsa(key) => bail!(
+                "{format} signing requires an RSA key; {} keys are supported for Authenticode, catalog, NuGet, MSIX, and CMS signatures",
+                key.parameter_set()
+            ),
+        }
+    }
+
+    /// Create Authenticode PKCS#7 `ContentInfo(SignedData)` DER over `indirect`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if encoding or signing fails.
+    pub fn create_authenticode_pkcs7_der(
+        &self,
+        indirect: SpcIndirectDataContent,
+        digest_algorithm: AuthenticodeSigningDigest,
+        signer_cert: x509_cert::Certificate,
+        chain_certs: Vec<x509_cert::Certificate>,
+    ) -> Result<Vec<u8>> {
+        match self {
+            Self::Rsa(key) => pkcs7::create_authenticode_pkcs7_der_rsa(
+                indirect,
+                digest_algorithm,
+                signer_cert,
+                chain_certs,
+                (**key).clone(),
+            ),
+            Self::MlDsa(key) => {
+                let attrs_der = pkcs7::authenticode_signed_attrs_der(&indirect, digest_algorithm)?;
+                let signature = key.sign(&attrs_der)?;
+                pkcs7::create_authenticode_pkcs7_der_with_signature(
+                    indirect,
+                    digest_algorithm,
+                    signer_cert,
+                    chain_certs,
+                    &signature,
+                    key.parameter_set().algorithm_identifier(),
+                )
+            }
+        }
+    }
+
+    /// Sign DER CMS `SignedAttributes` (the `SET OF Attribute` encoding) and return the
+    /// `SignerInfo.signature` value: RSA PKCS#1 v1.5 over the `digest_algorithm` hash, or pure
+    /// ML-DSA over the attribute bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if signing fails.
+    pub fn sign_signed_attributes(
+        &self,
+        signed_attrs_der: &[u8],
+        digest_algorithm: AuthenticodeSigningDigest,
+    ) -> Result<Vec<u8>> {
+        match self {
+            Self::Rsa(key) => sign_xml_signed_info_rsa(
+                vsix_algorithm_from_authenticode_digest(digest_algorithm),
+                signed_attrs_der,
+                key,
+            ),
+            Self::MlDsa(key) => key.sign(signed_attrs_der),
+        }
+    }
+
+    /// Assemble CMS `ContentInfo(SignedData)` DER from `input`, whose `encrypted_digest` came from
+    /// [`Self::sign_signed_attributes`] over `input.signed_attrs`; sets the matching
+    /// `SignerInfo.signatureAlgorithm`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if encoding fails.
+    pub fn create_pkcs7_signed_data_der_with_signed_attrs(
+        &self,
+        input: pkcs7::Pkcs7SignedDataDerInput<'_>,
+    ) -> Result<Vec<u8>> {
+        match self {
+            Self::Rsa(_) => {
+                pkcs7::create_pkcs7_signed_data_der_with_signed_attrs_and_rsa_signature(input)
+            }
+            Self::MlDsa(key) => {
+                pkcs7::create_pkcs7_signed_data_der_with_signed_attrs_and_signature(
+                    input,
+                    key.parameter_set().algorithm_identifier(),
+                )
+            }
+        }
+    }
+
+    /// Create CMS `ContentInfo(SignedData)` DER with basic signed attributes over `econtent_der`
+    /// (attached or detached), as used for catalogs and detached PKCS#7.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if encoding or signing fails.
+    pub fn create_pkcs7_signed_data_der(
+        &self,
+        econtent_type: der::asn1::ObjectIdentifier,
+        econtent_der: &[u8],
+        digest_algorithm: AuthenticodeSigningDigest,
+        signer_cert: x509_cert::Certificate,
+        chain_certs: Vec<x509_cert::Certificate>,
+        content_mode: pkcs7::Pkcs7ContentMode,
+    ) -> Result<Vec<u8>> {
+        let key = match self {
+            Self::Rsa(key) => key,
+            Self::MlDsa(key) => {
+                let signed_attrs = pkcs7::pkcs7_signed_attrs(
+                    econtent_type,
+                    econtent_der,
+                    digest_algorithm,
+                    pkcs7::Pkcs7SignedAttributeProfile::Basic,
+                    None,
+                )?;
+                let signature = key.sign(&pkcs7::pkcs7_signed_attrs_der(&signed_attrs)?)?;
+                return pkcs7::create_pkcs7_signed_data_der_with_signed_attrs_and_signature(
+                    pkcs7::Pkcs7SignedDataDerInput {
+                        econtent_type,
+                        econtent_der,
+                        digest_algorithm,
+                        signer_cert,
+                        chain_certs,
+                        encrypted_digest: &signature,
+                        content_mode,
+                        signed_attrs,
+                    },
+                    key.parameter_set().algorithm_identifier(),
+                );
+            }
+        };
+        let pkcs7_bytes = pkcs7::create_pkcs7_signed_data_der_rsa(
+            econtent_type,
+            econtent_der,
+            digest_algorithm,
+            signer_cert,
+            chain_certs,
+            (**key).clone(),
+        )?;
+        if content_mode == pkcs7::Pkcs7ContentMode::Attached {
+            return Ok(pkcs7_bytes);
+        }
+        let mut sd = pkcs7::parse_pkcs7_signed_data_der(&pkcs7_bytes)
+            .context("parse generated CMS before detaching eContent")?;
+        sd.encap_content_info.econtent = None;
+        pkcs7::encode_pkcs7_content_info_signed_data_der(&sd)
+    }
+}
+
+/// Parse a local private key for `signer_cert` (see [`LocalSigningKey::from_pem_or_der`]).
+fn parse_local_private_key(
+    key_bytes: &[u8],
+    signer_cert: &x509_cert::Certificate,
+) -> Result<LocalSigningKey> {
+    LocalSigningKey::from_pem_or_der(key_bytes, signer_cert)
+}
+
+/// XML digital signatures (VSIX, ClickOnce, App Installer) have no ML-DSA `SignatureMethod`.
+fn ml_dsa_xml_signature_unsupported() -> anyhow::Error {
+    anyhow::anyhow!(
+        "ML-DSA keys cannot produce XML digital signatures (VSIX, ClickOnce, App Installer): XMLDSig defines no ML-DSA SignatureMethod; use an RSA certificate for these formats"
+    )
 }
 
 #[cfg(feature = "azure-kv")]
@@ -1520,12 +1748,11 @@ impl SigningProvider {
         digest_algorithm: AuthenticodeSigningDigest,
     ) -> Result<Vec<u8>> {
         match self {
-            SigningProvider::Local(local) => pkcs7::create_authenticode_pkcs7_der_rsa(
+            SigningProvider::Local(local) => local.private_key.create_authenticode_pkcs7_der(
                 indirect,
                 digest_algorithm,
                 local.signer_cert.clone(),
                 local.chain.clone(),
-                local.private_key.clone(),
             ),
             #[cfg(feature = "azure-kv")]
             SigningProvider::AzureKeyVault(_) => {
@@ -1583,23 +1810,42 @@ impl SigningProvider {
                 let attrs_der = signed_attrs
                     .to_der()
                     .context("encode NuGet signed attributes")?;
-                let signature = sign_xml_signed_info_rsa(
-                    vsix_algorithm_from_authenticode_digest(digest_algorithm),
-                    &attrs_der,
-                    &local.private_key,
-                )?;
-                pkcs7::create_pkcs7_signed_data_der_with_signed_attrs_and_rsa_signature(
-                    pkcs7::Pkcs7SignedDataDerInput {
-                        econtent_type: id_data,
-                        econtent_der: &econtent_der,
-                        digest_algorithm,
-                        signer_cert: local.signer_cert.clone(),
-                        chain_certs: local.chain.clone(),
-                        encrypted_digest: &signature,
-                        content_mode: pkcs7::Pkcs7ContentMode::Attached,
-                        signed_attrs,
-                    },
-                )
+                let (signature, signature_algorithm) = match &local.private_key {
+                    LocalSigningKey::Rsa(key) => (
+                        sign_xml_signed_info_rsa(
+                            vsix_algorithm_from_authenticode_digest(digest_algorithm),
+                            &attrs_der,
+                            key,
+                        )?,
+                        None,
+                    ),
+                    LocalSigningKey::MlDsa(key) => (
+                        key.sign(&attrs_der)?,
+                        Some(key.parameter_set().algorithm_identifier()),
+                    ),
+                };
+                let input = pkcs7::Pkcs7SignedDataDerInput {
+                    econtent_type: id_data,
+                    econtent_der: &econtent_der,
+                    digest_algorithm,
+                    signer_cert: local.signer_cert.clone(),
+                    chain_certs: local.chain.clone(),
+                    encrypted_digest: &signature,
+                    content_mode: pkcs7::Pkcs7ContentMode::Attached,
+                    signed_attrs,
+                };
+                match signature_algorithm {
+                    None => {
+                        pkcs7::create_pkcs7_signed_data_der_with_signed_attrs_and_rsa_signature(
+                            input,
+                        )
+                    }
+                    Some(alg) => {
+                        pkcs7::create_pkcs7_signed_data_der_with_signed_attrs_and_signature(
+                            input, alg,
+                        )
+                    }
+                }
             }
             // Remote providers exist only with their features.
             #[cfg(any(feature = "azure-kv", feature = "artifact-signing"))]
@@ -1620,23 +1866,14 @@ impl SigningProvider {
         content_mode: pkcs7::Pkcs7ContentMode,
     ) -> Result<Vec<u8>> {
         match self {
-            SigningProvider::Local(local) => {
-                let pkcs7_bytes = pkcs7::create_pkcs7_signed_data_der_rsa(
-                    econtent_type,
-                    econtent_der,
-                    digest_algorithm,
-                    local.signer_cert.clone(),
-                    local.chain.clone(),
-                    local.private_key.clone(),
-                )?;
-                if content_mode == pkcs7::Pkcs7ContentMode::Attached {
-                    return Ok(pkcs7_bytes);
-                }
-                let mut sd = pkcs7::parse_pkcs7_signed_data_der(&pkcs7_bytes)
-                    .context("parse generated CMS before detaching eContent")?;
-                sd.encap_content_info.econtent = None;
-                pkcs7::encode_pkcs7_content_info_signed_data_der(&sd)
-            }
+            SigningProvider::Local(local) => local.private_key.create_pkcs7_signed_data_der(
+                econtent_type,
+                econtent_der,
+                digest_algorithm,
+                local.signer_cert.clone(),
+                local.chain.clone(),
+                content_mode,
+            ),
             #[cfg(feature = "azure-kv")]
             SigningProvider::AzureKeyVault(_) => {
                 let prehash = pkcs7::pkcs7_remote_rsa_signed_attrs_digest(
@@ -1687,8 +1924,10 @@ impl SigningProvider {
                     .signer_cert
                     .to_der()
                     .context("encode signer cert DER")?;
-                let signature =
-                    sign_xml_signed_info_rsa(algorithm, signed_info, &local.private_key)?;
+                let LocalSigningKey::Rsa(key) = &local.private_key else {
+                    return Err(ml_dsa_xml_signature_unsupported());
+                };
+                let signature = sign_xml_signed_info_rsa(algorithm, signed_info, key)?;
                 Ok((signature, cert_der))
             }
             #[cfg(feature = "azure-kv")]
@@ -2275,9 +2514,7 @@ fn sign_cab(request: &PortableSignRequest, output_path: &Path) -> Result<()> {
         std::fs::read(&request.path).with_context(|| format!("read {}", request.path.display()))?;
     let provider = load_signing_provider(request)?;
     let digest_algorithm: AuthenticodeSigningDigest = request.hash_algorithm.into();
-    let cab_digest =
-        cab_digest::cab_authenticode_digest_for_signing(&cab, digest_algorithm.pe_hash_kind())?;
-    let indirect = pkcs7::cab_spc_indirect_data(digest_algorithm, &cab_digest)?;
+    let indirect = pkcs7::cab_authenticode_spc_indirect_data(&cab, digest_algorithm)?;
     let pkcs7 = provider
         .create_authenticode_pkcs7(indirect, digest_algorithm)
         .with_context(|| {
@@ -2732,6 +2969,8 @@ fn sign_script(request: &PortableSignRequest, output_path: &Path) -> Result<()> 
 
     let script =
         std::fs::read(&request.path).with_context(|| format!("read {}", request.path.display()))?;
+    let script = ps_script::strip_powershell_signature_block(&script, &ext)
+        .with_context(|| format!("remove existing signature from {}", request.path.display()))?;
     let provider = load_signing_provider(request)?;
     let pkcs7 = create_script_authenticode_pkcs7_with_provider(
         &provider,
@@ -2749,6 +2988,83 @@ fn sign_script(request: &PortableSignRequest, output_path: &Path) -> Result<()> 
     let block = format_powershell_signature_block(&pkcs7, &ext);
     let signed = append_script_signature_block(script, &block);
     std::fs::write(output_path, signed).with_context(|| format!("write {}", output_path.display()))
+}
+
+/// Sign a Windows Script Host script (`.vbs`/`.vbe`, `.js`/`.jse`, `.wsf`) the way `wshext.dll`
+/// does, replacing an existing signature block.
+fn sign_wsh_script(request: &PortableSignRequest, output_path: &Path) -> Result<()> {
+    let ext = script_extension_for(&request.path);
+    let script =
+        std::fs::read(&request.path).with_context(|| format!("read {}", request.path.display()))?;
+    let prepared = wsh_script::prepare_wsh_for_signing(&script, &ext)
+        .with_context(|| format!("prepare WSH script {}", request.path.display()))?;
+    let provider = load_signing_provider(request)?;
+    let digest_algorithm: AuthenticodeSigningDigest = request.hash_algorithm.into();
+    let indirect = pkcs7::wsh_authenticode_spc_indirect_data(&prepared, digest_algorithm)?;
+    let pkcs7 = provider
+        .create_authenticode_pkcs7(indirect, digest_algorithm)
+        .with_context(|| {
+            format!(
+                "create portable WSH Authenticode signature for {}",
+                request.path.display()
+            )
+        })?;
+    let pkcs7 = maybe_timestamp_pkcs7(request, pkcs7)
+        .with_context(|| format!("timestamp {}", request.path.display()))?;
+    let signed = prepared.embed_pkcs7(&pkcs7)?;
+    std::fs::write(output_path, signed).with_context(|| format!("write {}", output_path.display()))
+}
+
+/// Sign a WIM/ESD image the way `EsdSip.dll` does (PKCS#7 appended after the hashed image).
+fn sign_wim(request: &PortableSignRequest, output_path: &Path) -> Result<()> {
+    let prepared = esd_digest::prepare_wim_for_signing(&request.path)
+        .with_context(|| format!("prepare WIM/ESD image {}", request.path.display()))?;
+    let digest_algorithm: AuthenticodeSigningDigest = request.hash_algorithm.into();
+    let digest = prepared
+        .digest(&request.path, digest_algorithm.pe_hash_kind())
+        .with_context(|| format!("hash WIM/ESD image {}", request.path.display()))?;
+    let indirect = pkcs7::wim_spc_indirect_data(digest_algorithm, &digest)?;
+    let provider = load_signing_provider(request)?;
+    let pkcs7 = provider
+        .create_authenticode_pkcs7(indirect, digest_algorithm)
+        .with_context(|| {
+            format!(
+                "create portable WIM/ESD Authenticode signature for {}",
+                request.path.display()
+            )
+        })?;
+    let pkcs7 = maybe_timestamp_pkcs7(request, pkcs7)
+        .with_context(|| format!("timestamp {}", request.path.display()))?;
+    prepared
+        .write_signed(&request.path, output_path, &pkcs7)
+        .with_context(|| format!("write {}", output_path.display()))
+}
+
+/// Sign an existing catalog (`.cat`, e.g. MakeCat output) over its unchanged CTL content, replacing
+/// any existing signers, like `signtool sign` on a catalog file.
+fn sign_catalog_file(request: &PortableSignRequest, output_path: &Path) -> Result<()> {
+    let catalog =
+        std::fs::read(&request.path).with_context(|| format!("read {}", request.path.display()))?;
+    let econtent = catalog_digest::catalog_ctl_econtent_der(&catalog)
+        .with_context(|| format!("read catalog CTL content of {}", request.path.display()))?;
+    let provider = load_signing_provider(request)?;
+    let digest_algorithm: AuthenticodeSigningDigest = request.hash_algorithm.into();
+    let pkcs7 = provider
+        .create_pkcs7_signed_data(
+            catalog_digest::ID_MS_CTL,
+            &econtent,
+            digest_algorithm,
+            pkcs7::Pkcs7ContentMode::Attached,
+        )
+        .with_context(|| {
+            format!(
+                "create portable catalog signature for {}",
+                request.path.display()
+            )
+        })?;
+    let pkcs7 = maybe_timestamp_pkcs7(request, pkcs7)
+        .with_context(|| format!("timestamp {}", request.path.display()))?;
+    std::fs::write(output_path, pkcs7).with_context(|| format!("write {}", output_path.display()))
 }
 
 fn append_script_signature_block(mut script: Vec<u8>, block: &str) -> Vec<u8> {
@@ -2800,7 +3116,7 @@ fn load_signing_material(
     request: &PortableSignRequest,
 ) -> Result<(
     x509_cert::Certificate,
-    rsa::RsaPrivateKey,
+    LocalSigningKey,
     Vec<x509_cert::Certificate>,
 )> {
     ensure_local_signing_provider(request)?;
@@ -2875,7 +3191,7 @@ fn load_signing_material(
     };
 
     let signer_cert = rdp::parse_certificate(&cert_bytes).context("parse signer certificate")?;
-    let private_key = rdp::parse_rsa_private_key(&key_bytes).context("parse RSA private key")?;
+    let private_key = parse_local_private_key(&key_bytes, &signer_cert)?;
     let mut chain =
         Vec::with_capacity(pfx_chain_ders.len() + request.chain_certificate_paths.len());
     for (index, der) in pfx_chain_ders.iter().enumerate() {
@@ -3044,6 +3360,7 @@ fn apply_trust_if_requested(
         PortableFileFormat::Msi => trust_verify_msi_bytes(data, &opts),
         PortableFileFormat::Zip => trust_verify_zip_bytes(data, &opts),
         PortableFileFormat::Catalog => trust_verify_catalog_bytes(data, &opts),
+        PortableFileFormat::Wim => psign_core::trust_verify_wim_esd_path(&request.path, &opts),
         PortableFileFormat::PowerShellScript | PortableFileFormat::WshScript => {
             let extension = script_extension_for(&request.path);
             trust_verify_script_bytes(data, &extension, &opts)
@@ -3286,6 +3603,27 @@ fn inspect_cab(path: &Path) -> Result<PortableSignatureResponse> {
             ))
         }
         Err(error) => Ok(map_digest_error(path, PortableFileFormat::Cab, error)),
+    }
+}
+
+fn inspect_wim(path: &Path) -> Result<PortableSignatureResponse> {
+    match esd_digest::verify_wim_esd_digest_consistency(path) {
+        Ok(()) => {
+            let mut header = [0u8; esd_digest::WIM_HEADER_PACKED_SIZE];
+            let summary = std::fs::File::open(path)
+                .and_then(|mut f| f.read_exact(&mut header))
+                .ok()
+                .and_then(|()| esd_digest::read_embedded_pkcs7(path, &header).ok())
+                .and_then(|pkcs7| summarize_pkcs7_der(&pkcs7))
+                .unwrap_or_default();
+            Ok(valid_response(
+                path.to_path_buf(),
+                PortableFileFormat::Wim,
+                "Portable digest binding is valid; trust was not evaluated.",
+                summary,
+            ))
+        }
+        Err(error) => Ok(map_digest_error(path, PortableFileFormat::Wim, error)),
     }
 }
 

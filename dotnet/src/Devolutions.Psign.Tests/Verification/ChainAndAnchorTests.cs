@@ -1,8 +1,13 @@
+using System.Formats.Asn1;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using Devolutions.Psign.Core;
+using Devolutions.Psign.Core.Cms;
+using Devolutions.Psign.Core.Crypto;
 using Devolutions.Psign.Core.X509;
+using Devolutions.Psign.Signing.Cms;
+using Devolutions.Psign.Signing.Pki;
 using Devolutions.Psign.Verification;
 using Devolutions.Psign.Verification.Picky;
 using Xunit;
@@ -166,5 +171,66 @@ public class ChainAndAnchorTests
     {
         var ts = Anchors.ParseCertBytes(Fixtures.Bytes("artifact-signing/microsoft-public-rsa-timestamping-ca-2020.pem"));
         Assert.Equal("C=US,O=Microsoft Corporation,CN=Microsoft Public RSA Timestamping CA 2020", PickyFormat.NameDisplay(ts.Subject));
+    }
+    private static readonly DateTimeOffset Year2000 = new(2000, 1, 1, 0, 0, 0, TimeSpan.Zero);
+    private static readonly DateTimeOffset Year2200 = new(2200, 1, 1, 0, 0, 0, TimeSpan.Zero);
+
+    /// <summary>
+    /// A self-issued ML-DSA certificate that is itself the trust anchor still has its validity window and self-signature
+    /// checked (Rust <c>chain::verify_self_issued_anchor_at</c>).
+    /// </summary>
+    [Fact]
+    public void SelfIssuedMlDsaAnchorChecksValidityAndSelfSignature()
+    {
+        var root = TestPki.GenerateRootCa(
+            new RootCaSpec("CN=psign ML-DSA Self-Issued Anchor", ValidityDays: 1),
+            TestPkiKeyAlgorithm.FromMlDsa(MlDsaParameterSet.MlDsa44));
+        var cert = root.Certificate;
+        var now = DateTimeOffset.UtcNow;
+        TrustChain.VerifySelfIssuedAnchorAt(cert, now);
+        TrustChain.VerifyCertChainAt(cert, [], now);
+
+        foreach (var verify in new Action<DateTimeOffset>[] { i => TrustChain.VerifySelfIssuedAnchorAt(cert, i), i => TrustChain.VerifyCertChainAt(cert, [], i) })
+        {
+            Assert.Contains("is not yet valid", Assert.Throws<PsignException>(() => verify(Year2000)).Message, StringComparison.Ordinal);
+            Assert.Contains("expired", Assert.Throws<PsignException>(() => verify(Year2200)).Message, StringComparison.Ordinal);
+        }
+
+        var tamperedDer = (byte[])root.CertificateDer.Clone();
+        tamperedDer[^1] ^= 0x01;
+        var tampered = CertificateInfo.Parse(tamperedDer);
+        Assert.Contains("signature", Assert.Throws<PsignException>(() => TrustChain.VerifySelfIssuedAnchorAt(tampered, now)).Message, StringComparison.Ordinal);
+        Assert.Contains("signature", Assert.Throws<PsignException>(() => TrustChain.VerifyCertChainAt(tampered, [], now)).Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// The PKCS#7 trust step no longer short-circuits when the signer certificate is itself the anchored root (Rust
+    /// <c>trust_pkcs7::verify_trust_chain_verbose</c>).
+    /// </summary>
+    [Fact]
+    public void SelfIssuedSignerAnchorIsCheckedByPkcs7Trust()
+    {
+        var root = TestPki.GenerateRootCa(
+            new RootCaSpec("CN=psign ML-DSA Self-Signed Signer", ValidityDays: 1),
+            TestPkiKeyAlgorithm.FromMlDsa(MlDsaParameterSet.MlDsa44));
+        var content = new AsnWriter(AsnEncodingRules.DER);
+        content.WriteOctetString(Encoding.ASCII.GetBytes("psign self-issued anchor content"));
+        var der = Pkcs7Builder.CreateSignedData(
+            Oids.Pkcs7Data, content.Encode(), AuthenticodeHashKind.Sha256, root.Certificate, [], root.PrivateKey.CreateDigestSigner());
+        var digest = CmsTrustHelpers.CmsDigestEncapsulatedEcontentBytes(Oids.Sha256, CmsSignedData.Parse(der));
+        var anchors = AnchorStore.Empty();
+        anchors.MergeCertThumbprints([root.Certificate]);
+        var policy = new AuthenticodeTrustPolicy { StrictCodeSigningEku = false };
+
+        void Verify(DateTimeOffset instant) =>
+            TrustPkcs7.VerifyPkcs9MessageDigestPkcs7Trust(der, 0, digest, anchors, [root.Certificate], policy, new OnlineTrustOptions(), instant, false);
+
+        Verify(DateTimeOffset.UtcNow);
+        var expired = Assert.Throws<PsignException>(() => Verify(Year2200)).Message;
+        Assert.StartsWith("certificate chain verification (PKCS#7 0): certificate ", expired, StringComparison.Ordinal);
+        Assert.Contains("expired", expired, StringComparison.Ordinal);
+        var early = Assert.Throws<PsignException>(() => Verify(Year2000)).Message;
+        Assert.StartsWith("certificate chain verification (PKCS#7 0): ", early, StringComparison.Ordinal);
+        Assert.Contains("is not yet valid", early, StringComparison.Ordinal);
     }
 }

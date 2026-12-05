@@ -141,7 +141,10 @@ internal static class Pkcs12Writer
         var (certAlg, certCipher) = Pkcs12Crypto.EncryptPbes2Aes256(password, certBags.Encode());
 
         // Key SafeContents.
-        var (keyAlg, keyCipher) = Pkcs12Crypto.EncryptPbes2Aes256(password, key.Pkcs8Der);
+        // ML-DSA keys are written like Rust's hand-built pkcs8ShroudedKeyBag (picky cannot model them): same PBES2 scheme
+        // with a 16-byte PBKDF2 salt.
+        var keySaltLength = key.Algorithm == PrivateKeyAlgorithm.MlDsa ? 16 : 8;
+        var (keyAlg, keyCipher) = Pkcs12Crypto.EncryptPbes2Aes256(password, key.Pkcs8Der, saltLength: keySaltLength);
         var keyBags = new AsnWriter(AsnEncodingRules.DER);
         using (keyBags.PushSequence())
         {

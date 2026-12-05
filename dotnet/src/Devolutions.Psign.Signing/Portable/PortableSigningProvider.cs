@@ -6,12 +6,13 @@ using Devolutions.Psign.Core.X509;
 using Devolutions.Psign.Signing.ArtifactSigning;
 using Devolutions.Psign.Signing.AzureKeyVault;
 using Devolutions.Psign.Signing.Cms;
+using Devolutions.Psign.Signing.Keys;
 
 namespace Devolutions.Psign.Signing.Portable;
 
 /// <summary>
 /// Signing backend selected by a <see cref="PortableSignRequest"/> (Rust portable-core <c>SigningProvider</c>): a local
-/// RSA key (PFX or certificate + key), Azure Key Vault, or Azure Artifact Signing. Remote providers learn the signer
+/// RSA or ML-DSA key (PFX or certificate + key), Azure Key Vault, or Azure Artifact Signing. Remote providers learn the signer
 /// certificate only when signing, so they sign the signed-attributes prehash and assemble the CMS afterwards.
 /// </summary>
 internal abstract class PortableSigningProvider : IDisposable
@@ -36,15 +37,17 @@ internal abstract class PortableSigningProvider : IDisposable
     }
 }
 
-/// <summary>Local RSA key (Rust <c>LocalSigningProvider</c>).</summary>
+/// <summary>Local RSA or ML-DSA key (Rust <c>LocalSigningProvider</c>).</summary>
 internal sealed class LocalPortableSigningProvider : PortableSigningProvider
 {
-    private readonly RSA _key;
+    private readonly LocalSigningKey _key;
+    private readonly IDigestSigner _signer;
 
-    public LocalPortableSigningProvider(CertificateInfo signerCert, RSA key, List<CertificateInfo> chain)
+    public LocalPortableSigningProvider(CertificateInfo signerCert, LocalSigningKey key, List<CertificateInfo> chain)
     {
         SignerCert = signerCert;
         _key = key;
+        _signer = key.CreateSigner();
         Chain = chain;
     }
 
@@ -53,18 +56,26 @@ internal sealed class LocalPortableSigningProvider : PortableSigningProvider
     public List<CertificateInfo> Chain { get; }
 
     public override byte[] CreateAuthenticodePkcs7(SpcIndirectDataContent indirect, AuthenticodeHashKind digest) =>
-        Pkcs7Builder.CreateAuthenticode(indirect, digest, SignerCert, Chain, new RsaDigestSigner(_key));
+        Pkcs7Builder.CreateAuthenticode(indirect, digest, SignerCert, Chain, _signer);
 
     public override byte[] CreateNuGetAuthorSignature(byte[] content, AuthenticodeHashKind digest, DateTimeOffset signingTime) =>
-        Pkcs7IdData.Sign(content, SignerCert, Chain, new RsaDigestSigner(_key), digest, Pkcs7ContentMode.Attached, Pkcs7SignedAttributeProfile.NuGetAuthor, signingTime);
+        Pkcs7IdData.Sign(content, SignerCert, Chain, _signer, digest, Pkcs7ContentMode.Attached, Pkcs7SignedAttributeProfile.NuGetAuthor, signingTime);
 
     public override byte[] CreatePkcs7SignedData(string econtentType, byte[] econtentDer, AuthenticodeHashKind digest, Pkcs7ContentMode contentMode) =>
-        Pkcs7Builder.CreateSignedData(econtentType, econtentDer, digest, SignerCert, Chain, new RsaDigestSigner(_key), contentMode);
+        Pkcs7Builder.CreateSignedData(econtentType, econtentDer, digest, SignerCert, Chain, _signer, contentMode);
 
-    public override (byte[] Signature, byte[] CertificateDer) SignXmlSignedInfo(VsixHashAlgorithm algorithm, byte[] signedInfo) =>
-        (_key.SignData(signedInfo, algorithm.ToHashKind().HashAlgorithmName(), RSASignaturePadding.Pkcs1), SignerCert.RawData);
+    public override (byte[] Signature, byte[] CertificateDer) SignXmlSignedInfo(VsixHashAlgorithm algorithm, byte[] signedInfo)
+    {
+        if (_key.IsMlDsa)
+        {
+            throw LocalSigningKey.XmlSignatureUnsupported();
+        }
 
-    public override void Dispose() => _key.Dispose();
+        using var rsa = _key.Material.CreateRsa();
+        return (rsa.SignData(signedInfo, algorithm.ToHashKind().HashAlgorithmName(), RSASignaturePadding.Pkcs1), SignerCert.RawData);
+    }
+
+    public override void Dispose() => (_signer as IDisposable)?.Dispose();
 }
 
 /// <summary>A remote signature and the certificates the remote signer reported.</summary>

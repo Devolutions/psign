@@ -179,14 +179,14 @@ public static class Rfc3161Extract
         {
             if (PickyCert.IsSelfIssued(tsa) && chain.Count == 0)
             {
-                PickyCert.Verify(tsa, [], new PickyValidatorOptions { Now = PickyFormat.Truncate(genDate), RequireChainCheck = false });
+                TrustChain.VerifySelfIssuedAnchorAt(tsa, genDate);
             }
             else
             {
-                PickyCert.VerifyExact(tsa, chain, genDate);
+                TrustChain.VerifyCertChainAt(tsa, chain, genDate);
             }
         }
-        catch (PickyException e)
+        catch (PsignException e)
         {
             throw new PsignException($"timestamp token TSA chain verification: {e.Message}");
         }
@@ -196,12 +196,20 @@ public static class Rfc3161Extract
 
     private static void VerifyTimestampCmsSignature(CmsSignedData sd, CmsSignerInfo si, AuthenticodeHashKind digestKind, byte[] expectedContentDigest)
     {
+        // ML-DSA TSA signers (RFC 9882) hash TSTInfo with their SignerInfo.digestAlgorithm (SHA-256/384/512).
+        if (CmsTrustHelpers.SignerKeyKind(sd, 0).Kind == CmsSignerKeyKind.MlDsa)
+        {
+            CmsTrustHelpers.VerifyPkcs9MessageDigestAndSignature(sd, 0, expectedContentDigest);
+            return;
+        }
+
         if (digestKind == AuthenticodeHashKind.Sha256)
         {
             CmsTrustHelpers.VerifyPkcs9MessageDigestAndRsaSha256(sd, 0, expectedContentDigest);
             return;
         }
 
+        CmsTrustHelpers.VerifySignerInfoContentTypeAttribute(sd, si);
         var md = CmsTrustHelpers.SignerInfoPkcs9MessageDigestOctets(si);
         if (!md.AsSpan().SequenceEqual(expectedContentDigest))
         {

@@ -77,7 +77,7 @@ internal static class VsixCommands
                 var path = p.Pos("path")!;
                 var alg = Alg(p);
                 var certBytes = ReadCertBytes(p.Required("cert"));
-                using var key = LoadKey(p.Required("key"));
+                using var key = LoadRsaKey(p.Required("key"), certBytes, "VSIX XML digital signature");
                 var template = Wrap($"vsix-signature-xml {path}", () => VsixPackage.SignatureTemplatePath(path, alg, VsixSigningTime.FromPackage));
                 var signature = VsixSigner.SignSignedInfo(alg, key, template.SignedInfo);
                 CliIo.WriteOutputOrStdout(p.Value("output"), template.SignatureXmlBytes(signature, certBytes));
@@ -136,7 +136,7 @@ internal static class VsixCommands
                 var alg = Alg(p);
                 var output = p.Required("output");
                 var certBytes = ReadCertBytes(p.Required("cert"));
-                using var key = LoadKey(p.Required("key"));
+                using var key = LoadRsaKey(p.Required("key"), certBytes, "VSIX XML digital signature");
                 var template = Wrap($"vsix-sign {path}", () => VsixPackage.SignatureTemplatePath(path, alg, VsixSigningTime.Now));
                 var signature = VsixSigner.SignSignedInfo(alg, key, template.SignedInfo);
                 var xml = template.SignatureXmlBytes(signature, certBytes);

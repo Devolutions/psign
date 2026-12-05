@@ -177,12 +177,135 @@ pub fn verify_certificate_chain_to_anchors(
     if leaf.subject_name() == leaf.issuer_name() && chain.is_empty() {
         return Ok(root);
     }
-    leaf.verifier()
-        .chain(chain.iter())
-        .exact_date(instant)
-        .verify()
+    let chain_refs: Vec<&Cert> = chain.iter().collect();
+    verify_cert_chain_at(leaf, &chain_refs, instant)
         .map_err(|e| anyhow!("certificate chain verification: {e}"))?;
     Ok(root)
+}
+
+/// Whether `cert` is signed with ML-DSA (its `signatureAlgorithm` is an `id-ml-dsa-*` OID).
+pub fn cert_is_ml_dsa_signed(cert: &Cert) -> bool {
+    let oid: String = cert.signature_algorithm().oid().clone().into();
+    crate::ml_dsa::MlDsaParameterSet::from_oid_str(&oid).is_some()
+}
+
+/// Verify `leaf` against its issuer `chain` (leaf's issuer first, root last) at `instant`: validity
+/// periods, issuer `cA` basic constraints / path length, issuer name and key-identifier linkage, and
+/// every certificate signature.
+///
+/// Equivalent to picky's `leaf.verifier().chain(chain).exact_date(instant).verify()` — which is used
+/// unchanged when no certificate is ML-DSA-signed — with ML-DSA-44/65/87 certificate signatures
+/// (RFC 9881) verified through [`crate::ml_dsa`] since picky has no ML-DSA verifier.
+pub fn verify_cert_chain_at(
+    leaf: &Cert,
+    chain: &[&Cert],
+    instant: &picky::x509::date::UtcDate,
+) -> Result<()> {
+    let any_ml_dsa =
+        cert_is_ml_dsa_signed(leaf) || chain.iter().any(|cert| cert_is_ml_dsa_signed(cert));
+    if !any_ml_dsa {
+        return leaf
+            .verifier()
+            .chain(chain.iter().copied())
+            .exact_date(instant)
+            .verify()
+            .map_err(|e| anyhow!("{e}"));
+    }
+
+    check_cert_validity_at(leaf, instant)?;
+    if chain.is_empty() && leaf.subject_name() == leaf.issuer_name() {
+        verify_cert_signature(leaf, leaf)?;
+    }
+    let mut current = leaf;
+    for (depth, parent) in chain.iter().copied().enumerate() {
+        let constraints = parent
+            .basic_constraints()
+            .ok()
+            .map(|bc| (bc.ca(), bc.pathlen()));
+        match constraints.unwrap_or((None, None)) {
+            (None | Some(false), _) => {
+                return Err(anyhow!(
+                    "issuer {} is not a CA (basicConstraints cA not asserted)",
+                    parent.subject_name()
+                ));
+            }
+            (_, Some(pathlen)) if usize::from(pathlen) < depth => {
+                return Err(anyhow!(
+                    "certificate chain exceeds path length constraint {pathlen} of {}",
+                    parent.subject_name()
+                ));
+            }
+            _ => {}
+        }
+        check_cert_validity_at(parent, instant)?;
+        parent.is_parent_of(current).map_err(|e| anyhow!("{e}"))?;
+        verify_cert_signature(current, parent)?;
+        current = parent;
+    }
+    Ok(())
+}
+
+/// Verify a self-issued certificate that is itself the trust anchor: its validity period at `instant`
+/// and its self-signature (ML-DSA through [`crate::ml_dsa`], other algorithms through picky).
+pub fn verify_self_issued_anchor_at(
+    cert: &Cert,
+    instant: &picky::x509::date::UtcDate,
+) -> Result<()> {
+    check_cert_validity_at(cert, instant)?;
+    verify_cert_signature(cert, cert)
+}
+
+fn check_cert_validity_at(cert: &Cert, instant: &picky::x509::date::UtcDate) -> Result<()> {
+    let not_before = cert.valid_not_before();
+    let not_after = cert.valid_not_after();
+    if not_before.gt(instant) {
+        return Err(anyhow!(
+            "certificate {} is not yet valid (notBefore {not_before}, verification time {instant})",
+            cert.subject_name()
+        ));
+    }
+    if not_after.lt(instant) {
+        return Err(anyhow!(
+            "certificate {} expired (notAfter {not_after}, verification time {instant})",
+            cert.subject_name()
+        ));
+    }
+    Ok(())
+}
+
+/// Verify `cert`'s signature with `issuer`'s public key (ML-DSA through [`crate::ml_dsa`], other
+/// algorithms through picky).
+pub fn verify_cert_signature(cert: &Cert, issuer: &Cert) -> Result<()> {
+    let cert_der = cert
+        .to_der()
+        .map_err(|e| anyhow!("encode certificate {}: {e}", cert.subject_name()))?;
+    let parts = crate::ml_dsa::split_signed_structure(&cert_der)?;
+    if crate::ml_dsa::is_ml_dsa_oid(&parts.signature_algorithm.oid) {
+        use der::Decode as _;
+        let issuer_der = issuer
+            .to_der()
+            .map_err(|e| anyhow!("encode issuer certificate {}: {e}", issuer.subject_name()))?;
+        let issuer_x509 = x509_cert::Certificate::from_der(&issuer_der)
+            .map_err(|e| anyhow!("decode issuer certificate {}: {e}", issuer.subject_name()))?;
+        return crate::ml_dsa::verify_with_spki(
+            &issuer_x509.tbs_certificate.subject_public_key_info,
+            &parts.signature_algorithm,
+            parts.tbs,
+            parts.signature,
+        )
+        .map_err(|e| anyhow!("certificate {} signature: {e}", cert.subject_name()));
+    }
+    let algorithm =
+        picky::signature::SignatureAlgorithm::from_algorithm_identifier(cert.signature_algorithm())
+            .map_err(|e| {
+                anyhow!(
+                    "certificate {} signature algorithm: {e}",
+                    cert.subject_name()
+                )
+            })?;
+    algorithm
+        .verify(issuer.public_key(), parts.tbs, parts.signature)
+        .map_err(|e| anyhow!("certificate {} signature: {e}", cert.subject_name()))
 }
 
 pub fn terminal_root_cert<'a>(leaf: &'a Cert, chain: &'a [&'a Cert]) -> &'a Cert {

@@ -279,13 +279,19 @@ internal sealed class CodeSigner : IDisposable
             var certBytes = local.ReadCert();
             var signerCert = ParseSignerCertificate(certBytes, local.CertLabel);
             var keyBytes = local.ReadKey();
-            using var key = ParseKey(keyBytes, local.KeyLabel);
+            var key = ParseKey(keyBytes, signerCert, local.KeyLabel);
             var attrs = Pkcs7Builder.SignedAttributes(econtentType, econtentDer, digest, profile, signerCert);
-            var prehash = Pkcs7Builder.SignedAttributesDigest(attrs, digest);
-            var signature = key.SignHash(prehash, digest.HashAlgorithmName(), RSASignaturePadding.Pkcs1);
             var fullChain = new List<CertificateInfo>(ChainCerts);
             fullChain.AddRange(chain);
-            return Pkcs7Builder.CreateSignedData(econtentType, econtentDer, digest, signerCert, fullChain, new PrecomputedDigestSigner(signature), contentMode, attrs);
+            var signer = key.CreateSigner();
+            try
+            {
+                return Pkcs7Builder.CreateSignedData(econtentType, econtentDer, digest, signerCert, fullChain, signer, contentMode, attrs);
+            }
+            finally
+            {
+                (signer as IDisposable)?.Dispose();
+            }
         }
 
         return SignPkcs7Remote(econtentType, econtentDer, digest, chain, contentMode, profile);
@@ -360,7 +366,7 @@ internal sealed class CodeSigner : IDisposable
             var certBytes = local.ReadCert();
             var signerCert = ParseSignerCertificate(certBytes, local.CertLabel);
             var keyBytes = local.ReadKey();
-            using var key = ParseKey(keyBytes, local.KeyLabel);
+            using var key = ParseKey(keyBytes, signerCert, local.KeyLabel).RequireRsa("XML digital signature (VSIX, ClickOnce, App Installer)");
             return (key.SignData(signedInfo, algorithm.HashAlgorithmName(), RSASignaturePadding.Pkcs1), signerCert.RawData);
         }
 
@@ -377,16 +383,27 @@ internal sealed class CodeSigner : IDisposable
         {
             var certBytes = local.ReadCert();
             var keyBytes = local.ReadKey();
-            if (ChainCerts.Count == 0 && digest == AuthenticodeHashKind.Sha256)
+            var signerCert = ParseSignerCertificate(certBytes, local.CertLabel);
+            var key = ParseKey(keyBytes, signerCert, local.KeyLabel);
+            if (ChainCerts.Count == 0 && digest == AuthenticodeHashKind.Sha256 && !key.IsMlDsa)
             {
                 return SignPeImageRsaSha256(input, certBytes, keyBytes);
             }
 
             var preparedLocal = Ctx("prepare PE certificate table alignment", () => PeEmbed.PrepareForAuthenticodeSigning(input));
-            var signerCert = ParseSignerCertificate(certBytes, local.CertLabel);
-            using var key = ParseKey(keyBytes, local.KeyLabel);
-            var indirectLocal = SpcIndirectDataContent.ForPe(digest, PeAuthenticode.Digest(preparedLocal, digest));
-            var pkcs7Local = Pkcs7Builder.CreateAuthenticode(indirectLocal, digest, signerCert, ChainCerts, key);
+            var peDigestLocal = Ctx("compute PE/WinMD Authenticode digest", () => PeAuthenticode.Digest(preparedLocal, digest));
+            var indirectLocal = SpcIndirectDataContent.ForPe(digest, peDigestLocal);
+            var signer = key.CreateSigner();
+            byte[] pkcs7Local;
+            try
+            {
+                pkcs7Local = Pkcs7Builder.CreateAuthenticode(indirectLocal, digest, signerCert, ChainCerts, signer);
+            }
+            finally
+            {
+                (signer as IDisposable)?.Dispose();
+            }
+
             return Ctx("embed Authenticode PKCS#7", () => PeEmbed.AppendPkcs7Certificate(preparedLocal, pkcs7Local));
         }
 
@@ -496,15 +513,15 @@ internal sealed class CodeSigner : IDisposable
         }
     }
 
-    private static RSA ParseKey(byte[] bytes, string label)
+    private static LocalSigningKey ParseKey(byte[] bytes, CertificateInfo signerCert, string label)
     {
         try
         {
-            return PrivateKeyLoader.ParseRsaPrivateKey(bytes);
+            return LocalSigningKey.FromPemOrDer(bytes, signerCert);
         }
         catch (Exception e) when (e is PsignException or CryptographicException)
         {
-            throw new PsignException($"parse RSA private key {label}", e);
+            throw new PsignException($"parse private key {label}", e);
         }
     }
 

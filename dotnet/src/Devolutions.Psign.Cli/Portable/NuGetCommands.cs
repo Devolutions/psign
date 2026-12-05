@@ -252,19 +252,29 @@ internal static class NuGetCommands
         }
     }
 
-    /// <summary>Read and parse an RSA private key (Rust <c>rdp::parse_rsa_private_key</c> with contexts).</summary>
-    internal static RSA LoadKey(string path)
+    /// <summary>
+    /// Read and parse an RSA or ML-DSA private key for <paramref name="signerCert"/> (Rust
+    /// <c>LocalSigningKey::from_pem_or_der</c> with the <c>parse private key {path}</c> context).
+    /// </summary>
+    internal static LocalSigningKey LoadKey(string path, CertificateInfo signerCert)
     {
         var bytes = Output.ReadFile(path);
         try
         {
-            return PrivateKeyLoader.ParseRsaPrivateKey(bytes);
+            return LocalSigningKey.FromPemOrDer(bytes, signerCert);
         }
         catch (PsignException e)
         {
-            throw new PsignException($"parse RSA private key {path}", e);
+            throw new PsignException($"parse private key {path}", e);
         }
     }
+
+    /// <summary>
+    /// <see cref="LoadKey"/> for an RSA-only format (XMLDSig): ML-DSA keys fail with Rust
+    /// <c>LocalSigningKey::require_rsa</c> naming <paramref name="format"/>.
+    /// </summary>
+    internal static RSA LoadRsaKey(string path, byte[] signerCertDer, string format) =>
+        LoadKey(path, CertificateInfo.Parse(signerCertDer)).RequireRsa(format);
 
     /// <summary>Rust <c>load_cms_signer_material</c>.</summary>
     internal static (CertificateInfo Signer, List<CertificateInfo> Chain) LoadSignerMaterial(string cert, IReadOnlyList<string> chainCerts)
@@ -285,8 +295,16 @@ internal static class NuGetCommands
         Pkcs7SignedAttributeProfile profile)
     {
         var (signer, chain) = LoadSignerMaterial(cert, chainCerts);
-        using var rsa = LoadKey(key);
-        return Pkcs7IdData.Sign(content, signer, chain, rsa, digest, mode, profile);
+        var privateKey = LoadKey(key, signer);
+        var digestSigner = privateKey.CreateSigner();
+        try
+        {
+            return Pkcs7IdData.Sign(content, signer, chain, digestSigner, digest, mode, profile);
+        }
+        finally
+        {
+            (digestSigner as IDisposable)?.Dispose();
+        }
     }
 
     /// <summary>Rust <c>sign_pkcs7_id_data_with_external_signature</c>.</summary>

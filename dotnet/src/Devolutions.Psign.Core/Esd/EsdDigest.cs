@@ -219,6 +219,87 @@ public static class EsdDigest
         return ReadEmbeddedPkcs7(ms, header);
     }
 
+    /// <summary>DWORD at <c>0xB8</c> written by <c>EsdSip</c> signing next to the PKCS#7 length (excluded from the hash).</summary>
+    private const int OffSignatureVersion = 0xB8;
+
+    private const uint SignatureVersion = 0x0001_0001;
+
+    /// <summary>
+    /// Stage a WIM/ESD image for (re-)signing the way <c>EsdSip.dll</c> does: the signature goes at the end of the hashed
+    /// image (<c>GetHashDataOffset</c>, or the existing signature offset when re-signing) and that offset is recorded in
+    /// the header QWORD at <c>0xBC</c>, which is part of the hash (Rust <c>prepare_wim_for_signing</c>).
+    /// </summary>
+    public static PreparedWimSignature PrepareWimForSigning(Stream image)
+    {
+        ulong len = (ulong)image.Length;
+        byte[] header;
+        try
+        {
+            header = ReadHeader(image);
+        }
+        catch (PsignException e)
+        {
+            throw new PsignException($"read WIM/ESD header: {e.Message}", e);
+        }
+
+        ValidateHeaderPrefix(header);
+        uint existingCb = ReadU32(header, OffPkcs7Cb);
+        ulong existingOff = ReadU64(header, OffHashEndOrSigOff);
+        ulong signatureOffset;
+        if (existingCb != 0 && existingOff != 0)
+        {
+            if (existingOff > len)
+            {
+                throw new PsignException($"existing WIM/ESD signature offset {existingOff} exceeds file size {len}");
+            }
+
+            signatureOffset = existingOff;
+        }
+        else
+        {
+            ulong end = GetHashDataOffset(header);
+            if (end < WimHeaderPackedSize || end > len)
+            {
+                throw new PsignException($"WIM/ESD header resources end at {end}, outside the {len}-byte file");
+            }
+
+            if (end != len)
+            {
+                throw new PsignException(
+                    $"WIM/ESD image has {len - end} bytes after its last header resource; refusing to overwrite them with a signature");
+            }
+
+            signatureOffset = end;
+        }
+
+        header.AsSpan(OffPkcs7Cb, OffHashEndOrSigOff - OffPkcs7Cb).Clear();
+        BinaryPrimitives.WriteUInt64LittleEndian(header.AsSpan(OffHashEndOrSigOff), signatureOffset);
+        return new PreparedWimSignature(header, signatureOffset);
+    }
+
+    /// <summary>File-path overload of <see cref="PrepareWimForSigning(Stream)"/>.</summary>
+    public static PreparedWimSignature PrepareWimForSigning(string path)
+    {
+        using var f = File.OpenRead(path);
+        return PrepareWimForSigning(f);
+    }
+
+    /// <summary>In-memory overload of <see cref="PrepareWimForSigning(Stream)"/>.</summary>
+    public static PreparedWimSignature PrepareWimForSigning(byte[] image)
+    {
+        using var ms = new MemoryStream(image, writable: false);
+        return PrepareWimForSigning(ms);
+    }
+
+    /// <summary>The signed header: <paramref name="prepared"/> with the PKCS#7 length and signature version filled in.</summary>
+    internal static byte[] SignedHeader(byte[] prepared, int pkcs7Length)
+    {
+        var header = (byte[])prepared.Clone();
+        BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(OffPkcs7Cb), (uint)pkcs7Length);
+        BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(OffSignatureVersion), SignatureVersion);
+        return header;
+    }
+
     /// <summary>
     /// Compare the PKCS#7 indirect digest with the ESD/WIM SIP prefix hash (Rust
     /// <c>verify_wim_esd_digest_consistency</c>, <c>EsdSipVerifyHash</c> semantics).
@@ -265,5 +346,94 @@ public static class EsdDigest
     {
         using var ms = new MemoryStream(image, writable: false);
         VerifyWimEsdDigestConsistency(ms);
+    }
+}
+
+/// <summary>
+/// A WIM/ESD image staged for signing: the packed header with the signature offset filled in (Rust
+/// <c>PreparedWimSignature</c>, from <see cref="EsdDigest.PrepareWimForSigning(Stream)"/>).
+/// </summary>
+public sealed class PreparedWimSignature
+{
+    private readonly byte[] _header;
+
+    internal PreparedWimSignature(byte[] header, ulong signatureOffset)
+    {
+        _header = header;
+        SignatureOffset = signatureOffset;
+    }
+
+    /// <summary>File offset where the PKCS#7 is written; every byte before it is hashed.</summary>
+    public ulong SignatureOffset { get; }
+
+    /// <summary>The staged packed header (signature offset at <c>0xBC</c>, PKCS#7 length and version zeroed).</summary>
+    public byte[] Header => (byte[])_header.Clone();
+
+    /// <summary><c>EsdSip</c> image digest of <paramref name="image"/> as it will be hashed once signed.</summary>
+    public byte[] Digest(Stream image, AuthenticodeHashKind kind) => EsdDigest.ComputeWimImageDigestFromHeader(image, _header, kind);
+
+    /// <summary>File-path overload of <see cref="Digest(Stream, AuthenticodeHashKind)"/>.</summary>
+    public byte[] Digest(string path, AuthenticodeHashKind kind) => EsdDigest.ComputeWimImageDigestFromHeader(path, _header, kind);
+
+    /// <summary>In-memory overload of <see cref="Digest(Stream, AuthenticodeHashKind)"/>.</summary>
+    public byte[] Digest(byte[] image, AuthenticodeHashKind kind) => EsdDigest.ComputeWimImageDigestFromHeader(image, _header, kind);
+
+    /// <summary>
+    /// The signed image: the hashed prefix of <paramref name="source"/>, the updated header and the PKCS#7 blob (Rust
+    /// <c>write_signed</c> on an in-memory image).
+    /// </summary>
+    public byte[] Signed(ReadOnlySpan<byte> source, ReadOnlySpan<byte> pkcs7Der)
+    {
+        if ((ulong)source.Length < SignatureOffset)
+        {
+            throw new PsignException($"WIM/ESD image is shorter than its signature offset {SignatureOffset}");
+        }
+
+        int offset = checked((int)SignatureOffset);
+        var output = new byte[checked(offset + pkcs7Der.Length)];
+        source[..offset].CopyTo(output);
+        EsdDigest.SignedHeader(_header, pkcs7Der.Length).CopyTo(output, 0);
+        pkcs7Der.CopyTo(output.AsSpan(offset));
+        return output;
+    }
+
+    /// <summary>
+    /// Write the signed image to <paramref name="output"/>: the hashed prefix of <paramref name="source"/>, the updated
+    /// header and the PKCS#7 blob. <paramref name="source"/> and <paramref name="output"/> may be the same path (Rust
+    /// <c>write_signed</c>).
+    /// </summary>
+    public void WriteSigned(string source, string output, ReadOnlySpan<byte> pkcs7Der)
+    {
+        if (source != output)
+        {
+            try
+            {
+                File.Copy(source, output, overwrite: true);
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                throw new PsignException($"copy {source} to {output}: {IoErrorText.Message(e)}", e);
+            }
+        }
+
+        FileStream f;
+        try
+        {
+            f = new FileStream(output, FileMode.Open, FileAccess.ReadWrite);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            throw new PsignException($"open {output}: {IoErrorText.Message(e)}", e);
+        }
+
+        using (f)
+        {
+            f.SetLength(checked((long)SignatureOffset));
+            f.Seek(0, SeekOrigin.Begin);
+            f.Write(EsdDigest.SignedHeader(_header, pkcs7Der.Length));
+            f.Seek(checked((long)SignatureOffset), SeekOrigin.Begin);
+            f.Write(pkcs7Der);
+            f.Flush();
+        }
     }
 }

@@ -190,6 +190,204 @@ fn extract_pkcs7_der(units: &[u16], kind: WshKind) -> Result<Vec<u8>> {
         .map_err(|e| anyhow!("WSH base64 decode: {e}"))
 }
 
+impl WshKind {
+    /// `SpcSigInfo.sipGuid` octets (little-endian GUID layout) written by `wshext.dll` signing.
+    pub fn sip_guid(self) -> [u8; 16] {
+        match self {
+            // {1629F04E-2799-4DB5-8FE5-ACE10F17EBAB}
+            Self::Vbs => [
+                0x4e, 0xf0, 0x29, 0x16, 0x99, 0x27, 0xb5, 0x4d, 0x8f, 0xe5, 0xac, 0xe1, 0x0f, 0x17,
+                0xeb, 0xab,
+            ],
+            // {06C9E010-38CE-11D4-A2A3-00104BD35090}
+            Self::Js => [
+                0x10, 0xe0, 0xc9, 0x06, 0xce, 0x38, 0xd4, 0x11, 0xa2, 0xa3, 0x00, 0x10, 0x4b, 0xd3,
+                0x50, 0x90,
+            ],
+            // {1A610570-38CE-11D4-A2A3-00104BD35090}
+            Self::Wsf => [
+                0x70, 0x05, 0x61, 0x1a, 0xce, 0x38, 0xd4, 0x11, 0xa2, 0xa3, 0x00, 0x10, 0x4b, 0xd3,
+                0x50, 0x90,
+            ],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum WshTextEncoding {
+    Utf8,
+    Utf8Bom,
+    Utf16Le,
+    Utf16Be,
+}
+
+impl WshTextEncoding {
+    fn encode(self, units: &[u16]) -> Result<Vec<u8>> {
+        Ok(match self {
+            Self::Utf8 | Self::Utf8Bom => {
+                let text = String::from_utf16(units)
+                    .map_err(|_| anyhow!("WSH script contains unpaired UTF-16 surrogates"))?;
+                let mut out = Vec::with_capacity(text.len() + 3);
+                if self == Self::Utf8Bom {
+                    out.extend_from_slice(&[0xef, 0xbb, 0xbf]);
+                }
+                out.extend_from_slice(text.as_bytes());
+                out
+            }
+            Self::Utf16Le => {
+                let mut out = vec![0xff, 0xfe];
+                out.extend(units.iter().flat_map(|u| u.to_le_bytes()));
+                out
+            }
+            Self::Utf16Be => {
+                let mut out = vec![0xfe, 0xff];
+                out.extend(units.iter().flat_map(|u| u.to_be_bytes()));
+                out
+            }
+        })
+    }
+}
+
+/// A WSH script decoded for signing: the text without any existing signature block and where
+/// the new block goes.
+#[derive(Clone, Debug)]
+pub struct PreparedWshScript {
+    kind: WshKind,
+    encoding: WshTextEncoding,
+    units: Vec<u16>,
+    insert_at: usize,
+}
+
+impl PreparedWshScript {
+    pub fn kind(&self) -> WshKind {
+        self.kind
+    }
+
+    /// Bytes hashed into the WSH `SpcIndirectData` digest: the UTF-16LE script text followed by the
+    /// little-endian `u32` code-unit offset of the signature block (`wshext.dll` `HashFile`).
+    pub fn digest_payload(&self) -> Vec<u8> {
+        let mut payload = utf16le_bytes(&self.units);
+        payload.extend_from_slice(&(self.insert_at as u32).to_le_bytes());
+        payload
+    }
+
+    /// The signed script: the text with the signature block inserted, in the original encoding.
+    pub fn embed_pkcs7(&self, pkcs7_der: &[u8]) -> Result<Vec<u8>> {
+        let block = u16s_from_str(&format_wsh_signature_block(self.kind, pkcs7_der));
+        let mut units = Vec::with_capacity(self.units.len() + block.len());
+        units.extend_from_slice(&self.units[..self.insert_at]);
+        units.extend_from_slice(&block);
+        units.extend_from_slice(&self.units[self.insert_at..]);
+        self.encoding.encode(&units)
+    }
+}
+
+/// Decode a WSH script for signing, dropping an existing signature block and locating the insert
+/// point used by `wshext.dll`: the end of `.vbs`/`.js` scripts, or before the last `</package>`
+/// (else `</job>`) of `.wsf` files.
+///
+/// Scripts must be UTF-16 (with BOM), UTF-8 with BOM, or BOM-less text that Windows decodes the
+/// same way as UTF-8: ASCII, or a `.wsf` whose XML declaration is absent or names UTF-8. BOM-less
+/// non-ASCII `.vbs`/`.js` text is decoded by Windows with the system ANSI code page and is rejected.
+pub fn prepare_wsh_for_signing(raw: &[u8], ext: &str) -> Result<PreparedWshScript> {
+    let kind =
+        wsh_kind_from_ext(ext).ok_or_else(|| anyhow!("not a WSH script extension .{ext}"))?;
+    let (encoding, mut units) = if let Some(body) = raw.strip_prefix(&[0xff, 0xfe]) {
+        if body.len() % 2 != 0 {
+            return Err(anyhow!("UTF-16LE WSH script has an odd byte length"));
+        }
+        (WshTextEncoding::Utf16Le, file_utf16_units(raw))
+    } else if let Some(body) = raw.strip_prefix(&[0xfe, 0xff]) {
+        if body.len() % 2 != 0 {
+            return Err(anyhow!("UTF-16BE WSH script has an odd byte length"));
+        }
+        (WshTextEncoding::Utf16Be, file_utf16_units(raw))
+    } else {
+        let (encoding, body) = match raw.strip_prefix(&[0xef, 0xbb, 0xbf]) {
+            Some(body) => (WshTextEncoding::Utf8Bom, body),
+            None => (WshTextEncoding::Utf8, raw),
+        };
+        let text = std::str::from_utf8(body).map_err(|_| {
+            anyhow!(
+                "WSH script is neither UTF-16 nor valid UTF-8; save it as UTF-8 with BOM or UTF-16"
+            )
+        })?;
+        if encoding == WshTextEncoding::Utf8 && !text.is_ascii() && !wsf_declares_utf8(kind, text) {
+            return Err(anyhow!(
+                "WSH script has non-ASCII text without a byte order mark; Windows decodes it with the system ANSI code page, so save it as UTF-8 with BOM or UTF-16 before signing"
+            ));
+        }
+        (encoding, text.encode_utf16().collect())
+    };
+    if find_last_subslice(&units, &u16s_from_str(beg_marker(kind))).is_some() {
+        units = strip_wsh_signature_units(&units, kind)
+            .map_err(|e| anyhow!("remove existing WSH signature block: {e}"))?
+            .0;
+    }
+    let insert_at = match kind {
+        WshKind::Vbs | WshKind::Js => units.len(),
+        WshKind::Wsf => find_last_subslice(&units, &u16s_from_str("</package>"))
+            .or_else(|| find_last_subslice(&units, &u16s_from_str("</job>")))
+            .ok_or_else(|| anyhow!("WSF script has no </package> or </job> element to sign"))?,
+    };
+    if u32::try_from(insert_at).is_err() {
+        return Err(anyhow!("WSH script is too large to sign"));
+    }
+    Ok(PreparedWshScript {
+        kind,
+        encoding,
+        units,
+        insert_at,
+    })
+}
+
+fn wsf_declares_utf8(kind: WshKind, text: &str) -> bool {
+    if kind != WshKind::Wsf {
+        return false;
+    }
+    let Some(decl) = text
+        .trim_start()
+        .strip_prefix("<?xml")
+        .and_then(|rest| rest.split("?>").next())
+    else {
+        return true;
+    };
+    let lower = decl.to_ascii_lowercase();
+    match lower.find("encoding") {
+        None => true,
+        Some(at) => {
+            let value = lower[at + "encoding".len()..]
+                .trim_start()
+                .trim_start_matches('=')
+                .trim_start()
+                .trim_start_matches(['"', '\''])
+                .split(['"', '\''])
+                .next()
+                .unwrap_or_default()
+                .to_owned();
+            value == "utf-8" || value == "utf8"
+        }
+    }
+}
+
+/// Format a PKCS#7 blob as a `wshext.dll` signature block: begin marker, base64 lines of 33 bytes
+/// (a final 1–2 byte remainder joins the previous line, as Windows does), end marker.
+pub fn format_wsh_signature_block(kind: WshKind, pkcs7_der: &[u8]) -> String {
+    let prefix = sig_line_prefix(kind);
+    let mut block = String::from(beg_marker(kind));
+    block.push_str("\r\n");
+    let mut rest = pkcs7_der;
+    while !rest.is_empty() {
+        let take = if rest.len() >= 36 { 33 } else { rest.len() };
+        block.push_str(prefix);
+        block.push_str(&base64::engine::general_purpose::STANDARD.encode(&rest[..take]));
+        block.push_str("\r\n");
+        rest = &rest[take..];
+    }
+    block.push_str(&end_marker(kind)["\r\n".len()..]);
+    block
+}
+
 pub fn verify_wsh_digest_consistency(raw: &[u8], ext: &str) -> Result<()> {
     wsh_digest_report(raw, ext).map(|_| ())
 }
@@ -226,6 +424,70 @@ pub fn wsh_digest_report(raw: &[u8], ext: &str) -> Result<ScriptAuthenticodeDige
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wsh_signature_block_splits_pkcs7_like_wshext() {
+        // 33-byte chunks while at least 36 bytes remain, then the remainder on one line.
+        let pkcs7: Vec<u8> = (0..70u8).collect();
+        let block = format_wsh_signature_block(WshKind::Vbs, &pkcs7);
+        let lines: Vec<&str> = block.split("\r\n").collect();
+        assert_eq!(lines.len(), 7, "{block:?}");
+        assert_eq!(lines[0], "", "block starts on a new line");
+        assert_eq!(lines[1], "'' SIG '' Begin signature block");
+        let b64 = base64::engine::general_purpose::STANDARD;
+        assert_eq!(lines[2], format!("'' SIG '' {}", b64.encode(&pkcs7[..33])));
+        assert_eq!(
+            lines[3],
+            format!("'' SIG '' {}", b64.encode(&pkcs7[33..66]))
+        );
+        assert_eq!(lines[4], format!("'' SIG '' {}", b64.encode(&pkcs7[66..])));
+        assert_eq!(lines[5], "'' SIG '' End signature block");
+        assert_eq!(lines[6], "");
+    }
+
+    #[test]
+    fn prepared_wsh_re_sign_replaces_block_and_keeps_digest_payload() {
+        for (ext, text) in [
+            ("vbs", "WScript.Echo \"hi\"\r\n"),
+            ("js", "WScript.Echo('hi');\n"),
+            (
+                "wsf",
+                "<package>\r\n<job><script language=\"JScript\">WScript.Echo(1);</script></job>\r\n</package>\r\n",
+            ),
+        ] {
+            let mut utf16 = vec![0xFF, 0xFE];
+            utf16.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+            for raw in [text.as_bytes().to_vec(), utf16] {
+                let first = prepare_wsh_for_signing(&raw, ext).expect("prepare unsigned");
+                let signed = first.embed_pkcs7(&[0x30, 0x03, 1, 2, 3]).expect("embed");
+                let again = prepare_wsh_for_signing(&signed, ext).expect("prepare signed");
+                assert_eq!(again.digest_payload(), first.digest_payload(), "{ext}");
+                let resigned = again.embed_pkcs7(&[0x30, 0x01, 9]).expect("re-embed");
+                assert_eq!(
+                    resigned.starts_with(&[0xFF, 0xFE]),
+                    raw.starts_with(&[0xFF, 0xFE])
+                );
+                let units = file_utf16_units(&resigned);
+                let begin = u16s_from_str(beg_marker(first.kind()));
+                assert_eq!(
+                    units.windows(begin.len()).filter(|w| *w == begin).count(),
+                    1,
+                    "{ext}: exactly one signature block after re-sign"
+                );
+            }
+        }
+        let wsf = prepare_wsh_for_signing(b"<package><job/></package>\r\n", "wsf").unwrap();
+        let signed = String::from_utf8(wsf.embed_pkcs7(&[0x30, 0x00]).unwrap()).unwrap();
+        assert!(signed.find("<signature>").unwrap() < signed.rfind("</package>").unwrap());
+    }
+
+    #[test]
+    fn prepare_wsh_rejects_ambiguous_encodings() {
+        assert!(prepare_wsh_for_signing("x = \"\u{e9}\"\r\n".as_bytes(), "vbs").is_err());
+        assert!(prepare_wsh_for_signing(&[0xFF, 0xFE, b'x'], "js").is_err());
+        assert!(prepare_wsh_for_signing(&[b'x', 0xC3, b'(', b'\n'], "vbs").is_err());
+        assert!(prepare_wsh_for_signing(b"x = 1\r\n", "wsc").is_err());
+    }
 
     #[test]
     fn strip_js_block_finds_last_marker() {

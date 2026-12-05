@@ -14,12 +14,12 @@ namespace Devolutions.Psign.Signing.Cab;
 public static class CabSigning
 {
     /// <summary>
-    /// Authenticode <c>SpcIndirectDataContent</c> for an unsigned CAB: the digest is computed over the image as it will
-    /// look after the reserve header is inserted (Rust <c>cab_spc_indirect_data</c> over
-    /// <c>cab_authenticode_digest_for_signing</c>).
+    /// Authenticode <c>SpcIndirectDataContent</c> for a CAB: the digest is computed over the image as it will look after
+    /// any existing signature is removed and the reserve header is inserted, and the <c>SpcLink</c> carries the hash of
+    /// the resulting signature offset (Rust <c>cab_authenticode_spc_indirect_data</c>).
     /// </summary>
     public static SpcIndirectDataContent IndirectData(ReadOnlySpan<byte> unsignedCab, AuthenticodeHashKind kind) =>
-        SpcIndirectDataContent.ForCab(kind, CabDigest.AuthenticodeDigestForSigning(unsignedCab, kind));
+        CabDigest.AuthenticodeSpcIndirectData(unsignedCab, kind);
 
     /// <summary>Digest a remote signer must sign for <paramref name="unsignedCab"/>.</summary>
     public static byte[] RemoteSignedAttributesDigest(ReadOnlySpan<byte> unsignedCab, AuthenticodeHashKind kind)
@@ -50,7 +50,8 @@ public static class CabSigning
         CreateAuthenticodePkcs7(unsignedCab, kind, signerCert, chainCerts, new RsaDigestSigner(key));
 
     /// <summary>
-    /// Sign an unsigned CAB: create the PKCS#7 signature and embed it after inserting the reserve header (same output as
+    /// Sign a CAB (replacing any existing signature): create the PKCS#7 signature and embed it after inserting the reserve
+    /// header, zero-padded to 8 bytes (same output as
     /// <c>psign-tool portable sign-cab</c> without a timestamp).
     /// </summary>
     public static byte[] Sign(

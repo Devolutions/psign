@@ -267,4 +267,50 @@ public class FormatTrustTests
             Assert.True(TrustVerifyFile.IsFormatAvailable(format));
         }
     }
+
+    /// <summary>
+    /// RSA signers with a SHA-384 / SHA-512 <c>SignerInfo.digestAlgorithm</c> verify through the CMS fallback like ML-DSA
+    /// (eContent hashed with the signer digest, RSA PKCS#1 v1.5 over <c>signedAttrs</c> with SHA-384 / SHA-512), for CAB
+    /// (Authenticode indirect digest) and catalogs (PKCS#9 detached digest). Port of the Rust
+    /// <c>rsa_signer_uses_sha384_or_sha512</c> dispatch in <c>pkcs7.rs</c>.
+    /// </summary>
+    [Theory]
+    [InlineData("generated-unsigned/cab/sample.cab", "sha384")]
+    [InlineData("generated-unsigned/cab/sample.cab", "sha512")]
+    [InlineData("generated-unsigned/catalog/sample.cat", "sha384")]
+    [InlineData("generated-unsigned/catalog/sample.cat", "sha512")]
+    public void RsaSha384AndSha512SignaturesVerifyThroughCmsFallback(string fixture, string digest)
+    {
+        using var dir = new TempDir();
+        var path = dir.File(Path.GetFileName(fixture));
+        File.Copy(Fixtures.Path(fixture), path);
+        var response = Devolutions.Psign.Signing.Portable.PortableCore.PortableSign(new Devolutions.Psign.Signing.Portable.PortableSignRequest
+        {
+            Path = path,
+            HashAlgorithm = digest == "sha384" ? Devolutions.Psign.Signing.Portable.PortableDigestAlgorithm.Sha384 : Devolutions.Psign.Signing.Portable.PortableDigestAlgorithm.Sha512,
+            PfxPath = Fixtures.Path("devolutions-authenticode/authenticode-test-cert.pfx"),
+            PfxPassword = Devolutions.Psign.Tests.Signing.PfxIdentity.Password,
+        });
+        Assert.Equal(Devolutions.Psign.Signing.Portable.PortableSignatureStatus.Valid, response.Signature.Status);
+        Assert.Equal(1, TrustVerifyFile.TrustVerifyPath(path, TestCaOpts()).Pkcs7EntriesVerified);
+
+        var signed = File.ReadAllBytes(path);
+        var pkcs7 = fixture.EndsWith(".cab", StringComparison.Ordinal) ? Devolutions.Psign.Core.Cab.CabDigest.SignaturePkcs7Der(signed) : signed;
+        var sd = CmsTrustHelpers.ParsePkcs7SignedDataDer(pkcs7);
+        var si = sd.SignerInfos[0];
+        Assert.Equal(digest == "sha384" ? Oids.Sha384 : Oids.Sha512, si.DigestAlgorithm.Oid);
+        var econtentDigest = CmsTrustHelpers.CmsDigestEncapsulatedEcontentBytes(si.DigestAlgorithm.Oid, sd);
+        CmsTrustHelpers.VerifyPkcs9MessageDigestAndSignature(sd, 0, econtentDigest);
+
+        var e = Assert.Throws<PsignException>(() => CmsTrustHelpers.VerifyPkcs9MessageDigestAndSignature(sd, 0, new byte[econtentDigest.Length]));
+        Assert.Equal("PKCS#9 messageDigest does not match expected content digest", e.Message);
+
+        // Flip the last signature octet: the RSA check names the signer digest.
+        var tampered = pkcs7.ToArray();
+        int at = tampered.AsSpan().IndexOf(si.Signature) + si.Signature.Length - 1;
+        tampered[at] ^= 0x01;
+        var tamperedSd = CmsTrustHelpers.ParsePkcs7SignedDataDer(tampered);
+        e = Assert.Throws<PsignException>(() => CmsTrustHelpers.VerifyPkcs9MessageDigestAndSignature(tamperedSd, 0, econtentDigest));
+        Assert.Equal($"RSA PKCS#1 v1.5 verify over signedAttrs ({(digest == "sha384" ? "SHA-384" : "SHA-512")}): signature error", e.Message);
+    }
 }

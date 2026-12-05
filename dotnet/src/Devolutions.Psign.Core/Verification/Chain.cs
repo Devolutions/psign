@@ -1,4 +1,5 @@
 using Devolutions.Psign.Core;
+using Devolutions.Psign.Core.Crypto;
 using Devolutions.Psign.Core.X509;
 using Devolutions.Psign.Verification.Picky;
 
@@ -166,14 +167,126 @@ public static class TrustChain
 
         try
         {
-            PickyCert.VerifyExact(leaf, chain, instant);
+            VerifyCertChainAt(leaf, chain, instant);
         }
-        catch (PickyException e)
+        catch (PsignException e)
         {
             throw new PsignException($"certificate chain verification: {e.Message}");
         }
 
         return root;
+    }
+
+    /// <summary>Whether <paramref name="cert"/> is signed with ML-DSA (its <c>signatureAlgorithm</c> is an <c>id-ml-dsa-*</c> OID).</summary>
+    public static bool CertIsMlDsaSigned(CertificateInfo cert) => MlDsaX509.IsMlDsaOid(cert.SignatureAlgorithm.Oid);
+
+    /// <summary>
+    /// Verify <paramref name="leaf"/> against its issuer <paramref name="chain"/> (leaf's issuer first, root last) at
+    /// <paramref name="instant"/>: validity periods, issuer <c>cA</c> basic constraints / path length, issuer name and
+    /// key-identifier linkage, and every certificate signature (Rust <c>chain::verify_cert_chain_at</c>).
+    /// </summary>
+    /// <remarks>
+    /// Equivalent to picky's <c>leaf.verifier().chain(chain).exact_date(instant).verify()</c> (<see cref="PickyCert.VerifyExact"/>),
+    /// which is used unchanged when no certificate is ML-DSA-signed; ML-DSA-44/65/87 certificate signatures (RFC 9881) are
+    /// verified through <see cref="MlDsaX509"/> since picky has no ML-DSA verifier. Throws <see cref="PsignException"/>
+    /// with the Rust error text.
+    /// </remarks>
+    public static void VerifyCertChainAt(CertificateInfo leaf, IReadOnlyList<CertificateInfo> chain, DateTimeOffset instant)
+    {
+        if (!CertIsMlDsaSigned(leaf) && !chain.Any(CertIsMlDsaSigned))
+        {
+            PickyCert.VerifyExact(leaf, chain, instant);
+            return;
+        }
+
+        var now = PickyFormat.Truncate(instant);
+        CheckCertValidityAt(leaf, now);
+        if (chain.Count == 0 && PickyCert.IsSelfIssued(leaf))
+        {
+            VerifyCertSignature(leaf, leaf);
+        }
+
+        var current = leaf;
+        for (int depth = 0; depth < chain.Count; depth++)
+        {
+            var parent = chain[depth];
+            var (_, ca, pathLen) = PickyCert.BasicConstraints(parent);
+            if (ca != true)
+            {
+                throw new PsignException($"issuer {PickyCert.SubjectDisplay(parent)} is not a CA (basicConstraints cA not asserted)");
+            }
+
+            if (pathLen is { } pl && pl < depth)
+            {
+                throw new PsignException($"certificate chain exceeds path length constraint {pl} of {PickyCert.SubjectDisplay(parent)}");
+            }
+
+            CheckCertValidityAt(parent, now);
+            PickyCert.IsParentOf(parent, current);
+            VerifyCertSignature(current, parent);
+            current = parent;
+        }
+    }
+
+    /// <summary>
+    /// Verify a self-issued certificate that is itself the trust anchor: its validity period at <paramref name="instant"/>
+    /// and its self-signature (ML-DSA through <see cref="MlDsaX509"/>, other algorithms through the picky port); Rust
+    /// <c>chain::verify_self_issued_anchor_at</c>. Throws <see cref="PsignException"/> with the Rust error text.
+    /// </summary>
+    public static void VerifySelfIssuedAnchorAt(CertificateInfo cert, DateTimeOffset instant)
+    {
+        CheckCertValidityAt(cert, PickyFormat.Truncate(instant));
+        VerifyCertSignature(cert, cert);
+    }
+
+    private static void CheckCertValidityAt(CertificateInfo cert, DateTimeOffset now)
+    {
+        var notBefore = PickyFormat.Truncate(cert.NotBefore);
+        var notAfter = PickyFormat.Truncate(cert.NotAfter);
+        if (notBefore > now)
+        {
+            throw new PsignException(
+                $"certificate {PickyCert.SubjectDisplay(cert)} is not yet valid (notBefore {PickyFormat.Date(notBefore)}, verification time {PickyFormat.Date(now)})");
+        }
+
+        if (notAfter < now)
+        {
+            throw new PsignException(
+                $"certificate {PickyCert.SubjectDisplay(cert)} expired (notAfter {PickyFormat.Date(notAfter)}, verification time {PickyFormat.Date(now)})");
+        }
+    }
+
+    /// <summary>
+    /// Verify <paramref name="cert"/>'s signature with <paramref name="issuer"/>'s public key (ML-DSA through
+    /// <see cref="MlDsaX509"/>, other algorithms through the picky port); Rust <c>chain::verify_cert_signature</c>.
+    /// </summary>
+    public static void VerifyCertSignature(CertificateInfo cert, CertificateInfo issuer)
+    {
+        string subject = PickyCert.SubjectDisplay(cert);
+        if (MlDsaX509.IsMlDsaOid(cert.SignatureAlgorithm.Oid))
+        {
+            try
+            {
+                MlDsaX509.VerifyWithSpki(issuer.SubjectPublicKeyInfo, cert.SignatureAlgorithm, cert.TbsCertificate, cert.Signature);
+            }
+            catch (PsignException e)
+            {
+                throw new PsignException($"certificate {subject} signature: {e.Message}");
+            }
+
+            return;
+        }
+
+        if (!PickySignature.IsSupported(cert.SignatureAlgorithm.Oid))
+        {
+            throw new PsignException($"certificate {subject} signature algorithm: unsupported algorithm: {cert.SignatureAlgorithm.Oid}");
+        }
+
+        var err = PickySignature.Verify(cert.SignatureAlgorithm.Oid, issuer.SubjectPublicKeyInfo, cert.TbsCertificate, cert.Signature);
+        if (err is not null)
+        {
+            throw new PsignException($"certificate {subject} signature: {err}");
+        }
     }
 
     /// <summary>The leaf when self-issued, otherwise the last chain certificate.</summary>

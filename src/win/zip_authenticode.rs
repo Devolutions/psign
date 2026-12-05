@@ -106,8 +106,11 @@ fn sign_zip_comment_from_pfx(args: &SignArgs, digest: &str) -> Result<Option<Str
     .with_context(|| format!("parse PFX {}", pfx.display()))?;
     let signer_cert = rdp::parse_certificate(&parsed_pfx.signer_cert_der)
         .context("parse PFX signer certificate")?;
-    let private_key = rdp::parse_rsa_private_key(parsed_pfx.private_key_pem.as_bytes())
-        .context("parse PFX private key")?;
+    let private_key = psign_signing::LocalSigningKey::from_pem_or_der(
+        parsed_pfx.private_key_pem.as_bytes(),
+        &signer_cert,
+    )
+    .context("parse PFX private key")?;
     let mut chain =
         Vec::with_capacity(parsed_pfx.chain_certs_der.len() + args.additional_certs.len());
     for (index, der) in parsed_pfx.chain_certs_der.iter().enumerate() {
@@ -124,12 +127,15 @@ fn sign_zip_comment_from_pfx(args: &SignArgs, digest: &str) -> Result<Option<Str
                 .with_context(|| format!("parse additional cert {}", cert.display()))?,
         );
     }
-    let pkcs7 = pkcs7::create_script_authenticode_pkcs7_der_rsa(
-        &zip_authenticode::unsigned_signature_script_bytes(digest),
-        zip_digest_algorithm(args)?,
+    let signing_digest = zip_digest_algorithm(args)?;
+    let pkcs7 = private_key.create_authenticode_pkcs7_der(
+        pkcs7::script_authenticode_spc_indirect_data(
+            &zip_authenticode::unsigned_signature_script_bytes(digest),
+            signing_digest,
+        )?,
+        signing_digest,
         signer_cert,
         chain,
-        private_key,
     )?;
     zip_authenticode::signature_comment_line_from_pkcs7_der(digest, &pkcs7).map(Some)
 }

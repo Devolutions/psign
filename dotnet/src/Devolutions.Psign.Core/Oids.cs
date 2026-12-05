@@ -24,6 +24,11 @@ public static class Oids
     public const string EcdsaWithSha384 = "1.2.840.10045.4.3.3";
     public const string EcdsaWithSha512 = "1.2.840.10045.4.3.4";
 
+    // Pure ML-DSA (FIPS 204; RFC 9881 X.509, RFC 9882 CMS): public key and signature algorithm, parameters absent.
+    public const string MlDsa44 = "2.16.840.1.101.3.4.3.17";
+    public const string MlDsa65 = "2.16.840.1.101.3.4.3.18";
+    public const string MlDsa87 = "2.16.840.1.101.3.4.3.19";
+
     // PKCS#7 / CMS content types
     public const string Pkcs7Data = "1.2.840.113549.1.7.1";
     public const string Pkcs7SignedData = "1.2.840.113549.1.7.2";
@@ -54,6 +59,9 @@ public static class Oids
     public const string SpcPeImagePageHashesV1 = "1.3.6.1.4.1.311.2.3.1";
     public const string SpcPeImagePageHashesV2 = "1.3.6.1.4.1.311.2.3.2";
     public const string SpcNestedSignature = "1.3.6.1.4.1.311.2.4.1";
+
+    /// <summary>CAB <c>SpcLink</c> serialized-object attribute holding the signing-digest hash of the little-endian <c>u32</c> signature offset.</summary>
+    public const string SpcCabSignatureOffsetDigest = "1.3.6.1.4.1.311.2.5.1";
     public const string MsRfc3161TimestampToken = "1.3.6.1.4.1.311.3.3.1";
     public const string MsCtl = "1.3.6.1.4.1.311.10.1";
     public const string MsCatalogList = "1.3.6.1.4.1.311.12.1.1";

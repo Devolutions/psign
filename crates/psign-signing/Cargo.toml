@@ -16,13 +16,21 @@ azure-kv = ["dep:reqwest", "dep:url"]
 artifact-signing = ["dep:reqwest", "dep:url"]
 
 [dependencies]
+aes = "0.8"
 anyhow = "1"
 authenticode = { version = "0.5.0", features = ["std", "object"] }
 base64 = "0.22"
+cbc = { version = "0.1", features = ["alloc", "block-padding"] }
 cms = { version = "0.2.3", features = ["builder"] }
 der = { version = "0.7", features = ["derive"] }
+des = "0.8"
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "zeroize"] }
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 picky = { version = "7.0.0-rc.23", default-features = false, features = ["pkcs12"] }
+picky-asn1 = "0.10"
+picky-asn1-der = "0.5"
+picky-asn1-x509 = "0.15"
 psign-core = { workspace = true }
 quick-xml = "0.38"
 rand = "0.8"
@@ -35,6 +43,7 @@ sha2 = "0.10"
 url = { version = "2", optional = true }
 x509-cert = { version = "0.2.5", default-features = false, features = ["pem"] }
 zip = { version = "0.6.6", default-features = false, features = ["deflate"] }
+zeroize = "1"
 
 [dev-dependencies]
 mockito = "1.6"

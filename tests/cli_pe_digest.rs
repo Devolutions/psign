@@ -6046,7 +6046,7 @@ fn mode_portable_artifact_signing_uses_file_list_skip_signed_and_parallelism() {
 fn mode_portable_artifact_signing_continue_on_error_reports_partial_failure() {
     let dir = tempfile::tempdir().unwrap();
     let cab_path = dir.path().join("tiny.cab");
-    let unsupported_path = dir.path().join("unsupported.js");
+    let unsupported_path = dir.path().join("unsupported.wsc");
     std::fs::write(&cab_path, minimal_unsigned_cab_fixture_bytes()).expect("write unsigned CAB");
     std::fs::write(&unsupported_path, b"not a portable Artifact Signing target")
         .expect("write unsupported target");

@@ -58,9 +58,7 @@ use psign_signing::azure_kv::{
     kv_sign_digest_from_certificate,
 };
 use rsa::pkcs8::DecodePublicKey as _;
-use rsa::signature::{
-    SignatureEncoding as _, Signer as _, Verifier as _, hazmat::PrehashSigner as _,
-};
+use rsa::signature::{SignatureEncoding as _, Signer as _, Verifier as _};
 use serde::{Deserialize, Serialize};
 use sha1::Sha1;
 use sha2::{Digest as _, Sha256, Sha384, Sha512};
@@ -1203,8 +1201,10 @@ fn sign_clickonce_manifest_path(
         .to_der()
         .context("encode signer certificate DER")?;
     let key_bytes = std::fs::read(key).with_context(|| format!("read {}", key.display()))?;
-    let private_key = rdp::parse_rsa_private_key(&key_bytes)
-        .with_context(|| format!("parse RSA private key {}", key.display()))?;
+    let private_key = psign_signing::LocalSigningKey::from_pem_or_der(&key_bytes, &signer_cert)
+        .with_context(|| format!("parse private key {}", key.display()))?
+        .require_rsa("ClickOnce XML digital signature")?
+        .clone();
     let signed_info = clickonce_manifest_signed_info_xml(&unsigned, digest);
     let signature = sign_clickonce_signed_info(digest, private_key, &signed_info)?;
     let signature_xml = clickonce_manifest_signature_xml(&signed_info, &signature, &cert_der);
@@ -1543,8 +1543,8 @@ fn sign_pkcs7_id_data(
 ) -> Result<Vec<u8>> {
     let (signer_cert, chain) = load_cms_signer_material(cert, chain_certs)?;
     let key_bytes = std::fs::read(key).with_context(|| format!("read {}", key.display()))?;
-    let private_key = rdp::parse_rsa_private_key(&key_bytes)
-        .with_context(|| format!("parse RSA private key {}", key.display()))?;
+    let private_key = psign_signing::LocalSigningKey::from_pem_or_der(&key_bytes, &signer_cert)
+        .with_context(|| format!("parse private key {}", key.display()))?;
     let econtent_der = id_data_econtent_der(content)?;
     let signed_attrs = pkcs7::pkcs7_signed_attrs(
         pkcs7_id_data_oid()?,
@@ -1553,20 +1553,20 @@ fn sign_pkcs7_id_data(
         signed_attribute_profile,
         Some(&signer_cert),
     )?;
-    let prehash = pkcs7::pkcs7_signed_attrs_digest(&signed_attrs, digest.into())?;
-    let signature = sign_pkcs7_signed_attrs_digest(digest.into(), private_key, &prehash)?;
-    pkcs7::create_pkcs7_signed_data_der_with_signed_attrs_and_rsa_signature(
-        pkcs7::Pkcs7SignedDataDerInput {
-            econtent_type: pkcs7_id_data_oid()?,
-            econtent_der: &econtent_der,
-            digest_algorithm: digest.into(),
-            signer_cert,
-            chain_certs: chain,
-            encrypted_digest: &signature,
-            content_mode,
-            signed_attrs,
-        },
-    )
+    let signature = private_key.sign_signed_attributes(
+        &pkcs7::pkcs7_signed_attrs_der(&signed_attrs)?,
+        digest.into(),
+    )?;
+    private_key.create_pkcs7_signed_data_der_with_signed_attrs(pkcs7::Pkcs7SignedDataDerInput {
+        econtent_type: pkcs7_id_data_oid()?,
+        econtent_der: &econtent_der,
+        digest_algorithm: digest.into(),
+        signer_cert,
+        chain_certs: chain,
+        encrypted_digest: &signature,
+        content_mode,
+        signed_attrs,
+    })
 }
 
 fn load_cms_signer_material(
@@ -1598,37 +1598,6 @@ fn id_data_econtent_der(content: &[u8]) -> Result<Vec<u8>> {
 fn pkcs7_id_data_oid() -> Result<ObjectIdentifier> {
     ObjectIdentifier::new(pkcs7::PKCS7_ID_DATA_OID)
         .map_err(|e| anyhow!("parse CMS id-data OID: {e}"))
-}
-
-fn sign_pkcs7_signed_attrs_digest(
-    digest: pkcs7::AuthenticodeSigningDigest,
-    private_key: rsa::RsaPrivateKey,
-    signed_attrs_digest: &[u8],
-) -> Result<Vec<u8>> {
-    let signature = match digest {
-        pkcs7::AuthenticodeSigningDigest::Sha256 => {
-            let key = rsa::pkcs1v15::SigningKey::<Sha256>::new(private_key);
-            key.sign_prehash(signed_attrs_digest)
-                .map_err(|e| anyhow!("RSA/SHA-256 signed attributes prehash sign: {e}"))?
-                .to_bytes()
-                .to_vec()
-        }
-        pkcs7::AuthenticodeSigningDigest::Sha384 => {
-            let key = rsa::pkcs1v15::SigningKey::<Sha384>::new(private_key);
-            key.sign_prehash(signed_attrs_digest)
-                .map_err(|e| anyhow!("RSA/SHA-384 signed attributes prehash sign: {e}"))?
-                .to_bytes()
-                .to_vec()
-        }
-        pkcs7::AuthenticodeSigningDigest::Sha512 => {
-            let key = rsa::pkcs1v15::SigningKey::<Sha512>::new(private_key);
-            key.sign_prehash(signed_attrs_digest)
-                .map_err(|e| anyhow!("RSA/SHA-512 signed attributes prehash sign: {e}"))?
-                .to_bytes()
-                .to_vec()
-        }
-    };
-    Ok(signature)
 }
 
 fn pkcs7_id_data_remote_prehash(
@@ -3184,6 +3153,13 @@ enum Command {
         /// RSA key size in bits (2048, 3072, or 4096).
         #[arg(long, default_value_t = 2048)]
         key_bits: usize,
+        /// Key algorithm: `rsa` (uses `--key-bits`) or pure ML-DSA (`ml-dsa-44`, `ml-dsa-65`, `ml-dsa-87`; FIPS 204).
+        #[arg(
+            long,
+            default_value = "rsa",
+            value_parser = ["rsa", "ml-dsa-44", "ml-dsa-65", "ml-dsa-87"]
+        )]
+        key_algorithm: String,
         #[command(flatten)]
         outputs: TestPkiOutputArgs,
     },
@@ -3202,6 +3178,13 @@ enum Command {
         /// RSA key size in bits (2048, 3072, or 4096).
         #[arg(long, default_value_t = 2048)]
         key_bits: usize,
+        /// Key algorithm: `rsa` (uses `--key-bits`) or pure ML-DSA (`ml-dsa-44`, `ml-dsa-65`, `ml-dsa-87`; FIPS 204).
+        #[arg(
+            long,
+            default_value = "rsa",
+            value_parser = ["rsa", "ml-dsa-44", "ml-dsa-65", "ml-dsa-87"]
+        )]
+        key_algorithm: String,
         /// Additional Extended Key Usage OID to include alongside Code Signing (`1.3.6.1.5.5.7.3.3`).
         #[arg(long = "eku-oid", value_name = "OID", action = clap::ArgAction::Append)]
         extra_eku_oids: Vec<String>,
@@ -3254,7 +3237,7 @@ struct TestPkiCaInputArgs {
         conflicts_with = "ca_pfx"
     )]
     ca_cert: Option<PathBuf>,
-    /// Issuing CA RSA private key file (DER or unencrypted PEM); requires `--ca-cert`.
+    /// Issuing CA RSA or ML-DSA private key file (DER or unencrypted PEM); requires `--ca-cert`.
     #[arg(
         long,
         value_name = "PATH",
@@ -3281,7 +3264,7 @@ struct TestPkiOutputArgs {
     /// Write the generated certificate (plus issuer chain for issued leaves) as PEM (`.pem` / `.crt`).
     #[arg(long, value_name = "PATH")]
     pem_out: Option<PathBuf>,
-    /// Write the generated RSA private key as unencrypted PKCS#8 PEM (`.key`).
+    /// Write the generated private key (RSA or ML-DSA seed form) as unencrypted PKCS#8 PEM (`.key`).
     #[arg(long, value_name = "PATH")]
     key_out: Option<PathBuf>,
     /// Write a PKCS#12 (`.pfx`) bundle containing the certificate, private key, and issuer chain.
@@ -4329,9 +4312,7 @@ fn create_cab_authenticode_pkcs7_der_artifact_signing(
     args: &ArtifactSigningPortableOptions,
 ) -> Result<Vec<u8>> {
     let digest_algorithm: pkcs7::AuthenticodeSigningDigest = digest.into();
-    let cab_digest =
-        cab_digest::cab_authenticode_digest_for_signing(cab, digest_algorithm.pe_hash_kind())?;
-    let indirect = pkcs7::cab_spc_indirect_data(digest_algorithm, &cab_digest)?;
+    let indirect = pkcs7::cab_authenticode_spc_indirect_data(cab, digest_algorithm)?;
     create_authenticode_pkcs7_der_artifact_signing_from_indirect(
         indirect,
         digest,
@@ -4534,8 +4515,11 @@ fn run_rdp_portable(
                 .with_context(|| format!("parse signer certificate {}", cert.display()))?;
             let key_bytes =
                 std::fs::read(&key).with_context(|| format!("read {}", key.display()))?;
-            let private_key = rdp::parse_rsa_private_key(&key_bytes)
-                .with_context(|| format!("parse RSA private key {}", key.display()))?;
+            let private_key =
+                psign_signing::LocalSigningKey::from_pem_or_der(&key_bytes, &signer_cert)
+                    .with_context(|| format!("parse private key {}", key.display()))?
+                    .require_rsa("RDP file")?
+                    .clone();
             let mut parsed_chain = Vec::with_capacity(chain_certs.len());
             for chain_cert in chain_certs {
                 let bytes = std::fs::read(&chain_cert)
@@ -5118,8 +5102,9 @@ where
                     .with_context(|| format!("parse signer certificate {}", cert.display()))?;
                 let key_bytes =
                     std::fs::read(&key).with_context(|| format!("read {}", key.display()))?;
-                let private_key = rdp::parse_rsa_private_key(&key_bytes)
-                    .with_context(|| format!("parse RSA private key {}", key.display()))?;
+                let private_key =
+                    psign_signing::LocalSigningKey::from_pem_or_der(&key_bytes, &signer_cert)
+                        .with_context(|| format!("parse private key {}", key.display()))?;
                 let mut chain = Vec::with_capacity(chain_certs.len());
                 for chain_cert in chain_certs {
                     let bytes = std::fs::read(&chain_cert)
@@ -5128,19 +5113,23 @@ where
                         format!("parse chain certificate {}", chain_cert.display())
                     })?);
                 }
-                pkcs7::create_pe_authenticode_pkcs7_der_rsa(
+                let pe_digest = psign_core::pe_digest::pe_authenticode_digest(
                     &pe,
-                    digest.into(),
-                    signer_cert,
-                    chain,
-                    private_key,
-                )
-                .with_context(|| {
-                    format!(
-                        "create portable Authenticode signature for {}",
-                        path.display()
+                    pkcs7::AuthenticodeSigningDigest::from(digest).pe_hash_kind(),
+                )?;
+                private_key
+                    .create_authenticode_pkcs7_der(
+                        pkcs7::pe_spc_indirect_data(digest.into(), &pe_digest)?,
+                        digest.into(),
+                        signer_cert,
+                        chain,
                     )
-                })?
+                    .with_context(|| {
+                        format!(
+                            "create portable Authenticode signature for {}",
+                            path.display()
+                        )
+                    })?
             };
             let pkcs7 = match (timestamp_url, timestamp_digest) {
                 (Some(url), Some(timestamp_digest)) => {
@@ -5245,21 +5234,22 @@ where
                     .with_context(|| format!("parse signer certificate {}", cert.display()))?;
                 let key_bytes =
                     std::fs::read(&key).with_context(|| format!("read {}", key.display()))?;
-                let private_key = rdp::parse_rsa_private_key(&key_bytes)
-                    .with_context(|| format!("parse RSA private key {}", key.display()))?;
-                pkcs7::create_cab_authenticode_pkcs7_der_rsa(
-                    &cab,
-                    digest.into(),
-                    signer_cert,
-                    load_chain_certs(chain_certs)?,
-                    private_key,
-                )
-                .with_context(|| {
-                    format!(
-                        "create portable CAB Authenticode signature for {}",
-                        path.display()
+                let private_key =
+                    psign_signing::LocalSigningKey::from_pem_or_der(&key_bytes, &signer_cert)
+                        .with_context(|| format!("parse private key {}", key.display()))?;
+                private_key
+                    .create_authenticode_pkcs7_der(
+                        pkcs7::cab_authenticode_spc_indirect_data(&cab, digest.into())?,
+                        digest.into(),
+                        signer_cert,
+                        load_chain_certs(chain_certs)?,
                     )
-                })?
+                    .with_context(|| {
+                        format!(
+                            "create portable CAB Authenticode signature for {}",
+                            path.display()
+                        )
+                    })?
             };
             let pkcs7 = timestamp_authenticode_pkcs7_der_if_requested(
                 pkcs7,
@@ -5338,21 +5328,26 @@ where
                     .with_context(|| format!("parse signer certificate {}", cert.display()))?;
                 let key_bytes =
                     std::fs::read(&key).with_context(|| format!("read {}", key.display()))?;
-                let private_key = rdp::parse_rsa_private_key(&key_bytes)
-                    .with_context(|| format!("parse RSA private key {}", key.display()))?;
-                pkcs7::create_msi_authenticode_pkcs7_der_rsa(
+                let private_key =
+                    psign_signing::LocalSigningKey::from_pem_or_der(&key_bytes, &signer_cert)
+                        .with_context(|| format!("parse private key {}", key.display()))?;
+                let msi_digest = psign_core::msi_digest::compute_prepared_msi_authenticode_digest(
                     prepared.image(),
-                    digest_algorithm,
-                    signer_cert,
-                    load_chain_certs(chain_certs)?,
-                    private_key,
-                )
-                .with_context(|| {
-                    format!(
-                        "create portable MSI Authenticode signature for {}",
-                        path.display()
+                    digest_algorithm.pe_hash_kind(),
+                )?;
+                private_key
+                    .create_authenticode_pkcs7_der(
+                        pkcs7::msi_spc_indirect_data(digest_algorithm, &msi_digest)?,
+                        digest_algorithm,
+                        signer_cert,
+                        load_chain_certs(chain_certs)?,
                     )
-                })?
+                    .with_context(|| {
+                        format!(
+                            "create portable MSI Authenticode signature for {}",
+                            path.display()
+                        )
+                    })?
             };
             let pkcs7 = timestamp_authenticode_pkcs7_der_if_requested(
                 pkcs7,
@@ -5439,16 +5434,23 @@ where
                     .with_context(|| format!("parse signer certificate {}", cert.display()))?;
                 let key_bytes =
                     std::fs::read(&key).with_context(|| format!("read {}", key.display()))?;
-                let private_key = rdp::parse_rsa_private_key(&key_bytes)
-                    .with_context(|| format!("parse RSA private key {}", key.display()))?;
-                catalog_digest::create_catalog_pkcs7_der_rsa(
-                    &subjects,
-                    digest.into(),
-                    signer_cert,
-                    load_chain_certs(chain_certs)?,
-                    private_key,
-                )
-                .with_context(|| format!("create portable catalog {}", output.display()))?
+                let private_key =
+                    psign_signing::LocalSigningKey::from_pem_or_der(&key_bytes, &signer_cert)
+                        .with_context(|| format!("parse private key {}", key.display()))?;
+                let (econtent_der, members) =
+                    catalog_digest::create_catalog_ctl_econtent_der(&subjects, digest.into())
+                        .with_context(|| format!("create portable catalog {}", output.display()))?;
+                let pkcs7_der = private_key
+                    .create_pkcs7_signed_data_der(
+                        catalog_digest::ID_MS_CTL,
+                        &econtent_der,
+                        digest.into(),
+                        signer_cert,
+                        load_chain_certs(chain_certs)?,
+                        pkcs7::Pkcs7ContentMode::Attached,
+                    )
+                    .with_context(|| format!("create portable catalog {}", output.display()))?;
+                catalog_digest::CatalogSignResult { pkcs7_der, members }
             };
             catalog.pkcs7_der = timestamp_authenticode_pkcs7_der_if_requested(
                 catalog.pkcs7_der,
@@ -6338,8 +6340,11 @@ where
                 .context("encode signer certificate DER")?;
             let key_bytes =
                 std::fs::read(&key).with_context(|| format!("read {}", key.display()))?;
-            let private_key = rdp::parse_rsa_private_key(&key_bytes)
-                .with_context(|| format!("parse RSA private key {}", key.display()))?;
+            let private_key =
+                psign_signing::LocalSigningKey::from_pem_or_der(&key_bytes, &signer_cert)
+                    .with_context(|| format!("parse private key {}", key.display()))?
+                    .require_rsa("VSIX XML digital signature")?
+                    .clone();
             let template =
                 vsix::signature_template_path(&path, algorithm, vsix::VsixSigningTime::FromPackage)
                     .with_context(|| format!("vsix-signature-xml {}", path.display()))?;
@@ -6415,8 +6420,11 @@ where
                 .context("encode signer certificate DER")?;
             let key_bytes =
                 std::fs::read(&key).with_context(|| format!("read {}", key.display()))?;
-            let private_key = rdp::parse_rsa_private_key(&key_bytes)
-                .with_context(|| format!("parse RSA private key {}", key.display()))?;
+            let private_key =
+                psign_signing::LocalSigningKey::from_pem_or_der(&key_bytes, &signer_cert)
+                    .with_context(|| format!("parse private key {}", key.display()))?
+                    .require_rsa("VSIX XML digital signature")?
+                    .clone();
             let template =
                 vsix::signature_template_path(&path, algorithm, vsix::VsixSigningTime::Now)
                     .with_context(|| format!("vsix-sign {}", path.display()))?;
@@ -6702,16 +6710,19 @@ where
             subject,
             validity_days,
             key_bits,
+            key_algorithm,
             outputs,
         } => {
             ensure_test_pki_outputs(&outputs, "generate-root-ca")?;
-            let material =
-                psign_signing::test_pki::generate_root_ca(&psign_signing::test_pki::RootCaSpec {
+            let material = psign_signing::test_pki::generate_root_ca_with_key_algorithm(
+                &psign_signing::test_pki::RootCaSpec {
                     subject,
                     validity_days,
                     key_bits,
-                })
-                .context("generate-root-ca")?;
+                },
+                key_algorithm.parse()?,
+            )
+            .context("generate-root-ca")?;
             write_and_print_test_pki_material(&material, &outputs)?;
         }
         Command::IssueCodeSigningCert {
@@ -6719,12 +6730,13 @@ where
             subject,
             validity_days,
             key_bits,
+            key_algorithm,
             extra_eku_oids,
             outputs,
         } => {
             ensure_test_pki_outputs(&outputs, "issue-code-signing-cert")?;
             let ca_material = load_test_pki_ca_input(&ca).context("load issuing CA")?;
-            let material = psign_signing::test_pki::issue_code_signing_cert(
+            let material = psign_signing::test_pki::issue_code_signing_cert_with_key_algorithm(
                 &ca_material,
                 &psign_signing::test_pki::CodeSigningCertSpec {
                     subject,
@@ -6732,6 +6744,7 @@ where
                     key_bits,
                     extra_eku_oids,
                 },
+                key_algorithm.parse()?,
             )
             .context("issue-code-signing-cert")?;
             write_and_print_test_pki_material(&material, &outputs)?;
@@ -6746,7 +6759,25 @@ where
             outputs,
         } => {
             ensure_test_pki_outputs(&outputs, "issue-tls-server-cert")?;
-            let ca_material = load_test_pki_ca_input(&ca).context("load issuing CA")?;
+            let ca_material = match load_test_pki_ca_input(&ca).context("load issuing CA")? {
+                psign_signing::test_pki::TestCaIssuer {
+                    cert,
+                    cert_der,
+                    private_key: psign_signing::test_pki::TestPkiPrivateKey::Rsa(private_key),
+                    extra_chain_certs_der,
+                } => psign_signing::test_pki::CaIssuerMaterial {
+                    cert,
+                    cert_der,
+                    private_key: *private_key,
+                    extra_chain_certs_der,
+                },
+                other => {
+                    return Err(anyhow!(
+                        "issue-tls-server-cert requires an RSA issuing CA (got {})",
+                        other.private_key.algorithm()
+                    ));
+                }
+            };
             let material = psign_signing::test_pki::issue_tls_server_cert(
                 &ca_material,
                 &psign_signing::test_pki::TlsServerCertSpec {
@@ -6793,12 +6824,12 @@ fn ensure_test_pki_outputs(outputs: &TestPkiOutputArgs, command: &str) -> Result
 
 fn load_test_pki_ca_input(
     ca: &TestPkiCaInputArgs,
-) -> Result<psign_signing::test_pki::CaIssuerMaterial> {
+) -> Result<psign_signing::test_pki::TestCaIssuer> {
     if let Some(pfx_path) = &ca.ca_pfx {
         let pfx_bytes =
             std::fs::read(pfx_path).with_context(|| format!("read {}", pfx_path.display()))?;
         let password = ca.ca_password.as_deref().unwrap_or_default();
-        return psign_signing::test_pki::load_ca_issuer_from_pfx(&pfx_bytes, password)
+        return psign_signing::test_pki::load_test_ca_issuer_from_pfx(&pfx_bytes, password)
             .with_context(|| format!("load CA PFX {}", pfx_path.display()));
     }
     let (Some(cert_path), Some(key_path)) = (&ca.ca_cert, &ca.ca_key) else {
@@ -6822,7 +6853,11 @@ fn load_test_pki_ca_input(
                 .with_context(|| format!("encode CA chain certificate {}", extra_path.display()))?,
         );
     }
-    psign_signing::test_pki::load_ca_issuer_from_cert_and_key(&cert_bytes, &key_bytes, extra_chain)
+    psign_signing::test_pki::load_test_ca_issuer_from_cert_and_key(
+        &cert_bytes,
+        &key_bytes,
+        extra_chain,
+    )
 }
 
 fn ensure_parent_directory(path: &Path) -> Result<()> {

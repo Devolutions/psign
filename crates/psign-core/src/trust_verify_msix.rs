@@ -8,7 +8,7 @@ use crate::artifact_signing::{
 use crate::msix_digest::msix_verified_signature;
 use crate::pkcs7::{
     parse_pkcs7_signed_data_der, signed_data_certificate_for_signer_identifier,
-    verify_signed_data_authenticode_indirect_digest_and_rsa_sha256_pkcs1v15_signature,
+    verify_signed_data_authenticode_indirect_digest_and_signature,
 };
 use crate::pkcs7_wire::normalize_pkcs7_der_for_authenticode;
 use crate::policy::OnlineTrustOptions;
@@ -180,6 +180,11 @@ fn verify_msix_pkcs7_without_trust(pkcs7: &[u8], digest: &[u8]) -> Result<Vec<u8
         bail!("MSIX signing certificate lacks code-signing extended key usage");
     }
 
+    if crate::pkcs7::pkcs7_der_has_ml_dsa_signer(&normalized) {
+        crate::pkcs7::verify_signed_data_authenticode_indirect_digest_and_signature(&sd, 0, digest)
+            .context("MSIX ML-DSA CMS signature validation")?;
+        return cert.to_der().context("encode MSIX signer certificate");
+    }
     match AuthenticodeSignature::from_der(&normalized) {
         Ok(sig) => sig
             .authenticode_verifier()
@@ -189,10 +194,8 @@ fn verify_msix_pkcs7_without_trust(pkcs7: &[u8], digest: &[u8]) -> Result<Vec<u8
             .verify()
             .map_err(|e| anyhow!("MSIX Authenticode signature validation: {e}"))?,
         Err(_) => {
-            verify_signed_data_authenticode_indirect_digest_and_rsa_sha256_pkcs1v15_signature(
-                &sd, 0, digest,
-            )
-            .context("MSIX CMS signature validation")?;
+            verify_signed_data_authenticode_indirect_digest_and_signature(&sd, 0, digest)
+                .context("MSIX CMS signature validation")?;
         }
     }
     cert.to_der().context("encode MSIX signer certificate")

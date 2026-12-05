@@ -157,7 +157,7 @@ public class PackageCommandParityTests
         SameWithOutput(dir, "resign.nupkg", "portable", "nupkg-sign", signed.Rust, "--cert", pki.LeafPath, "--key", pki.LeafKeyPath, "--output", "{out}");
         // Key parse failures: the innermost key-decoder text differs (rsa crate vs BCL); the context chain and exit code match.
         SameFailurePrefix(
-            $"nupkg-sign create CMS for {package}: parse RSA private key {pki.LeafPath}: parse DER RSA private key: ",
+            $"nupkg-sign create CMS for {package}: parse private key {pki.LeafPath}: parse RSA private key: parse DER RSA private key: ",
             "portable", "nupkg-sign", package, "--cert", pki.LeafPath, "--key", pki.LeafPath, "--output", dir.File("bad-key.nupkg"));
         SameFailurePrefix(
             $"nupkg-sign create CMS for {package}: parse signer certificate {pki.LeafKeyPath}: parse DER certificate: ",

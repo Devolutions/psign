@@ -60,6 +60,28 @@ impl RsaPkcs1v15Hash {
     }
 }
 
+/// Signature algorithms accepted for CRL and OCSP response signatures.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum OnlineSignatureAlgorithm {
+    /// `sha{256,384,512}WithRSAEncryption`.
+    RsaPkcs1v15(RsaPkcs1v15Hash),
+    /// Pure ML-DSA (RFC 9881), as produced by ML-DSA certification authorities and OCSP responders.
+    MlDsa(crate::ml_dsa::MlDsaParameterSet),
+}
+
+impl OnlineSignatureAlgorithm {
+    fn from_algorithm_identifier_tlv(tlv: &[u8]) -> Option<Self> {
+        if let Some(hash) = RsaPkcs1v15Hash::from_algorithm_identifier_tlv(tlv) {
+            return Some(Self::RsaPkcs1v15(hash));
+        }
+        let alg = x509_cert::spki::AlgorithmIdentifierOwned::from_der(tlv).ok()?;
+        crate::ml_dsa::algorithm_parameter_set(&alg)
+            .ok()
+            .flatten()
+            .map(Self::MlDsa)
+    }
+}
+
 pub fn issuer_candidates_from_aia(cert: &Cert, options: &OnlineTrustOptions) -> Result<Vec<Cert>> {
     if !options.enable_aia && options.aia_url_override.is_none() {
         return Ok(Vec::new());
@@ -183,7 +205,7 @@ fn check_one_cert_ocsp(
     .with_context(|| format!("POST OCSP request to {url}"))?;
     let parsed = parse_ocsp_response_der(&response)
         .with_context(|| format!("parse OCSP response from {url}"))?;
-    verify_rsa_pkcs1v15_signature(
+    verify_online_signature(
         parsed.signature_hash,
         &parsed.tbs_response_data_tlv,
         &parsed.signature,
@@ -269,7 +291,7 @@ pub fn ocsp_urls(cert: &Cert) -> Result<Vec<String>> {
 
 struct ParsedOcspResponse {
     tbs_response_data_tlv: Vec<u8>,
-    signature_hash: RsaPkcs1v15Hash,
+    signature_hash: OnlineSignatureAlgorithm,
     signature: Vec<u8>,
     responses: Vec<ParsedOcspSingleResponse>,
 }
@@ -310,7 +332,7 @@ fn parse_basic_ocsp_response_der(input: &[u8]) -> Result<ParsedOcspResponse> {
         .context("BasicOCSPResponse.tbsResponseData")?
         .to_vec();
     let sig_alg = read_tlv(outer, &mut pos).context("BasicOCSPResponse.signatureAlgorithm")?;
-    let signature_hash = RsaPkcs1v15Hash::from_algorithm_identifier_tlv(sig_alg)
+    let signature_hash = OnlineSignatureAlgorithm::from_algorithm_identifier_tlv(sig_alg)
         .ok_or_else(|| anyhow!("unsupported OCSP signature algorithm"))?;
     let signature_body = expect_tlv(
         read_tlv(outer, &mut pos).context("BasicOCSPResponse.signature")?,
@@ -385,7 +407,7 @@ fn parse_basic_ocsp_response_der(input: &[u8]) -> Result<ParsedOcspResponse> {
 
 struct ParsedCrl {
     tbs_tlv: Vec<u8>,
-    signature_hash: RsaPkcs1v15Hash,
+    signature_hash: OnlineSignatureAlgorithm,
     signature: Vec<u8>,
     this_update: UtcDate,
     next_update: UtcDate,
@@ -405,8 +427,9 @@ fn parse_certificate_list_der(input: &[u8]) -> Result<ParsedCrl> {
     if pos != outer.len() {
         return Err(anyhow!("CertificateList has trailing fields"));
     }
-    let signature_hash = RsaPkcs1v15Hash::from_algorithm_identifier_tlv(&signature_algorithm_tlv)
-        .ok_or_else(|| anyhow!("unsupported CRL signature algorithm"))?;
+    let signature_hash =
+        OnlineSignatureAlgorithm::from_algorithm_identifier_tlv(&signature_algorithm_tlv)
+            .ok_or_else(|| anyhow!("unsupported CRL signature algorithm"))?;
     let signature_body = expect_tlv(signature_tlv, 0x03).context("CRL signature BIT STRING")?;
     if signature_body.first().copied() != Some(0) {
         return Err(anyhow!("CRL signature BIT STRING has unused bits"));
@@ -465,7 +488,7 @@ fn parse_certificate_list_der(input: &[u8]) -> Result<ParsedCrl> {
 }
 
 fn verify_crl_signature(crl: &ParsedCrl, issuer: &Cert) -> Result<()> {
-    verify_rsa_pkcs1v15_signature(
+    verify_online_signature(
         crl.signature_hash,
         &crl.tbs_tlv,
         &crl.signature,
@@ -474,8 +497,8 @@ fn verify_crl_signature(crl: &ParsedCrl, issuer: &Cert) -> Result<()> {
     )
 }
 
-fn verify_rsa_pkcs1v15_signature(
-    hash: RsaPkcs1v15Hash,
+fn verify_online_signature(
+    algorithm: OnlineSignatureAlgorithm,
     signed_tlv: &[u8],
     signature: &[u8],
     issuer: &Cert,
@@ -486,6 +509,18 @@ fn verify_rsa_pkcs1v15_signature(
         .map_err(|e| anyhow!("{label} issuer certificate DER encode failed: {e}"))?;
     let issuer = Certificate::from_der(&issuer_der)
         .map_err(|e| anyhow!("{label} issuer certificate DER parse failed: {e}"))?;
+    let hash = match algorithm {
+        OnlineSignatureAlgorithm::RsaPkcs1v15(hash) => hash,
+        OnlineSignatureAlgorithm::MlDsa(set) => {
+            return crate::ml_dsa::verify_with_spki(
+                &issuer.tbs_certificate.subject_public_key_info,
+                &set.algorithm_identifier(),
+                signed_tlv,
+                signature,
+            )
+            .map_err(|e| anyhow!("{label} signature verification failed: {e}"));
+        }
+    };
     let spki_der = issuer
         .tbs_certificate
         .subject_public_key_info
@@ -1021,7 +1056,10 @@ mod tests {
             "microsoft-public-rsa-timestamping-ca-2020.crl",
         ))
         .expect("parse Microsoft CRL");
-        assert_eq!(crl.signature_hash, RsaPkcs1v15Hash::Sha384);
+        assert_eq!(
+            crl.signature_hash,
+            OnlineSignatureAlgorithm::RsaPkcs1v15(RsaPkcs1v15Hash::Sha384)
+        );
         let issuer = parse_cert_bytes(&artifact_signing_fixture(
             "microsoft-public-rsa-timestamping-ca-2020.pem",
         ))
@@ -1040,7 +1078,7 @@ mod tests {
         let d2 = UtcDate::ymd(2049, 1, 1).unwrap();
         let parsed = ParsedOcspResponse {
             tbs_response_data_tlv: Vec::new(),
-            signature_hash: RsaPkcs1v15Hash::Sha256,
+            signature_hash: OnlineSignatureAlgorithm::RsaPkcs1v15(RsaPkcs1v15Hash::Sha256),
             signature: Vec::new(),
             responses: vec![
                 ParsedOcspSingleResponse {

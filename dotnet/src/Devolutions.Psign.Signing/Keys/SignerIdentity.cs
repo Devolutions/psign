@@ -29,7 +29,7 @@ public sealed class SignerIdentity : IDisposable
     /// <summary>Signature producer.</summary>
     public IDigestSigner Signer { get; }
 
-    /// <summary>Signer identity from a PKCS#12 archive (RSA keys only).</summary>
+    /// <summary>Signer identity from a PKCS#12 archive (RSA or ML-DSA keys).</summary>
     public static SignerIdentity FromPfx(byte[] pfx, string password)
     {
         var parsed = Pkcs12Identity.Parse(pfx, password);
@@ -38,12 +38,13 @@ public sealed class SignerIdentity : IDisposable
 
     /// <summary>
     /// Signer identity from certificate bytes (DER / PEM; a PEM bundle's first certificate is the signer and the rest are
-    /// chain certificates), RSA private key bytes (PKCS#8 / PKCS#1, DER / PEM) and optional extra chain certificate files.
+    /// chain certificates), RSA (PKCS#8 / PKCS#1) or ML-DSA (PKCS#8) private key bytes (DER / PEM) and optional extra chain
+    /// certificate files.
     /// </summary>
     public static SignerIdentity FromCertificateAndKey(byte[] certificateBytes, byte[] keyBytes, IEnumerable<byte[]>? chainCertificateBytes = null)
     {
         var certs = CertificateLoader.ParseCertificates(certificateBytes);
-        var key = PrivateKeyLoader.ParseRsaPrivateKeyMaterial(keyBytes);
+        var key = LocalSigningKey.FromPemOrDer(keyBytes, certs[0]).Material;
         var chain = certs.Skip(1).ToList();
         if (chainCertificateBytes is not null)
         {
@@ -56,10 +57,18 @@ public sealed class SignerIdentity : IDisposable
         return FromKey(certs[0], chain, key);
     }
 
-    /// <summary>Signer identity from a parsed certificate and PKCS#8 key; verifies the key matches the certificate.</summary>
+    /// <summary>
+    /// Signer identity from a parsed certificate and PKCS#8 key; verifies the key matches the certificate. ML-DSA keys get
+    /// an <see cref="MlDsaMessageSigner"/>.
+    /// </summary>
     public static SignerIdentity FromKey(CertificateInfo certificate, IEnumerable<CertificateInfo> chain, PrivateKeyMaterial key)
     {
         key.EnsureMatchesCertificate(certificate);
+        if (key.MlDsaKey is { } mlDsa)
+        {
+            return new SignerIdentity(certificate, chain.ToList(), new MlDsaMessageSigner(mlDsa));
+        }
+
         var rsa = key.CreateRsa();
         return new SignerIdentity(certificate, chain.ToList(), new RsaDigestSigner(rsa), rsa);
     }

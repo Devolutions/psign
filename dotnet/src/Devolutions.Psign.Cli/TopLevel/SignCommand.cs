@@ -5,6 +5,8 @@ using Devolutions.Psign.Cli.Framework;
 using Devolutions.Psign.Cli.Portable;
 using Devolutions.Psign.Core;
 using Devolutions.Psign.Core.Cab;
+using Devolutions.Psign.Core.Cms;
+using Devolutions.Psign.Core.Esd;
 using Devolutions.Psign.Core.Msi;
 using Devolutions.Psign.Core.Msix;
 using Devolutions.Psign.Core.Pe;
@@ -892,6 +894,28 @@ internal static class SignCommand
                     MsixDigest.VerifyMsixDigestConsistency(target);
                     return true;
                 });
+            case "vbs" or "vbe" or "js" or "jse" or "wsf":
+                {
+                    var bytes = Output.ReadFile(target, $"read '{target}'");
+                    return Succeeds(() =>
+                    {
+                        WshScript.VerifyWshDigestConsistency(bytes, ext);
+                        return true;
+                    });
+                }
+
+            case "wim" or "esd":
+                return Succeeds(() =>
+                {
+                    EsdDigest.VerifyWimEsdDigestConsistency(target);
+                    return true;
+                });
+            case "cat":
+                {
+                    var bytes = Output.ReadFile(target, $"read '{target}'");
+                    return Succeeds(() => CmsSignedData.Parse(bytes).SignerInfos.Count > 0 ? true : throw new PsignException("catalog has no SignerInfo"));
+                }
+
             default:
                 return false;
         }
@@ -946,16 +970,10 @@ internal static class SignCommand
         }
 
         var format = PortableCore.InferFormat(target);
-        switch (format)
+        if (format == PortableFileFormat.Unknown)
         {
-            case PortableFileFormat.Catalog:
-                throw new PsignException(
-                    "portable native-shaped signing does not support catalog targets; use `psign-tool portable sign-catalog` with an explicit subject list");
-            case PortableFileFormat.WshScript:
-                throw new PsignException($"portable native-shaped signing does not support WSH script targets (.vbs, .js, .wsf): {target}");
-            case PortableFileFormat.Unknown:
-                throw new PsignException(
-                    $"portable native-shaped signing supports PE/WinMD, CAB, MSI/MSP, MSIX/AppX packages and bundles, NuGet, VSIX, ClickOnce manifests, App Installer, ZIP, and PowerShell scripts; got {target}");
+            throw new PsignException(
+                $"portable native-shaped signing supports PE/WinMD, CAB, MSI/MSP, MSIX/AppX packages and bundles, catalogs, WIM/ESD images, NuGet, VSIX, ClickOnce manifests, App Installer, ZIP, PowerShell scripts, and WSH scripts (.vbs, .vbe, .js, .jse, .wsf); got {target}");
         }
 
         if (appendSignature && format != PortableFileFormat.Pe)
@@ -1077,12 +1095,18 @@ internal static class SignCommand
                     case "appx" or "msix" or "msixbundle" or "appxbundle":
                         RunPortableCoreArtifactSigning(target, tmp, args, "MSIX/AppX");
                         break;
+                    case "vbs" or "vbe" or "js" or "jse" or "wsf":
+                        RunPortableCoreArtifactSigning(target, tmp, args, "WSH script");
+                        break;
+                    case "wim" or "esd":
+                        RunPortableCoreArtifactSigning(target, tmp, args, "WIM/ESD image");
+                        break;
                     case "cat":
-                        throw new PsignException(
-                            "portable Artifact Signing for catalog targets is available through `psign-tool portable sign-catalog ... --artifact-signing-*`; native-shaped in-place .cat signing needs a catalog-authenticode replacement path and is not implemented yet");
+                        RunPortableCoreArtifactSigning(target, tmp, args, "catalog");
+                        break;
                     default:
                         throw new PsignException(
-                            $"portable Artifact Signing is currently implemented for PE/WinMD, PowerShell Authenticode scripts (.ps1, .psd1, .psm1, .ps1xml, .psc1, .cdxml, .mof), CAB, MSI/MSP, and MSIX/AppX package or bundle targets; got {target}");
+                            $"portable Artifact Signing is currently implemented for PE/WinMD, PowerShell Authenticode scripts (.ps1, .psd1, .psm1, .ps1xml, .psc1, .cdxml, .mof), WSH scripts (.vbs, .vbe, .js, .jse, .wsf), CAB, MSI/MSP, catalog, WIM/ESD, and MSIX/AppX package or bundle targets; got {target}");
                 }
             }
 

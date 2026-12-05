@@ -186,6 +186,20 @@ public static class TrustVerifyMsix
             throw new PsignException("MSIX signing certificate lacks code-signing extended key usage");
         }
 
+        if (CmsTrustHelpers.Pkcs7DerHasMlDsaSigner(normalized))
+        {
+            try
+            {
+                CmsTrustHelpers.VerifyAuthenticodeIndirectDigestAndSignature(sd, 0, digest);
+            }
+            catch (PsignException e)
+            {
+                throw PsignException.Context("MSIX ML-DSA CMS signature validation", e);
+            }
+
+            return cert.RawData.ToArray();
+        }
+
         var picky = PickyAuthenticode.TryParse(normalized);
         if (picky is not null)
         {
@@ -202,7 +216,7 @@ public static class TrustVerifyMsix
         {
             try
             {
-                CmsTrustHelpers.VerifyAuthenticodeIndirectDigestAndRsaSha256(sd, 0, digest);
+                CmsTrustHelpers.VerifyAuthenticodeIndirectDigestAndSignature(sd, 0, digest);
             }
             catch (PsignException e)
             {

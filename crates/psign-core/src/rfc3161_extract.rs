@@ -12,7 +12,7 @@ use crate::chain::{
 use crate::online::check_revocation_chain;
 use crate::pkcs7::{
     signed_data_certificate_for_signer_identifier,
-    verify_signed_data_pkcs9_message_digest_and_rsa_sha256_pkcs1v15_signature,
+    verify_signed_data_pkcs9_message_digest_and_signature,
 };
 use crate::policy::OnlineTrustOptions;
 use anyhow::{Result, anyhow};
@@ -163,13 +163,20 @@ fn verify_timestamp_token(
             "timestamp token MessageImprint does not match primary signer signature"
         ));
     }
-    let tst_digest = sha2::Sha256::digest(tstinfo_der);
-    verify_signed_data_pkcs9_message_digest_and_rsa_sha256_pkcs1v15_signature(
-        &ts_sd,
-        0,
-        &tst_digest,
-    )
-    .map_err(|e| anyhow!("timestamp token CMS signature: {e}"))?;
+    // TSTInfo is hashed with the TSA SignerInfo digestAlgorithm (RFC 5652 §5.4); the signature
+    // check below then enforces which digest / key combinations are accepted.
+    let tsa_digest_oid = ts_sd
+        .signer_infos
+        .0
+        .as_slice()
+        .first()
+        .ok_or_else(|| anyhow!("timestamp token SignedData has no SignerInfo"))?
+        .digest_alg
+        .oid
+        .to_string();
+    let tst_digest = digest_for_oid(&tsa_digest_oid, tstinfo_der)?;
+    verify_signed_data_pkcs9_message_digest_and_signature(&ts_sd, 0, &tst_digest)
+        .map_err(|e| anyhow!("timestamp token CMS signature: {e}"))?;
 
     let si = ts_sd
         .signer_infos
@@ -207,12 +214,12 @@ fn verify_timestamp_token(
             tsa_leaf.subject_name()
         );
     }
-    tsa_leaf
-        .verifier()
-        .chain(chain_vec.iter().copied())
-        .exact_date(&gen_date)
-        .verify()
-        .map_err(|e| anyhow!("timestamp token TSA chain verification: {e}"))?;
+    if chain_vec.is_empty() && tsa_leaf.subject_name() == tsa_leaf.issuer_name() {
+        crate::chain::verify_self_issued_anchor_at(&tsa_leaf, &gen_date)
+    } else {
+        crate::chain::verify_cert_chain_at(&tsa_leaf, &chain_vec, &gen_date)
+    }
+    .map_err(|e| anyhow!("timestamp token TSA chain verification: {e}"))?;
     Ok(gen_date)
 }
 
