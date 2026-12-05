@@ -276,11 +276,12 @@ internal static class Pkcs12Crypto
     /// <summary>
     /// Encrypt with PBES2 (PBKDF2-HMAC-SHA256, AES-256-CBC) like <c>picky</c> <c>Pkcs12Encryption::new_pbes2</c>
     /// (8-byte salt, 16-byte IV, 2048 iterations, no <c>keyLength</c>). Returns (AlgorithmIdentifier DER, ciphertext).
+    /// ML-DSA key bags use a 16-byte salt (Rust <c>pkcs8_pbe::encrypt_private_key_info_pbes2_aes256</c>).
     /// </summary>
-    public static (byte[] AlgorithmIdentifier, byte[] Ciphertext) EncryptPbes2Aes256(string password, ReadOnlySpan<byte> plaintext, int iterations = 2048)
+    public static (byte[] AlgorithmIdentifier, byte[] Ciphertext) EncryptPbes2Aes256(string password, ReadOnlySpan<byte> plaintext, int iterations = 2048, int saltLength = 8)
     {
         var iv = RandomNumberGenerator.GetBytes(16);
-        var salt = RandomNumberGenerator.GetBytes(8);
+        var salt = RandomNumberGenerator.GetBytes(saltLength);
         var key = Rfc2898DeriveBytes.Pbkdf2(Utf8Password(password), salt, iterations, HashAlgorithmName.SHA256, 32);
         byte[] ciphertext;
         using (var aes = Aes.Create())

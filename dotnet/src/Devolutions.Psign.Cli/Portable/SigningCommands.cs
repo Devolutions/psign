@@ -218,11 +218,9 @@ internal static class SigningCommands
             }
 
             var (signerCert, privateKey, chain) = LoadLocalSigner(cert, key, chainCerts);
-            using (privateKey)
-            {
-                pkcs7 = Ctx($"create portable Authenticode signature for {path}", () =>
-                    Pkcs7Builder.CreateAuthenticode(SpcIndirectDataContent.ForPe(kind, PeAuthenticode.Digest(pe, kind)), kind, signerCert, chain, privateKey));
-            }
+            var peDigest = PeAuthenticode.Digest(pe, kind);
+            pkcs7 = WithSigner(privateKey, signer => Ctx($"create portable Authenticode signature for {path}", () =>
+                Pkcs7Builder.CreateAuthenticode(SpcIndirectDataContent.ForPe(kind, peDigest), kind, signerCert, chain, signer)));
         }
 
         if (url is not null && tsDigest is not null)
@@ -257,9 +255,13 @@ internal static class SigningCommands
                     "portable sign-cab",
                     artifact,
                     () => Ctx($"create portable Artifact Signing CAB Authenticode signature for {path}", () =>
-                        AuthenticodeWithArtifactSigning(SpcIndirectDataContent.ForCab(kind, CabDigest.AuthenticodeDigestForSigning(cab, kind)), kind, p.Values("chain-cert"), artifact)),
-                    (signerCert, chain, privateKey) => Ctx($"create portable CAB Authenticode signature for {path}", () =>
-                        Pkcs7Builder.CreateAuthenticode(SpcIndirectDataContent.ForCab(kind, CabDigest.AuthenticodeDigestForSigning(cab, kind)), kind, signerCert, chain, privateKey)));
+                        AuthenticodeWithArtifactSigning(CabDigest.AuthenticodeSpcIndirectData(cab, kind), kind, p.Values("chain-cert"), artifact)),
+                    (signerCert, chain, signer) =>
+                    {
+                        var indirect = CabDigest.AuthenticodeSpcIndirectData(cab, kind);
+                        return Ctx($"create portable CAB Authenticode signature for {path}", () =>
+                            Pkcs7Builder.CreateAuthenticode(indirect, kind, signerCert, chain, signer));
+                    });
                 pkcs7 = TimestampIfRequested(pkcs7, p, "portable sign-cab");
                 var signed = Ctx($"embed Authenticode signature in {path}", () => CabDigest.AppendAuthenticodePkcs7Signature(cab, pkcs7));
                 Output.WriteFile(output, signed);
@@ -293,8 +295,12 @@ internal static class SigningCommands
                     artifact,
                     () => Ctx($"create portable Artifact Signing MSI Authenticode signature for {path}", () =>
                         AuthenticodeWithArtifactSigning(SpcIndirectDataContent.ForMsi(kind, prepared.Digest), kind, p.Values("chain-cert"), artifact)),
-                    (signerCert, chain, privateKey) => Ctx($"create portable MSI Authenticode signature for {path}", () =>
-                        MsiSigning.CreateAuthenticodePkcs7(prepared.Image, kind, signerCert, chain, privateKey)));
+                    (signerCert, chain, signer) =>
+                    {
+                        var msiDigest = MsiDigest.ComputePreparedAuthenticodeDigest(prepared.Image, kind);
+                        return Ctx($"create portable MSI Authenticode signature for {path}", () =>
+                            Pkcs7Builder.CreateAuthenticode(SpcIndirectDataContent.ForMsi(kind, msiDigest), kind, signerCert, chain, signer));
+                    });
                 pkcs7 = TimestampIfRequested(pkcs7, p, "portable sign-msi");
                 Ctx($"embed Authenticode signature in {path}", () => MsiDigest.EmbedPreparedAuthenticodePkcs7Signature(prepared, output, pkcs7));
                 Output.Line($"sign-msi: ok output={output} digest={DigestDebug(kind)} pkcs7_len={pkcs7.Length}");
@@ -366,10 +372,7 @@ internal static class SigningCommands
         }
 
         var (signerCert, privateKey, chainCerts) = LoadLocalSigner(cert, key, p.Values("chain-cert"));
-        using (privateKey)
-        {
-            return Ctx($"create portable catalog {output}", () => CatalogSigning.Create(subjects, kind, signerCert, chainCerts, privateKey));
-        }
+        return WithSigner(privateKey, signer => Ctx($"create portable catalog {output}", () => CatalogSigning.Create(subjects, kind, signerCert, chainCerts, signer)));
     }
 
     /// <summary>Shared CAB / MSI source selection: <c>--cert/--key</c> or <c>--artifact-signing-*</c>.</summary>
@@ -378,7 +381,7 @@ internal static class SigningCommands
         string command,
         ArtifactSigningOptions artifact,
         Func<byte[]> artifactSign,
-        Func<CertificateInfo, List<CertificateInfo>, System.Security.Cryptography.RSA, byte[]> localSign)
+        Func<CertificateInfo, List<CertificateInfo>, IDigestSigner, byte[]> localSign)
     {
         var cert = p.Value("cert");
         var key = p.Value("key");
@@ -398,28 +401,31 @@ internal static class SigningCommands
         }
 
         var (signerCert, privateKey, chain) = LoadLocalSigner(cert, key, p.Values("chain-cert"));
-        using (privateKey)
+        return WithSigner(privateKey, signer => localSign(signerCert, chain, signer));
+    }
+
+    /// <summary>Run <paramref name="sign"/> with the key's CMS signer (RSA PKCS#1 v1.5 or pure ML-DSA), disposing it afterwards.</summary>
+    private static T WithSigner<T>(LocalSigningKey key, Func<IDigestSigner, T> sign)
+    {
+        var signer = key.CreateSigner();
+        try
         {
-            return localSign(signerCert, chain, privateKey);
+            return sign(signer);
+        }
+        finally
+        {
+            (signer as IDisposable)?.Dispose();
         }
     }
 
-    /// <summary>Read and parse <c>--cert</c>, <c>--key</c>, and <c>--chain-cert</c> in the Rust order.</summary>
-    private static (CertificateInfo Cert, System.Security.Cryptography.RSA Key, List<CertificateInfo> Chain) LoadLocalSigner(string cert, string key, IReadOnlyList<string> chainCerts)
+    /// <summary>Read and parse <c>--cert</c>, <c>--key</c> (RSA or ML-DSA), and <c>--chain-cert</c> in the Rust order.</summary>
+    private static (CertificateInfo Cert, LocalSigningKey Key, List<CertificateInfo> Chain) LoadLocalSigner(string cert, string key, IReadOnlyList<string> chainCerts)
     {
         var certBytes = Output.ReadFile(cert);
         var signerCert = Ctx($"parse signer certificate {cert}", () => CertificateLoader.ParseCertificate(certBytes));
         var keyBytes = Output.ReadFile(key);
-        var privateKey = Ctx($"parse RSA private key {key}", () => PrivateKeyLoader.ParseRsaPrivateKey(keyBytes));
-        try
-        {
-            return (signerCert, privateKey, LoadChainCerts(chainCerts));
-        }
-        catch
-        {
-            privateKey.Dispose();
-            throw;
-        }
+        var privateKey = Ctx($"parse private key {key}", () => LocalSigningKey.FromPemOrDer(keyBytes, signerCert));
+        return (signerCert, privateKey, LoadChainCerts(chainCerts));
     }
 
     /// <summary>Rust <c>load_chain_certs</c>.</summary>
@@ -899,7 +905,7 @@ internal static class SigningCommands
     {
         c.Value("cert-out", "PATH", "Write the generated certificate as DER (`.cer` / `.der`).");
         c.Value("pem-out", "PATH", "Write the generated certificate (plus issuer chain for issued leaves) as PEM (`.pem` / `.crt`).");
-        c.Value("key-out", "PATH", "Write the generated RSA private key as unencrypted PKCS#8 PEM (`.key`).");
+        c.Value("key-out", "PATH", "Write the generated private key (RSA or ML-DSA seed form) as unencrypted PKCS#8 PEM (`.key`).");
         c.Value("pfx-out", "PATH", "Write a PKCS#12 (`.pfx`) bundle containing the certificate, private key, and issuer chain.");
         c.Value("password", null, "Password for `--pfx-out` (defaults to empty password when `--pfx-out` is set).").Requiring("pfx-out");
         c.Flag("json", "Emit machine-readable JSON metadata to stdout.");
@@ -910,7 +916,7 @@ internal static class SigningCommands
         c.Value("ca-pfx", "PATH", "Issuing CA PKCS#12 (`.pfx`) file.").Conflicts("ca-cert", "ca-key", "ca-chain-cert");
         c.Value("ca-password", null, "Password for `--ca-pfx` (defaults to empty password).").Requiring("ca-pfx");
         c.Value("ca-cert", "PATH", "Issuing CA certificate file (DER or PEM); requires `--ca-key`.").Requiring("ca-key").Conflicts("ca-pfx");
-        c.Value("ca-key", "PATH", "Issuing CA RSA private key file (DER or unencrypted PEM); requires `--ca-cert`.").Requiring("ca-cert").Conflicts("ca-pfx");
+        c.Value("ca-key", "PATH", "Issuing CA RSA or ML-DSA private key file (DER or unencrypted PEM); requires `--ca-cert`.").Requiring("ca-cert").Conflicts("ca-pfx");
         c.Multi("ca-chain-cert", "PATH", "Optional higher-level CA certificate(s) to append to the issued chain when using `--ca-cert`.").Requiring("ca-cert").Conflicts("ca-pfx");
     }
 
@@ -921,6 +927,7 @@ internal static class SigningCommands
             c.Value("subject", null, "Root CA Subject DN in Windows or RFC 4514 order.", "CN=psign Test Root CA");
             c.Value("validity-days", null, "Certificate validity period in days.", "3650");
             c.Value("key-bits", null, "RSA key size in bits (2048, 3072, or 4096).", "2048");
+            AddKeyAlgorithmOption(c);
             AddTestPkiOutputs(c);
             c.Handler = p =>
             {
@@ -930,7 +937,8 @@ internal static class SigningCommands
                 }
 
                 EnsureTestPkiOutputs(p, "generate-root-ca");
-                var material = Ctx("generate-root-ca", () => TestPki.GenerateRootCa(new RootCaSpec(p.Required("subject"), validity, KeyBits(bits))));
+                var keyAlgorithm = TestPkiKeyAlgorithm.Parse(p.Required("key-algorithm"));
+                var material = Ctx("generate-root-ca", () => TestPki.GenerateRootCa(new RootCaSpec(p.Required("subject"), validity, KeyBits(bits, keyAlgorithm)), keyAlgorithm));
                 WriteAndPrintTestPkiMaterial(p, material);
                 return 0;
             };
@@ -942,6 +950,7 @@ internal static class SigningCommands
             c.Value("subject", null, "Signer Subject DN in Windows or RFC 4514 order.").Req();
             c.Value("validity-days", null, "Certificate validity period in days (clamped to the CA's `notAfter`).", "365");
             c.Value("key-bits", null, "RSA key size in bits (2048, 3072, or 4096).", "2048");
+            AddKeyAlgorithmOption(c);
             c.Multi("eku-oid", "OID", "Additional Extended Key Usage OID to include alongside Code Signing (`1.3.6.1.5.5.7.3.3`).");
             AddTestPkiOutputs(c);
             c.Handler = p =>
@@ -953,9 +962,11 @@ internal static class SigningCommands
 
                 EnsureTestPkiOutputs(p, "issue-code-signing-cert");
                 var ca = Ctx("load issuing CA", () => LoadTestPkiCa(p));
+                var keyAlgorithm = TestPkiKeyAlgorithm.Parse(p.Required("key-algorithm"));
                 var material = Ctx("issue-code-signing-cert", () => TestPki.IssueCodeSigningCert(
                     ca,
-                    new CodeSigningCertSpec(p.Required("subject"), validity, KeyBits(bits), p.Values("eku-oid").ToList())));
+                    new CodeSigningCertSpec(p.Required("subject"), validity, KeyBits(bits, keyAlgorithm), p.Values("eku-oid").ToList()),
+                    keyAlgorithm));
                 WriteAndPrintTestPkiMaterial(p, material);
                 return 0;
             };
@@ -991,6 +1002,11 @@ internal static class SigningCommands
 
                 EnsureTestPkiOutputs(p, "issue-tls-server-cert");
                 var ca = Ctx("load issuing CA", () => LoadTestPkiCa(p));
+                if (!ca.KeyAlgorithm.IsRsa)
+                {
+                    throw new PsignException($"issue-tls-server-cert requires an RSA issuing CA (got {ca.KeyAlgorithm.Name})");
+                }
+
                 var material = Ctx("issue-tls-server-cert", () => TestPki.IssueTlsServerCert(
                     ca,
                     new TlsServerCertSpec(p.Value("subject"), p.Values("dns").ToList(), ips, validity, KeyBits(bits))));
@@ -999,6 +1015,14 @@ internal static class SigningCommands
             };
         });
     }
+
+    /// <summary>Rust <c>--key-algorithm</c> (<c>value_parser = ["rsa", "ml-dsa-44", "ml-dsa-65", "ml-dsa-87"]</c>).</summary>
+    private static void AddKeyAlgorithmOption(CommandSpec c) =>
+        c.Choice(
+            "key-algorithm",
+            ["rsa", "ml-dsa-44", "ml-dsa-65", "ml-dsa-87"],
+            "rsa",
+            "Key algorithm: `rsa` (uses `--key-bits`) or pure ML-DSA (`ml-dsa-44`, `ml-dsa-65`, `ml-dsa-87`; FIPS 204).");
 
     private static void EnsureTestPkiOutputs(ParsedCommand p, string command)
     {
@@ -1015,7 +1039,7 @@ internal static class SigningCommands
         {
             var pfx = Output.ReadFile(pfxPath);
             var password = p.Value("ca-password") ?? string.Empty;
-            return Ctx($"load CA PFX {pfxPath}", () => TestPki.LoadCaIssuerFromPfx(pfx, password));
+            return Ctx($"load CA PFX {pfxPath}", () => TestPki.LoadTestCaIssuerFromPfx(pfx, password));
         }
 
         var certPath = p.Value("ca-cert");
@@ -1034,7 +1058,7 @@ internal static class SigningCommands
             extra.Add(Ctx($"parse CA chain certificate {extraPath}", () => CertificateLoader.ParseCertificate(raw)).RawData);
         }
 
-        return TestPki.LoadCaIssuerFromCertAndKey(certBytes, keyBytes, extra);
+        return TestPki.LoadTestCaIssuerFromCertAndKey(certBytes, keyBytes, extra);
     }
 
     private static void EnsureParentDirectory(string path)
@@ -1263,6 +1287,10 @@ internal static class SigningCommands
     private static int KeyBits(ulong bits) => bits <= int.MaxValue
         ? (int)bits
         : throw new PsignException($"unsupported RSA key size {bits}; supported values are 2048, 3072, or 4096");
+
+    /// <summary><see cref="KeyBits(ulong)"/> for RSA; ML-DSA key sizes are fixed by the parameter set, so the value is ignored.</summary>
+    private static int KeyBits(ulong bits, TestPkiKeyAlgorithm algorithm) =>
+        algorithm.IsRsa ? KeyBits(bits) : (int)Math.Min(bits, int.MaxValue);
 
     /// <summary>Rust <c>IpAddr::from_str</c>: strict dotted-quad IPv4 or IPv6 text.</summary>
     internal static bool TryParseRustIp(string raw, out IPAddress ip)

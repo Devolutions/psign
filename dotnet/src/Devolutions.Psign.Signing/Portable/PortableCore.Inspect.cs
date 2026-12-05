@@ -4,6 +4,7 @@ using System.Text;
 using Devolutions.Psign.Core;
 using Devolutions.Psign.Core.Cab;
 using Devolutions.Psign.Core.Cms;
+using Devolutions.Psign.Core.Esd;
 using Devolutions.Psign.Core.Msi;
 using Devolutions.Psign.Core.Msix;
 using Devolutions.Psign.Core.NuGet;
@@ -47,6 +48,7 @@ public static partial class PortableCore
             PortableFileFormat.Zip => InspectZip(path, data),
             PortableFileFormat.PowerShellScript or PortableFileFormat.WshScript => InspectScript(path, data),
             PortableFileFormat.Catalog => InspectPkcs7File(path, format, data),
+            PortableFileFormat.Wim => InspectWim(path, data),
             _ => BaseResponse(path, format, PortableSignatureStatus.NotSupportedFileFormat, "Unsupported file format for portable Authenticode inspection."),
         };
 
@@ -160,6 +162,7 @@ public static partial class PortableCore
                 PortableFileFormat.Msi => TrustVerifyMsi.TrustVerifyMsiBytes(data, opts),
                 PortableFileFormat.Zip => TrustVerifyZip.TrustVerifyZipBytes(data, opts),
                 PortableFileFormat.Catalog => TrustVerifyCatalog.TrustVerifyCatalogBytes(data, opts),
+                PortableFileFormat.Wim => TrustVerifyEsd.TrustVerifyWimEsdPath(request.Path, opts),
                 PortableFileFormat.PowerShellScript or PortableFileFormat.WshScript =>
                     TrustVerifyScript.TrustVerifyScriptBytes(data, ScriptExtensionFor(request.Path), opts),
                 PortableFileFormat.Msix => TrustVerifyMsix.TrustVerifyMsixBytes(data, ScriptExtensionFor(request.Path), opts),
@@ -395,6 +398,23 @@ public static partial class PortableCore
 
         var summary = TryOrNull(() => CabDigest.SignaturePkcs7Der(data)) is { } pkcs7 ? SummarizePkcs7Der(pkcs7) : null;
         return ValidResponse(path, PortableFileFormat.Cab, DigestValidNoTrust, summary ?? new Pkcs7Summary());
+    }
+
+    private static PortableSignatureResponse InspectWim(string path, byte[] data)
+    {
+        try
+        {
+            EsdDigest.VerifyWimEsdDigestConsistency(data);
+        }
+        catch (Exception e) when (IsOperationError(e))
+        {
+            return MapDigestError(path, PortableFileFormat.Wim, e);
+        }
+
+        var summary = TryOrNull(() => EsdDigest.ReadEmbeddedPkcs7(data, EsdDigest.ReadHeader(new MemoryStream(data, writable: false)))) is { } pkcs7
+            ? SummarizePkcs7Der(pkcs7)
+            : null;
+        return ValidResponse(path, PortableFileFormat.Wim, DigestValidNoTrust, summary ?? new Pkcs7Summary());
     }
 
     private static PortableSignatureResponse InspectMsi(string path, byte[] data)

@@ -40,15 +40,6 @@ fn u16s_from_str(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
 }
 
-fn find_subslice(haystack: &[u16], needle: &[u16]) -> Option<usize> {
-    if needle.is_empty() || needle.len() > haystack.len() {
-        return None;
-    }
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
-}
-
 fn markers(family: MarkerFamily) -> (Vec<u16>, Vec<u16>, Vec<u16>, Vec<u16>) {
     match family {
         MarkerFamily::Hash => (
@@ -102,29 +93,83 @@ pub(crate) fn utf16le_bytes(units: &[u16]) -> Vec<u8> {
     out
 }
 
-fn strip_signature_region_utf16(units: &[u16], family: MarkerFamily) -> Result<Vec<u16>> {
+/// Code-unit range `[start, end)` of the signature block (leading CRLF and trailing CRLF
+/// included when present), or `None` when no begin marker exists.
+fn signature_region<T: Copy + PartialEq + From<u8>>(
+    units: &[T],
+    family: MarkerFamily,
+) -> Result<Option<(usize, usize)>> {
+    let widen = |v: Vec<u16>| -> Vec<T> {
+        v.into_iter()
+            .map(|u| T::from(u8::try_from(u).expect("ASCII signature marker")))
+            .collect()
+    };
     let (begin_cr, begin, end_cr, end) = markers(family);
-    let start = find_subslice(units, &begin_cr)
-        .or_else(|| find_subslice(units, &begin))
-        .ok_or_else(|| {
-            anyhow!("signature begin marker not found when interpreting file as UTF-16")
-        })?;
+    let (begin_cr, begin, end_cr, end) = (widen(begin_cr), widen(begin), widen(end_cr), widen(end));
+    let find = |hay: &[T], needle: &[T]| -> Option<usize> {
+        if needle.is_empty() || needle.len() > hay.len() {
+            return None;
+        }
+        hay.windows(needle.len()).position(|w| w == needle)
+    };
+    let Some(start) = find(units, &begin_cr).or_else(|| find(units, &begin)) else {
+        return Ok(None);
+    };
     let tail = &units[start..];
-    let (end_rel, pat_len) = if let Some(i) = find_subslice(tail, &end_cr) {
+    let (end_rel, pat_len) = if let Some(i) = find(tail, &end_cr) {
         (i, end_cr.len())
-    } else if let Some(i) = find_subslice(tail, &end) {
+    } else if let Some(i) = find(tail, &end) {
         (i, end.len())
     } else {
-        return Err(anyhow!(
-            "signature end marker not found when interpreting file as UTF-16"
-        ));
+        return Err(anyhow!("signature end marker not found"));
     };
-    let end_exclusive = start + end_rel + pat_len;
+    Ok(Some((start, start + end_rel + pat_len)))
+}
+
+fn strip_signature_region_utf16(units: &[u16], family: MarkerFamily) -> Result<Vec<u16>> {
+    let (start, end_exclusive) = signature_region(units, family)?.ok_or_else(|| {
+        anyhow!("signature begin marker not found when interpreting file as UTF-16")
+    })?;
     Ok(units[..start]
         .iter()
         .chain(units[end_exclusive..].iter())
         .copied()
         .collect())
+}
+
+/// Remove an existing PowerShell-class signature block (`# SIG # Begin signature block` and the
+/// XML / MOF comment forms), keeping the file's encoding. Returns the input unchanged when it
+/// has no signature block, so re-signing replaces the block instead of appending a second one.
+pub fn strip_powershell_signature_block(raw: &[u8], ext: &str) -> Result<Vec<u8>> {
+    let family = marker_family(ext)?;
+    let utf16 = |big_endian: bool| -> Result<Vec<u8>> {
+        let units: Vec<u16> = raw[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| {
+                if big_endian {
+                    u16::from_be_bytes(*c)
+                } else {
+                    u16::from_le_bytes(*c)
+                }
+            })
+            .collect();
+        Ok(match signature_region(&units, family)? {
+            Some((start, end)) => [&raw[..2 + 2 * start], &raw[2 + 2 * end..]].concat(),
+            None => raw.to_vec(),
+        })
+    };
+    if raw.starts_with(&[0xFF, 0xFE]) {
+        return utf16(false);
+    }
+    if raw.starts_with(&[0xFE, 0xFF]) {
+        return utf16(true);
+    }
+    Ok(match signature_region(raw, family)? {
+        Some((start, end)) => [&raw[..start], &raw[end..]].concat(),
+        None => raw.to_vec(),
+    })
 }
 
 pub(crate) fn hash_payload(kind: PeAuthenticodeHashKind, payload: &[u8]) -> Result<Vec<u8>> {
@@ -291,6 +336,60 @@ pub(crate) fn verify_powershell_class_digest(raw: &[u8], ext: &str) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strip_powershell_signature_block_keeps_encoding_and_surrounding_text() {
+        let unsigned = "Write-Output hi\r\n";
+        let signed = format!(
+            "{unsigned}\r\n# SIG # Begin signature block\r\n# YWJj\r\n# SIG # End signature block\r\n"
+        );
+        assert_eq!(
+            strip_powershell_signature_block(signed.as_bytes(), "ps1").unwrap(),
+            unsigned.as_bytes()
+        );
+        let bom = [&[0xEF, 0xBB, 0xBF][..], signed.as_bytes()].concat();
+        assert_eq!(
+            strip_powershell_signature_block(&bom, "psm1").unwrap(),
+            [&[0xEF, 0xBB, 0xBF][..], unsigned.as_bytes()].concat()
+        );
+        for big_endian in [false, true] {
+            let encode = |s: &str| -> Vec<u8> {
+                let mut out = if big_endian {
+                    vec![0xFE, 0xFF]
+                } else {
+                    vec![0xFF, 0xFE]
+                };
+                for u in s.encode_utf16() {
+                    out.extend(if big_endian {
+                        u.to_be_bytes()
+                    } else {
+                        u.to_le_bytes()
+                    });
+                }
+                out
+            };
+            assert_eq!(
+                strip_powershell_signature_block(&encode(&signed), "ps1").unwrap(),
+                encode(unsigned)
+            );
+        }
+        let xml = "<a/>\r\n\r\n<!-- SIG # Begin signature block -->\r\n<!-- YWJj -->\r\n<!-- SIG # End signature block -->\r\n";
+        assert_eq!(
+            strip_powershell_signature_block(xml.as_bytes(), "ps1xml").unwrap(),
+            b"<a/>\r\n"
+        );
+        assert_eq!(
+            strip_powershell_signature_block(unsigned.as_bytes(), "ps1").unwrap(),
+            unsigned.as_bytes()
+        );
+        assert!(
+            strip_powershell_signature_block(
+                b"x\r\n# SIG # Begin signature block\r\n# YWJj\r\n",
+                "ps1"
+            )
+            .is_err()
+        );
+    }
 
     #[test]
     fn strip_removes_hash_style_block_utf16() {

@@ -5,6 +5,7 @@ using Devolutions.Psign.Core;
 using Devolutions.Psign.Core.Authenticode;
 using Devolutions.Psign.Core.Cab;
 using Devolutions.Psign.Core.Cms;
+using Devolutions.Psign.Core.Esd;
 using Devolutions.Psign.Core.Msi;
 using Devolutions.Psign.Core.Msix;
 using Devolutions.Psign.Core.NuGet;
@@ -30,7 +31,8 @@ public static partial class PortableCore
 {
     /// <summary>
     /// Sign <see cref="PortableSignRequest.Path"/> (Rust <c>portable_sign</c>): PE/WinMD, CAB, MSI/MSP, MSIX/AppX packages
-    /// and bundles, NuGet, VSIX, ClickOnce manifests, App Installer companions, ZIP and PowerShell scripts, with a local
+    /// and bundles, catalogs, WIM/ESD images, NuGet, VSIX, ClickOnce manifests, App Installer companions, ZIP, PowerShell
+    /// scripts and WSH scripts, with a local
     /// key, Azure Key Vault or Azure Artifact Signing, optional RFC 3161 timestamping, then a digest-only self-inspection
     /// of the output.
     /// </summary>
@@ -56,9 +58,9 @@ public static partial class PortableCore
             PortableFileFormat.AppInstaller => Done(() => SignAppInstaller(request, outputPath, options)),
             PortableFileFormat.Zip => Done(() => SignZip(request, outputPath, options)),
             PortableFileFormat.PowerShellScript => Done(() => SignScript(request, outputPath, options)),
-            PortableFileFormat.WshScript => throw new PsignException("portable WSH script signing is not supported yet"),
-            PortableFileFormat.Catalog => throw new PsignException(
-                "portable catalog signing requires an explicit subject list and is not available through PortableSignRequest yet"),
+            PortableFileFormat.WshScript => Done(() => SignWshScript(request, outputPath, options)),
+            PortableFileFormat.Catalog => Done(() => SignCatalogFile(request, outputPath, options)),
+            PortableFileFormat.Wim => Done(() => SignWim(request, outputPath, options)),
             _ => throw new PsignException($"unsupported portable signing format: {request.Path}"),
         };
 
@@ -310,8 +312,7 @@ public static partial class PortableCore
         var cab = ReadFile(request.Path);
         using var provider = LoadSigningProvider(request, options);
         var digest = request.HashAlgorithm.ToHashKind();
-        var cabDigest = CabDigest.AuthenticodeDigestForSigning(cab, digest);
-        var indirect = SpcIndirectDataContent.ForCab(digest, cabDigest);
+        var indirect = CabDigest.AuthenticodeSpcIndirectData(cab, digest);
         var pkcs7 = WithContext($"create portable CAB Authenticode signature for {request.Path}", () => provider.CreateAuthenticodePkcs7(indirect, digest));
         pkcs7 = WithContext($"timestamp {request.Path}", () => MaybeTimestampPkcs7(request, pkcs7, options));
         var signed = WithContext($"embed Authenticode signature in {request.Path}", () => CabDigest.AppendAuthenticodePkcs7Signature(cab, pkcs7));
@@ -432,6 +433,7 @@ public static partial class PortableCore
         }
 
         var script = ReadFile(request.Path);
+        script = WithContext($"remove existing signature from {request.Path}", () => PsScript.StripPowerShellSignatureBlock(script, ext));
         using var provider = LoadSigningProvider(request, options);
         var digest = request.HashAlgorithm.ToHashKind();
         var pkcs7 = WithContext(
@@ -440,6 +442,53 @@ public static partial class PortableCore
         pkcs7 = WithContext($"timestamp {request.Path}", () => MaybeTimestampPkcs7(request, pkcs7, options));
         var block = FormatPowerShellSignatureBlock(pkcs7, ext);
         WriteFile(outputPath, AppendScriptSignatureBlock(script, block));
+    }
+
+    /// <summary>
+    /// Sign a Windows Script Host script (<c>.vbs</c> / <c>.vbe</c>, <c>.js</c> / <c>.jse</c>, <c>.wsf</c>) the way
+    /// <c>wshext.dll</c> does, replacing an existing signature block (Rust <c>sign_wsh_script</c>).
+    /// </summary>
+    private static void SignWshScript(PortableSignRequest request, string outputPath, PortableCoreOptions options)
+    {
+        var ext = ScriptExtensionFor(request.Path);
+        var script = ReadFile(request.Path);
+        var prepared = WithContext($"prepare WSH script {request.Path}", () => WshScript.PrepareForSigning(script, ext));
+        using var provider = LoadSigningProvider(request, options);
+        var digest = request.HashAlgorithm.ToHashKind();
+        var indirect = prepared.SpcIndirectData(digest);
+        var pkcs7 = WithContext($"create portable WSH Authenticode signature for {request.Path}", () => provider.CreateAuthenticodePkcs7(indirect, digest));
+        pkcs7 = WithContext($"timestamp {request.Path}", () => MaybeTimestampPkcs7(request, pkcs7, options));
+        WriteFile(outputPath, prepared.EmbedPkcs7(pkcs7));
+    }
+
+    /// <summary>Sign a WIM/ESD image the way <c>EsdSip.dll</c> does, PKCS#7 appended after the hashed image (Rust <c>sign_wim</c>).</summary>
+    private static void SignWim(PortableSignRequest request, string outputPath, PortableCoreOptions options)
+    {
+        var prepared = WithContext($"prepare WIM/ESD image {request.Path}", () => EsdDigest.PrepareWimForSigning(request.Path));
+        var digest = request.HashAlgorithm.ToHashKind();
+        var imageDigest = WithContext($"hash WIM/ESD image {request.Path}", () => prepared.Digest(request.Path, digest));
+        var indirect = SpcIndirectDataContent.ForWim(digest, imageDigest);
+        using var provider = LoadSigningProvider(request, options);
+        var pkcs7 = WithContext($"create portable WIM/ESD Authenticode signature for {request.Path}", () => provider.CreateAuthenticodePkcs7(indirect, digest));
+        pkcs7 = WithContext($"timestamp {request.Path}", () => MaybeTimestampPkcs7(request, pkcs7, options));
+        WithContext($"write {outputPath}", () => prepared.WriteSigned(request.Path, outputPath, pkcs7));
+    }
+
+    /// <summary>
+    /// Sign an existing catalog (<c>.cat</c>, for example MakeCat output) over its unchanged CTL content, replacing any
+    /// existing signers like <c>signtool sign</c> on a catalog file (Rust <c>sign_catalog_file</c>).
+    /// </summary>
+    private static void SignCatalogFile(PortableSignRequest request, string outputPath, PortableCoreOptions options)
+    {
+        var catalog = ReadFile(request.Path);
+        var econtent = WithContext($"read catalog CTL content of {request.Path}", () => Core.Catalog.CatalogDigest.CtlEContentDer(catalog));
+        using var provider = LoadSigningProvider(request, options);
+        var digest = request.HashAlgorithm.ToHashKind();
+        var pkcs7 = WithContext(
+            $"create portable catalog signature for {request.Path}",
+            () => provider.CreatePkcs7SignedData(Oids.MsCtl, econtent, digest, Pkcs7ContentMode.Attached));
+        pkcs7 = WithContext($"timestamp {request.Path}", () => MaybeTimestampPkcs7(request, pkcs7, options));
+        WriteFile(outputPath, pkcs7);
     }
 
     /// <summary>PowerShell signature block (Rust <c>format_powershell_signature_block</c>).</summary>
@@ -942,8 +991,8 @@ public static partial class PortableCore
         };
     }
 
-    /// <summary>Local signer certificate, RSA key and chain (Rust <c>load_signing_material</c>).</summary>
-    internal static (CertificateInfo Cert, RSA Key, List<CertificateInfo> Chain) LoadSigningMaterial(
+    /// <summary>Local signer certificate, RSA or ML-DSA key and chain (Rust <c>load_signing_material</c>).</summary>
+    internal static (CertificateInfo Cert, LocalSigningKey Key, List<CertificateInfo> Chain) LoadSigningMaterial(
         PortableSignRequest request,
         PortableCoreOptions? options = null)
     {
@@ -1008,7 +1057,7 @@ public static partial class PortableCore
         }
 
         var signerCert = WithContext("parse signer certificate", () => CertificateLoader.ParseCertificate(certBytes));
-        var key = WithContext("parse RSA private key", () => PrivateKeyLoader.ParseRsaPrivateKey(keyBytes));
+        var key = LocalSigningKey.FromPemOrDer(keyBytes, signerCert);
         var chain = new List<CertificateInfo>(pfxChain.Count + request.ChainCertificatePaths.Count);
         for (int i = 0; i < pfxChain.Count; i++)
         {

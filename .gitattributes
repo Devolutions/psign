@@ -12,6 +12,8 @@ tests/fixtures/msix-edge-cases/** -text
 tests/fixtures/rdp/** -text -diff
 # Signed Artifact Signing fixtures (scripts included): byte-exact.
 tests/fixtures/artifact-signing/** -text
+# ML-DSA Authenticode fixtures (signed scripts, PKCS#8 keys, manifest): byte-exact.
+tests/fixtures/ml-dsa-authenticode/** -text
 
 # Binary Authenticode fixtures.
 tests/fixtures/**/*.appx binary

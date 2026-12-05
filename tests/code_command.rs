@@ -387,6 +387,43 @@ fn code_signs_top_level_pe_with_local_cert_key() {
         .success();
 }
 
+/// The orchestrator never downgrades a requested SHA-384/512 PE signature to SHA-256: it refuses it.
+#[test]
+fn code_rejects_pe_file_digest_other_than_sha256_instead_of_downgrading() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path();
+    let cert = base.join("signer.der");
+    let key = base.join("signer.pkcs8");
+    write_test_rsa_cert_key(&cert, &key);
+    for digest in ["sha384", "sha512"] {
+        let input = base.join(format!("app-{digest}.exe"));
+        let output = base.join(format!("app-{digest}.signed.exe"));
+        std::fs::copy(
+            repo_root().join("tests/fixtures/pe-authenticode-upstream/tiny32.efi"),
+            &input,
+        )
+        .unwrap();
+        let mut cmd = psign();
+        cmd.args(["code", "--base-directory"])
+            .arg(base)
+            .args([
+                "--cert",
+                cert.to_str().unwrap(),
+                "--key",
+                key.to_str().unwrap(),
+                "--file-digest",
+                digest,
+                "--output",
+            ])
+            .arg(&output)
+            .arg(input.file_name().unwrap());
+        cmd.assert().failure().stderr(predicate::str::contains(
+            "PE/WinMD signing currently supports only SHA-256",
+        ));
+        assert!(!output.exists(), "{digest}: no output may be written");
+    }
+}
+
 #[cfg(all(feature = "timestamp-server", feature = "timestamp-http"))]
 #[test]
 fn code_signs_top_level_pe_with_rfc3161_timestamp() {

@@ -6,11 +6,10 @@ use crate::cli::{
 };
 use anyhow::{Context, Result, anyhow};
 use base64::Engine as _;
-use picky::key::PrivateKey;
 pub use psign_signing::cert_store::{
-    ENV_CERT_STORE, SigningIdentity, canonical_pkcs8_key_pem, ensure_key_matches_cert,
-    normalize_sha1_hex, normalize_store_name, resolve_base_dir, resolve_signing_identity,
-    validate_pkcs8_key_pem,
+    ENV_CERT_STORE, SigningIdentity, canonical_pkcs8_key_pem, canonical_pkcs8_key_pem_for_cert,
+    ensure_key_matches_cert, normalize_sha1_hex, normalize_store_name, resolve_base_dir,
+    resolve_signing_identity, validate_pkcs8_key_pem,
 };
 use serde::Serialize;
 use sha1::{Digest as _, Sha1};
@@ -82,8 +81,14 @@ fn import_cert(args: &CertStoreImportArgs) -> Result<CommandOutput> {
         true
     };
     let (key_path, key_imported) = if let Some(key) = &args.key {
-        let (key_pem, private_key) = load_pkcs8_key_pem(key)?;
-        ensure_key_matches_cert(&der, &private_key)?;
+        let key_text = std::fs::read_to_string(key)
+            .with_context(|| format!("read private key '{}'", key.display()))?;
+        let key_pem = canonical_pkcs8_key_pem_for_cert(&key_text, &der).with_context(|| {
+            format!(
+                "parse private key '{}'; expected PEM unencrypted PKCS#8 (BEGIN PRIVATE KEY)",
+                key.display()
+            )
+        })?;
         let key_path = key_path(&loc, &thumbprint);
         let imported = write_key_if_needed(&key_path, key_pem.as_bytes())?;
         (Some(key_path), imported)
@@ -339,18 +344,6 @@ fn pem_or_der_to_der(bytes: &[u8]) -> Result<Vec<u8>> {
     base64::engine::general_purpose::STANDARD
         .decode(encoded.as_bytes())
         .context("decode PEM certificate base64")
-}
-
-fn load_pkcs8_key_pem(path: &Path) -> Result<(String, PrivateKey)> {
-    let pem = std::fs::read_to_string(path)
-        .with_context(|| format!("read private key '{}'", path.display()))?;
-    let key = validate_pkcs8_key_pem(&pem).with_context(|| {
-        format!(
-            "parse private key '{}'; expected PEM unencrypted PKCS#8 (BEGIN PRIVATE KEY)",
-            path.display()
-        )
-    })?;
-    Ok((canonical_pkcs8_key_pem(&key)?, key))
 }
 
 fn write_key_if_needed(path: &Path, key_pem: &[u8]) -> Result<bool> {

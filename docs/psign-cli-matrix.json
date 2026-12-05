@@ -224,13 +224,13 @@
     {
       "extensions": [".wim", ".esd"],
       "windows_mechanism": "WIM/ESD image SIP (`EsdSip.dll`; GUID `9F3053C5-439D-4BF7-8A77-04F0450A1D9F`).",
-      "rust_path": "`SignerSignEx3` / `WinVerifyTrust` — OS SIP; `code_sign_format::WimImage`; experimental digest parity in `sip_rust::esd_digest` (`--rust-sip esd`, `verify --rust-sip-esd-digest-check`); `remove` rejects.",
+      "rust_path": "`SignerSignEx3` / `WinVerifyTrust` — OS SIP; `code_sign_format::WimImage`; experimental digest parity in `sip_rust::esd_digest` (`--rust-sip esd`, `verify --rust-sip-esd-digest-check`); `remove` rejects. `--mode portable sign` signs and re-signs `.wim`/`.esd` without Win32 (`psign_core::esd_digest::prepare_wim_for_signing`: PKCS#7 at the hash-data end, header size/version/offset at `0xB4`/`0xB8`/`0xBC`, `SpcSigInfo` with the EsdSip GUID).",
       "parity": "No bundled signed WIM in-repo; optional local sign/verify with native `signtool` then `psign-tool verify /pa --rust-sip-esd-digest-check` for Rust consistency."
     },
     {
       "extensions": [".js", ".vbs", ".wsf"],
       "windows_mechanism": "Windows Script Host–related SIP where registered for the extension.",
-      "rust_path": "Same Win32 stack as native (`SignerSignEx3`, `WinVerifyTrust`); no in-tree SIP port.",
+      "rust_path": "Windows mode uses the same Win32 stack as native (`SignerSignEx3`, `WinVerifyTrust`). `--mode portable sign` signs and re-signs `.js`/`.jse`/`.vbs`/`.vbe`/`.wsf` without Win32 (`psign_core::wsh_script::prepare_wsh_for_signing`: wshext signature blocks and `SpcSigInfo` GUIDs, UTF-8/UTF-8 BOM/UTF-16 LE/BE kept; BOM-less non-ASCII `.vbs`/`.js` rejected). `.wsc` is not signable, as with native signtool.",
       "parity": "`run-parity-diff.ps1`: per-extension sign/verify SHA256 + `artifact_verify_{js,vbs,wsf}_print_description_match` (`/d` `/du` then `verify /v /d` vs `--print-description`; same `$parityDesc`/`$parityUrl` as PE). Fixtures `unsigned-sample.{js,vbs,wsf}` or env `PSIGN_JS_UNSIGNED_FIXTURE`, `_VBS_`, `_WSF_`. Requires OS SIP registration per extension."
     },
     {
@@ -304,7 +304,7 @@
       {"name": "inspect-pe-spc-indirect", "maps_to_native_concept": "JSON for SpcIndirectDataContent / digest in embedded PE PKCS#7"},
       {"name": "append-pe-pkcs7", "maps_to_native_concept": "Experimental: append PKCS#7 row + recompute PE CheckSum — not SignerSignEx3"},
       {"name": "sign-pe", "maps_to_native_concept": "Portable PE Authenticode signing: create RSA/SHA-2 SignedData with local key, Azure Key Vault RSA signing, or Azure Artifact Signing REST; optionally attach RFC3161 timestamp, append WIN_CERTIFICATE, recompute CheckSum; no WinTrust policy"},
-      {"name": "sign-cab", "maps_to_native_concept": "Portable unsigned single-volume CAB Authenticode signing: insert reserve header, create RSA/SHA-2 SignedData, append tail PKCS#7"},
+      {"name": "sign-cab", "maps_to_native_concept": "Portable single-volume CAB Authenticode signing: strip any existing signature, insert reserve header, create SignedData with the signature-offset SpcLink hash, append the 8-byte-padded tail PKCS#7"},
       {"name": "sign-msi", "maps_to_native_concept": "Portable MSI/MSP Authenticode signing: create RSA/SHA-2 SignedData and write the DigitalSignature OLE stream"},
       {"name": "sign-catalog", "maps_to_native_concept": "Portable generic catalog signing: author CTL member entries, create RSA/SHA-2 SignedData over Microsoft CTL eContent; no catalog database or driver/INF policy"},
       {"name": "timestamp-pe-rfc3161", "maps_to_native_concept": "Portable PE RFC3161 timestamp embedding: attach timeStampToken / granted TimeStampResp to SignerInfo unsigned attrs and replace PE PKCS#7 row"},
@@ -342,8 +342,8 @@
       {"name": "appinstaller-sign-companion-from-signature", "maps_to_native_concept": "App Installer remote-signing primitive: assemble detached companion PKCS#7 from signer certificate plus external RSA signature bytes"},
       {"name": "appinstaller-set-publisher", "maps_to_native_concept": "Update App Installer MainPackage/MainBundle Publisher attributes for package-signing workflows"},
       {"name": "business-central-app-info", "maps_to_native_concept": "Dynamics Business Central `.app` NAVX header recognition diagnostics"},
-      {"name": "generate-root-ca", "maps_to_native_concept": "Portable test PKI helper: generate a self-signed X.509 v3 Root CA (.cer/.pem/.key/.pfx) without touching OS certificate stores"},
-      {"name": "issue-code-signing-cert", "maps_to_native_concept": "Portable test PKI helper: issue an X.509 v3 Code Signing leaf certificate (`1.3.6.1.5.5.7.3.3`) with Windows-compatible Subject DN and full CA chain bundled in `.pfx`"},
+      {"name": "generate-root-ca", "maps_to_native_concept": "Portable test PKI helper: generate a self-signed X.509 v3 Root CA (.cer/.pem/.key/.pfx) without touching OS certificate stores; `--key-algorithm rsa|ml-dsa-44|ml-dsa-65|ml-dsa-87` selects RSA (`--key-bits`) or pure ML-DSA (FIPS 204, the AD CS code-signing parameter sets)"},
+      {"name": "issue-code-signing-cert", "maps_to_native_concept": "Portable test PKI helper: issue an X.509 v3 Code Signing leaf certificate (`1.3.6.1.5.5.7.3.3`) with Windows-compatible Subject DN and full CA chain bundled in `.pfx`; `--key-algorithm rsa|ml-dsa-44|ml-dsa-65|ml-dsa-87` selects the leaf key, and RSA or ML-DSA issuing CAs sign with `sha256WithRSAEncryption` or `id-ml-dsa-*`"},
       {"name": "issue-tls-server-cert", "maps_to_native_concept": "Portable test PKI helper: issue an X.509 v3 TLS Server leaf certificate (`1.3.6.1.5.5.7.3.1`) with DNS/IP Subject Alternative Names and full CA chain bundled in `.pfx`/`.pem`"},
       {"name": "rfc3161-timestamp-req", "maps_to_native_concept": "RFC 3161 TimeStampReq DER from imprint preimage (TSA application/timestamp-query body)"},
       {"name": "rfc3161-timestamp-resp-inspect", "maps_to_native_concept": "Parse TimeStampResp PKIStatus (label + raw int), timeStampToken length + 16-octet TLV hex prefix (CMS sniffing), statusString, failInfo TLV + PKIFailureInfo bit names, structural TSTInfo fields, and optional expected imprint/nonce diagnostics; portable trust performs the supported CryptVerifyTimeStampSignature-style checks when --require-valid-timestamp is used"},

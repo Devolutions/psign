@@ -45,6 +45,9 @@ internal static class PickySignature
         _ => null,
     };
 
+    /// <summary>picky <c>SignatureAlgorithm::from_algorithm_identifier</c> succeeds for <paramref name="oid"/>.</summary>
+    public static bool IsSupported(string oid) => FromOid(oid) is not null;
+
     /// <summary>RSA PKCS#1 v1.5 algorithm for a digest OID (picky <c>AlgorithmIdentifier::new_rsa_encryption_with_sha</c>).</summary>
     public static string? RsaSignatureOidForDigest(string digestOid) => digestOid switch
     {

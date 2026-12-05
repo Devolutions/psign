@@ -23,7 +23,8 @@ use x509_cert::spki::AlgorithmIdentifierOwned;
 
 const ID_SIGNED_DATA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.7.2");
 const ID_MESSAGE_DIGEST: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.4");
-const ID_MS_CTL: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.4.1.311.10.1");
+/// Microsoft certificate trust list (`szOID_CTL`) content type used by catalog files.
+pub const ID_MS_CTL: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.4.1.311.10.1");
 const ID_SPC_INDIRECT_DATA: ObjectIdentifier =
     ObjectIdentifier::new_unwrap("1.3.6.1.4.1.311.2.1.4");
 const ID_SPC_PE_IMAGE_DATA: ObjectIdentifier =
@@ -672,6 +673,18 @@ fn catalog_signed_data(data: &[u8]) -> Result<SignedData> {
         ));
     }
     Ok(sd)
+}
+
+/// DER of the Microsoft CTL `eContent` of a signed or unsigned catalog, for (re-)signing an
+/// existing catalog over unchanged members.
+pub fn catalog_ctl_econtent_der(data: &[u8]) -> Result<Vec<u8>> {
+    let sd = catalog_signed_data(data)?;
+    sd.encap_content_info
+        .econtent
+        .as_ref()
+        .ok_or_else(|| anyhow!("catalog SignedData has no encapsulated CTL content"))?
+        .to_der()
+        .map_err(|e| anyhow!("encode catalog CTL content: {e}"))
 }
 
 /// Compute the CMS digest over encapsulated catalog `eContent`, using the first signer digest algorithm.

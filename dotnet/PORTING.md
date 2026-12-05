@@ -25,8 +25,33 @@ files 1:1 (for example `msi_digest.rs` → `Core/Msi/MsiDigest.cs`).
 - `Oids` — add constants here rather than scattering string literals.
 - `Asn1/Der` — minimal TLV reader/writer (`First`, `TlvAt`, `Children`, `EncodeTlv`, `EncodeSequence`, `EncodeSetOf` (DER-sorted), `EncodeOid`, `DecodeOid`). `System.Formats.Asn1.AsnReader/AsnWriter` are fine for higher-level structures. `Asn1/Asn1Time`.
 - `Cms/CmsSignedData`, `Cms/CmsSignerInfo`, `Cms/CmsAttribute`, `Cms/AlgorithmIdentifier`, `Cms/Pkcs7Wire` — raw-preserving CMS model. `Encode()` reproduces DER byte-for-byte for DER input and sorts SET OF like the Rust `der` crate (the `certificates` set uses `CmsSignedData.CompareCertificateChoices`, the Rust `cms` crate's quirky order, not plain byte order).
-- `Authenticode/SpcIndirectDataContent` (`ForPe/ForCab/ForMsi/ForScript/ForMsix`, `Parse`, `Encode`), `Authenticode/AuthenticodeSignature` (authenticode-crate validation rules).
+- `Authenticode/SpcIndirectDataContent` (`ForPe/ForCab/ForMsi/ForScript/ForMsix/ForWsh/ForWim`, `Parse`, `Encode`), `Authenticode/AuthenticodeSignature` (authenticode-crate validation rules).
+  `ForCab(kind, digest, signatureOffset)` writes the CAB `SpcLink` as an `SpcSerializedObject` carrying the hash of the
+  little-endian signature offset (`1.3.6.1.4.1.311.2.5.1`, `CabSpcLinkValueDer`); `CabSpcLinkSignatureOffsetDigest` reads
+  it back. `SpcSigInfoValueDer(version, guid)` builds the `SpcSigInfo` of the WSH (version 1, per-language GUID) and WIM
+  (version 0x10000, EsdSip GUID) payloads.
+- Format signing primitives (one per Rust `*_digest.rs` / `*_script.rs`; signers and `PortableCore` call these, never
+  re-implement layouts): `Cab/CabDigest` (`StripAuthenticodeSignature`, `AppendAuthenticodePkcs7Signature` strips then
+  zero-pads the signature area to 8 bytes, `SignatureOffsetForSigning`, `AuthenticodeDigestForSigning`,
+  `AuthenticodeSpcIndirectData`, `VerifySignatureOffsetDigest`, also enforced by `VerifyDigestConsistency` and
+  `TrustVerifyCab`), `Scripts/WshScript` (`PrepareForSigning` keeps the UTF-8 / UTF-8 BOM / UTF-16 encoding and replaces
+  an existing block, returning `PreparedWshScript` with `DigestPayload`, `SpcIndirectData`, `EmbedPkcs7`;
+  `FormatSignatureBlock`, `SipGuid`), `Esd/EsdDigest` (`PrepareWimForSigning` stages the signature offset at 0xBC and
+  returns `PreparedWimSignature` with `Digest`, `Signed` and `WriteSigned`), `Catalog/CatalogDigest` (`CtlEContentDer`
+  for re-signing a catalog over its existing CTL; malformed `ContentInfo` headers report the Rust `der` crate error text),
+  `Msi/MsiDigest` (`EmbedPkcs7Signature` re-orders the `\u0005DigitalSignature` sector chain ascending after the
+  `cfb` write, like Rust `normalize_root_stream_sector_order`), and `Scripts/PsScript` (`StripPowerShellSignatureBlock`,
+  used before every PowerShell re-sign).
 - `X509/CertificateInfo` (raw issuer/subject/serial/SPKI/extensions; `SameIssuerAndSerial`, `IsIssuerOf`, `VerifySignatureBy`), `X509/SignatureVerifier`, `X509/X509CertificateLoaderCompat`.
+- Pure ML-DSA (FIPS 204, Rust `psign_core::ml_dsa`): `Crypto/MlDsa` (the managed ML-DSA-44/65/87 primitive: seed keygen,
+  deterministic / hedged sign, verify, `PublicKeyFromExpandedKey`; it lives in Core because verification needs it and
+  keeps the Signing assembly free of a second implementation) and `Crypto/MlDsaX509` (RFC 9881 OIDs with absent
+  parameters, `FromName`, SPKI encode / decode, `VerifyWithSpki`, `VerifySignedStructure` for ML-DSA-signed
+  certificates). CMS verification goes through `Verification/CmsTrustHelpers` (`SignerKeyKind`,
+  `VerifyAuthenticodeIndirectDigestAndSignature`, `VerifyPkcs9MessageDigestAndSignature`, `VerifyMlDsaSignature`: RSA or
+  RFC 9882 ML-DSA over the DER `signedAttrs`; RSA SHA-256 signers keep the `...RsaSha256` rules and texts, RSA SHA-384/512
+  signers take the ML-DSA route with an RSA PKCS#1 v1.5 SHA-384/512 check, like Rust `rsa_signer_uses_sha384_or_sha512`), and chain checks through `Verification/TrustChain`
+  (`VerifyCertChainAt`, `VerifySelfIssuedAnchorAt`, `VerifyCertSignature`, `CertIsMlDsaSigned`). Do not add per-format RSA-only signature checks.
 - `Pe/PeFile` (offsets, sections, cert table, Authenticode digest ranges), `Pe/PeAuthenticode` (digest, consistency, nth PKCS#7), `Pe/PeEmbed` (checksum, `WIN_CERTIFICATE`, prepare/append/replace/remove).
 - ZIP (Rust `zip` 0.6.6 + `miniz_oxide` 0.8.9 emulation, all under `Core/Zip`): `ZipCrateArchive` / `ZipCrateEntry` /
   `ZipFormatException` (reader: `ByName` / `RequireByName` for metadata, `ByIndex` / `OpenByName` / `TryOpenByName` for
@@ -49,7 +74,20 @@ files 1:1 (for example `msi_digest.rs` → `Core/Msi/MsiDigest.cs`).
   `ParsePemBundle`, `PemText`, `DecodeSinglePem`, `PemOrDerToDer`), `Signing/Keys/PrivateKeyLoader` (Rust
   `rdp::parse_rsa_private_key`: `ParseRsaPrivateKey`, `ParseRsaPrivateKeyMaterial`, `LoadPkcs8KeyPemFile`),
   `Signing/ArtifactSigning/ArtifactSigningCertificates` (Rust `parse_artifact_signing_certificates`).
+- Local signing keys: `Signing/Keys/LocalSigningKey` (Rust `LocalSigningKey`: `FromPemOrDer(keyBytes, signerCert)` parses
+  RSA or ML-DSA and checks the key against the certificate with the Rust error chain, `CreateSigner`, `RequireRsa(format)`
+  for RSA-only formats, `XmlSignatureUnsupported`), `Signing/Keys/MlDsaPrivateKey` (Rust `MlDsaPrivateKey`: RFC 9881
+  PKCS#8 `seed` / `expandedKey` / `both` forms, canonical `ToPkcs8Der`, deterministic `Sign`), and
+  `Signing/Keys/PrivateKeyMaterial` (`PrivateKeyAlgorithm.MlDsa`, `MlDsaKey`, `FromMlDsa`). Every format signer that
+  takes a local key goes through `LocalSigningKey`; XMLDSig (VSIX, ClickOnce, App Installer) and RDP call `RequireRsa`.
+  `Signing/CertStore/PortableCertStore.CanonicalPkcs8KeyForCertificate` canonicalizes a stored key (RSA or ML-DSA).
 - Signing: `Signing/Cms/Pkcs7Builder` (Authenticode + generic CMS producers, signed attribute profiles, timestamp-token attachment), `IDigestSigner`, `RsaDigestSigner`, `PrecomputedDigestSigner`, `Signing/Cms/Rfc3161TimestampAttribute` (which unsigned attribute carries an RFC 3161 token).
+  Signers that sign the DER signed attributes themselves implement `IMessageSigner` (`MlDsaMessageSigner`,
+  `PrecomputedMessageSigner`); `Pkcs7Builder` then writes their `SignatureAlgorithm` (`id-ml-dsa-*`, absent parameters)
+  and keeps the SHA-2 `digestAlgorithm` (`AuthenticodeSignedAttributesDer` + `CreateAuthenticodeWithSignature` for split
+  flows). Test PKI key choice is `Signing/Pki/TestPkiKeyAlgorithm` (`Rsa`, `FromMlDsa`, `Parse`); ML-DSA CAs load through
+  `TestPki.LoadTestCaIssuerFromPfx` / `LoadTestCaIssuerFromCertAndKey`, and ML-DSA PKCS#12 key bags use a 16-byte PBES2
+  salt like Rust.
 - Tests: `RustTool` (`Run` / `RunOk` / `RunBytes`, UTF-8 decoding, optional env overrides such as `RustTool.NoAutoTrust`),
   `Cli/CliHarness` (in-process managed CLI vs Rust CLI), `LocalHttpServer` (loopback mock for TSA / Key Vault / Artifact
   Signing), `Signing/PfxIdentity` (vendored test PFX), `Cli/GeneratedTestPki` (BCL-generated root + leaf on disk; the
@@ -57,10 +95,13 @@ files 1:1 (for example `msi_digest.rs` → `Core/Msi/MsiDigest.cs`).
 
 ## Behavioral parity
 
-- Output must be byte-identical to Rust where Rust is deterministic (RSA PKCS#1 v1.5 signatures, DER, embedded layouts,
-  JSON/text CLI output). Differential tests use the Rust tool through `Tests/RustTool.cs` (`[SkippableFact]` +
+- Output must be byte-identical to Rust where Rust is deterministic (RSA PKCS#1 v1.5 and deterministic ML-DSA signatures,
+  DER, embedded layouts, JSON/text CLI output). The committed ML-DSA fixtures (`tests/fixtures/ml-dsa-authenticode`) are
+  re-signed byte for byte by `Tests/Signing/MlDsaFixtureTests.cs` without the Rust tool. Differential tests use the Rust tool through `Tests/RustTool.cs` (`[SkippableFact]` +
   `RustTool.Require()`); see `Tests/Signing/Pkcs7BuilderParityTests.cs` for the pattern. Build the Rust tool with
   `cargo build -p psign --bin psign-tool` at the repo root.
+  `Tests/Cli/FormatSigningRustDifferentialTests.cs` signs and re-signs every portable format with RSA and ML-DSA PFX files
+  through both CLIs and compares the bytes.
 - Port the Rust unit tests that exercise fixtures under `tests/fixtures`. Use `Fixtures.Bytes("relative/path")`.
 - Prefer BCL crypto (`RSA`, `ECDsa`, `IncrementalHash`, `X509Certificate2`, `CertificateRequest`). Never rely on the OS
   certificate store or `X509Chain` with the system trust: portable trust uses explicit anchors only.

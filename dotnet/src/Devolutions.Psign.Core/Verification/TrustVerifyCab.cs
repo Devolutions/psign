@@ -20,6 +20,8 @@ public static class TrustVerifyCab
             throw new PsignException("CAB Authenticode digest mismatch before trust checks (Rust SIP vs PKCS#7 indirect digest)");
         }
 
+        CabDigest.VerifySignatureOffsetDigest(pkcs7, ctx.SigPos, kind);
+
         var report = TrustVerifyPe.NewReport(anchors);
         TrustVerifyPe.VerifyPkcs7Entry(pkcs7, 0, cabDigest, Pkcs7DigestBinding.AuthenticodeIndirect, anchors, anchorCerts, opts, report);
         return report;

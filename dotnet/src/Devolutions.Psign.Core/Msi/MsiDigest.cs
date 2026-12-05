@@ -329,9 +329,244 @@ public static class MsiDigest
         }
     }
 
-    /// <summary>Create or replace the root <c>\u0005DigitalSignature</c> stream in memory.</summary>
-    public static byte[] EmbedPkcs7Signature(byte[] image, ReadOnlySpan<byte> pkcs7) =>
-        WriteRootStream(image, DigitalSignatureEntry, pkcs7, "open OLE compound file read/write");
+    /// <summary>
+    /// Return <paramref name="image"/> (an MSI / MSP OLE image) with the root <c>\u0005DigitalSignature</c> stream created
+    /// or replaced by <paramref name="pkcs7"/> (Rust <c>msi_image_with_digital_signature_pkcs7</c>).
+    /// <para>
+    /// Replacing a regular-sector signature stream reuses its freed sectors, which the compound-file allocator hands out
+    /// last-freed first. Windows' MSI SIP reports a hash mismatch when the signature stream then starts at the last sector
+    /// of the file, so the stream's sector chain is rewritten in ascending order afterwards (the logical stream content is
+    /// unchanged).
+    /// </para>
+    /// </summary>
+    public static byte[] EmbedPkcs7Signature(byte[] image, ReadOnlySpan<byte> pkcs7)
+    {
+        var signed = WriteRootStream(image, DigitalSignatureEntry, pkcs7, "open OLE compound file");
+        NormalizeRootStreamSectorOrder(signed, DigitalSignatureEntry);
+        return signed;
+    }
+
+    private const int CfbHeaderLen = 512;
+    private const uint CfbMaxRegularSector = 0xFFFF_FFFA;
+    private const uint CfbEndOfChain = 0xFFFF_FFFE;
+    private const uint CfbNoStream = 0xFFFF_FFFF;
+    private const int CfbDirEntryLen = 128;
+
+    private static uint CfbU32(byte[] image, long offset)
+    {
+        if (offset < 0 || offset + 4 > image.Length)
+        {
+            throw new PsignException($"compound file truncated at offset {offset}");
+        }
+
+        return BinaryPrimitives.ReadUInt32LittleEndian(image.AsSpan((int)offset));
+    }
+
+    /// <summary>
+    /// Rewrite the sector chain of a root-level regular stream so its sectors appear in ascending order (sector contents
+    /// move with the chain; nothing else changes). Rust <c>normalize_root_stream_sector_order</c>.
+    /// </summary>
+    internal static void NormalizeRootStreamSectorOrder(byte[] image, string name)
+    {
+        if (image.Length < CfbHeaderLen)
+        {
+            throw new PsignException("compound file header is truncated");
+        }
+
+        int shift = BinaryPrimitives.ReadUInt16LittleEndian(image.AsSpan(0x1E));
+        if (shift is < 9 or > 12)
+        {
+            throw new PsignException($"unsupported compound file sector shift {shift}");
+        }
+
+        int ss = 1 << shift;
+        int perSector = ss / 4;
+        long maxSectors = image.Length / ss;
+
+        // Byte offset of regular sector `id`, which must be a regular sector number lying in the image.
+        long SectorOffset(uint id)
+        {
+            if (id > CfbMaxRegularSector)
+            {
+                throw new PsignException($"compound file sector 0x{id:x} is not a regular sector");
+            }
+
+            long offset = checked(ss + ((long)id * ss));
+            if (offset + ss > image.Length)
+            {
+                throw new PsignException($"compound file sector 0x{id:x} is out of bounds");
+            }
+
+            return offset;
+        }
+
+        long numFat = CfbU32(image, 0x2C);
+        long miniCutoff = CfbU32(image, 0x38);
+
+        var fatSectors = new List<uint>((int)Math.Min(numFat, maxSectors));
+        for (int i = 0; i < Math.Min(numFat, 109); i++)
+        {
+            fatSectors.Add(CfbU32(image, 0x4C + (4 * i)));
+        }
+
+        uint difat = CfbU32(image, 0x44);
+        long hops = 0;
+        while (fatSectors.Count < numFat && difat <= CfbMaxRegularSector)
+        {
+            hops++;
+            if (hops > maxSectors)
+            {
+                throw new PsignException("compound file DIFAT chain loops");
+            }
+
+            long b = SectorOffset(difat);
+            for (int i = 0; i < perSector - 1; i++)
+            {
+                if (fatSectors.Count == numFat)
+                {
+                    break;
+                }
+
+                fatSectors.Add(CfbU32(image, b + (4 * i)));
+            }
+
+            difat = CfbU32(image, b + (4 * (perSector - 1)));
+        }
+
+        if (fatSectors.Count != numFat)
+        {
+            throw new PsignException("compound file DIFAT is truncated");
+        }
+
+        long FatEntryOffset(uint id)
+        {
+            long index = id / (uint)perSector;
+            if (index >= fatSectors.Count)
+            {
+                throw new PsignException($"compound file sector {id} is outside the FAT");
+            }
+
+            return SectorOffset(fatSectors[(int)index]) + (4 * (id % (uint)perSector));
+        }
+
+        List<uint> Chain(uint start)
+        {
+            var output = new List<uint>();
+            uint id = start;
+            while (id <= CfbMaxRegularSector)
+            {
+                if (output.Count > maxSectors)
+                {
+                    throw new PsignException("compound file sector chain loops");
+                }
+
+                output.Add(id);
+                id = CfbU32(image, FatEntryOffset(id));
+            }
+
+            if (id != CfbEndOfChain)
+            {
+                throw new PsignException($"compound file sector chain ends with reserved value 0x{id:x}");
+            }
+
+            return output;
+        }
+
+        // Find the root-level directory entry named `name` by walking the root's sibling tree.
+        var dirSectors = Chain(CfbU32(image, 0x30));
+        int perDirSector = ss / CfbDirEntryLen;
+        long EntryOffset(uint index)
+        {
+            long sectorIndex = index / (uint)perDirSector;
+            if (sectorIndex >= dirSectors.Count)
+            {
+                throw new PsignException($"compound file directory entry {index} out of range");
+            }
+
+            long offset = SectorOffset(dirSectors[(int)sectorIndex]) + (CfbDirEntryLen * (index % (uint)perDirSector));
+            if (offset + CfbDirEntryLen > image.Length)
+            {
+                throw new PsignException($"compound file directory entry {index} is truncated");
+            }
+
+            return offset;
+        }
+
+        var stack = new Stack<uint>();
+        stack.Push(CfbU32(image, EntryOffset(0) + 76));
+        long found = -1;
+        long visited = 0;
+        while (stack.Count > 0)
+        {
+            uint index = stack.Pop();
+            if (index == CfbNoStream)
+            {
+                continue;
+            }
+
+            visited++;
+            if (visited > (long)dirSectors.Count * perDirSector)
+            {
+                throw new PsignException("compound file directory tree loops");
+            }
+
+            long e = EntryOffset(index);
+            int nameLen = BinaryPrimitives.ReadUInt16LittleEndian(image.AsSpan((int)e + 64));
+            int unitBytes = Math.Min(Math.Max(nameLen - 2, 0), 64) / 2 * 2;
+            var entryName = System.Text.Encoding.Unicode.GetString(image, (int)e, unitBytes);
+            if (image[e + 66] == 2 && entryName == name)
+            {
+                found = e;
+                break;
+            }
+
+            stack.Push(CfbU32(image, e + 68));
+            stack.Push(CfbU32(image, e + 72));
+        }
+
+        if (found < 0)
+        {
+            return;
+        }
+
+        int entry = (int)found;
+        ulong size = BinaryPrimitives.ReadUInt64LittleEndian(image.AsSpan(entry + 120));
+        if (size < (ulong)miniCutoff)
+        {
+            return;
+        }
+
+        var old = Chain(CfbU32(image, entry + 116));
+        var sorted = old.Order().ToList();
+        if (sorted.SequenceEqual(old))
+        {
+            return;
+        }
+
+        var contents = new List<byte[]>(old.Count);
+        foreach (uint id in old)
+        {
+            long o = SectorOffset(id);
+            if (o + ss > image.Length)
+            {
+                throw new PsignException($"compound file sector {id} is truncated");
+            }
+
+            contents.Add(image.AsSpan((int)o, ss).ToArray());
+        }
+
+        for (int k = 0; k < sorted.Count; k++)
+        {
+            uint id = sorted[k];
+            long o = SectorOffset(id);
+            contents[k].CopyTo(image, o);
+            uint next = k + 1 < sorted.Count ? sorted[k + 1] : CfbEndOfChain;
+            long f = FatEntryOffset(id);
+            BinaryPrimitives.WriteUInt32LittleEndian(image.AsSpan((int)f), next);
+        }
+
+        BinaryPrimitives.WriteUInt32LittleEndian(image.AsSpan(entry + 116), sorted[0]);
+    }
 
     /// <summary>Create or replace the root <c>\u0005DigitalSignature</c> stream in an MSI / MSP file (Rust <c>write_msi_digital_signature_pkcs7</c>).</summary>
     public static void WriteDigitalSignaturePkcs7(string path, ReadOnlySpan<byte> pkcs7)

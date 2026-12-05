@@ -355,9 +355,9 @@ public static class CatalogDigest
     /// <summary>Decode the catalog <c>ContentInfo(SignedData)</c> with a Microsoft CTL payload (Rust <c>catalog_signed_data</c>).</summary>
     public static CmsSignedData ParseSignedData(ReadOnlySpan<byte> data)
     {
-        if (data.IsEmpty)
+        if (DerCrateContentInfoHeaderError(data) is { } derError)
         {
-            throw new PsignException("empty catalog file");
+            throw new PsignException($"catalog PKCS#7 ContentInfo: {derError}");
         }
 
         var outer = Der.First(data);
@@ -402,6 +402,148 @@ public static class CatalogDigest
         }
 
         return sd;
+    }
+
+    /// <summary>
+    /// Reproduce the RustCrypto <c>der</c> 0.7 error text for a malformed outer <c>ContentInfo</c> SEQUENCE header and a
+    /// malformed or missing first element, so that portable catalog errors match the Rust tool. Returns <c>null</c> when
+    /// the header is well-formed (deeper errors keep the managed parser's text).
+    /// </summary>
+    private static string? DerCrateContentInfoHeaderError(ReadOnlySpan<byte> data)
+    {
+        static string Incomplete(int expected, int actual, int at) =>
+            $"ASN.1 DER message is incomplete: expected {expected}, actual {actual} at DER byte {at}";
+
+        if (data.IsEmpty)
+        {
+            return Incomplete(1, 0, 0);
+        }
+
+        if (DerCrateTagError(data[0]) is { } tagError)
+        {
+            return tagError;
+        }
+
+        string? outerTag = DerCrateTagName(data[0]);
+        if (data[0] != 0x30)
+        {
+            return $"unexpected ASN.1 DER tag: expected SEQUENCE, got {outerTag}";
+        }
+
+        if (data.Length < 2)
+        {
+            return Incomplete(2, data.Length, 1);
+        }
+
+        int pos = 1;
+        byte first = data[pos++];
+        long len;
+        if (first < 0x80)
+        {
+            len = first;
+        }
+        else if (first == 0x80)
+        {
+            return "indefinite length disallowed";
+        }
+        else if (first <= 0x84)
+        {
+            int n = first - 0x80;
+            len = 0;
+            for (int i = 0; i < n; i++)
+            {
+                if (pos >= data.Length)
+                {
+                    return Incomplete(pos + 1, data.Length, pos);
+                }
+
+                len = (len << 8) | data[pos++];
+            }
+
+            // der 0.7 caps lengths below 256 MiB and requires the minimal length encoding.
+            int minimal = len < 0x80 ? 0 : len <= 0xFF ? 1 : len <= 0xFFFF ? 2 : len <= 0xFF_FFFF ? 3 : 4;
+            if (len >= 0x1000_0000 || minimal != n)
+            {
+                return "incorrect length for SEQUENCE";
+            }
+        }
+        else
+        {
+            return "incorrect length for SEQUENCE";
+        }
+
+        int bodyStart = pos;
+        if (bodyStart + len > data.Length)
+        {
+            return Incomplete((int)(bodyStart + len), data.Length, bodyStart);
+        }
+
+        int bodyEnd = bodyStart + (int)len;
+        if (bodyStart >= bodyEnd)
+        {
+            return Incomplete(bodyStart + 1, bodyEnd, bodyStart);
+        }
+
+        byte innerTag = data[bodyStart];
+        if (innerTag != 0x06 && DerCrateTagError(innerTag) is null)
+        {
+            return $"unexpected ASN.1 DER tag: expected OBJECT IDENTIFIER, got {DerCrateTagName(innerTag)} at DER byte {bodyStart}";
+        }
+
+        return null;
+    }
+
+    private static string? DerCrateTagError(byte tag)
+    {
+        if ((tag & 0x1F) == 0x1F)
+        {
+            return "invalid tag number";
+        }
+
+        return DerCrateTagName(tag) is null ? $"unknown/unsupported ASN.1 DER tag: 0x{tag:x2}" : null;
+    }
+
+    private static string? DerCrateTagName(byte tag)
+    {
+        string kind = (tag & 0x20) != 0 ? "constructed" : "primitive";
+        int number = tag & 0x1F;
+        return tag switch
+        {
+            0x01 => "BOOLEAN",
+            0x02 => "INTEGER",
+            0x03 => "BIT STRING",
+            0x04 => "OCTET STRING",
+            0x05 => "NULL",
+            0x06 => "OBJECT IDENTIFIER",
+            0x09 => "REAL",
+            0x0A => "ENUMERATED",
+            0x0C => "UTF8String",
+            0x12 => "NumericString",
+            0x13 => "PrintableString",
+            0x14 => "TeletexString",
+            0x15 => "VideotexString",
+            0x16 => "IA5String",
+            0x17 => "UTCTime",
+            0x18 => "GeneralizedTime",
+            0x1A => "VisibleString",
+            0x1E => "BMPString",
+            0x30 => "SEQUENCE",
+            0x31 => "SET",
+            >= 0x40 and <= 0x7E => $"APPLICATION [{number}] ({kind})",
+            >= 0x80 and <= 0xBE => $"CONTEXT-SPECIFIC [{number}] ({kind})",
+            >= 0xC0 and <= 0xFE => $"PRIVATE [{number}] ({kind})",
+            _ => null,
+        };
+    }
+
+    /// <summary>
+    /// DER of the Microsoft CTL <c>eContent</c> of a signed or unsigned catalog, for (re-)signing an existing catalog over
+    /// unchanged members (Rust <c>catalog_ctl_econtent_der</c>).
+    /// </summary>
+    public static byte[] CtlEContentDer(ReadOnlySpan<byte> data)
+    {
+        var sd = ParseSignedData(data);
+        return sd.EncapContent?.ToArray() ?? throw new PsignException("catalog SignedData has no encapsulated CTL content");
     }
 
     private static byte[]? EContentValue(CmsSignedData sd)

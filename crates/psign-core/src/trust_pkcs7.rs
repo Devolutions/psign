@@ -5,9 +5,10 @@ use crate::chain::{
     issuer_chain_excluding_leaf_online, merge_unique_certs, terminal_root_cert_owned,
 };
 use crate::pkcs7::{
-    parse_pkcs7_signed_data_der, signed_data_certificate_for_signer_identifier,
-    verify_signed_data_authenticode_indirect_digest_and_rsa_sha256_pkcs1v15_signature,
-    verify_signed_data_pkcs9_message_digest_and_rsa_sha256_pkcs1v15_signature,
+    parse_pkcs7_signed_data_der, pkcs7_der_has_ml_dsa_signer,
+    signed_data_certificate_for_signer_identifier,
+    verify_signed_data_authenticode_indirect_digest_and_signature,
+    verify_signed_data_pkcs9_message_digest_and_signature,
 };
 use crate::pkcs7_wire::normalize_pkcs7_der_for_authenticode;
 use crate::policy::{AuthenticodeTrustPolicy, OnlineTrustOptions};
@@ -148,13 +149,11 @@ fn verify_trust_chain_verbose(
     if leaf.subject_name() == leaf.issuer_name()
         && cert_sha1_thumbprint(leaf).as_ref().ok() == Some(root_thumb)
     {
-        return Ok(());
+        return crate::chain::verify_self_issued_anchor_at(leaf, verification_instant)
+            .map_err(|e| anyhow!("certificate chain verification (PKCS#7 {pkcs7_index}): {e}"));
     }
 
-    leaf.verifier()
-        .chain(chain_vec.iter().copied())
-        .exact_date(verification_instant)
-        .verify()
+    crate::chain::verify_cert_chain_at(leaf, chain_vec, verification_instant)
         .map_err(|e| anyhow!("certificate chain verification (PKCS#7 {pkcs7_index}): {e}"))?;
 
     Ok(())
@@ -170,10 +169,11 @@ pub(crate) struct VerifiedPkcs7Chain {
     pub root: Cert,
 }
 
-/// When **`picky`** cannot deserialize the content, validate the relevant digest binding, **RSA/SHA-256**
-/// **`SignerInfo`** signature over **`signedAttrs`**, then run the same explicit-anchor chain walk as the picky path.
+/// When **`picky`** cannot deserialize or verify the content, validate the relevant digest binding, the
+/// **`SignerInfo`** signature over **`signedAttrs`** (**RSA/SHA-256** PKCS#1 v1.5, or pure **ML-DSA-44/65/87**
+/// per RFC 9882 — picky has no ML-DSA verifier), then run the same explicit-anchor chain walk as the picky path.
 #[allow(clippy::too_many_arguments)] // CMS fallback mirrors picky path parameters; grouping would obscure control flow.
-fn verify_pkcs7_trust_cms_rsa_sha256_fallback(
+fn verify_pkcs7_trust_cms_fallback(
     slice: &[u8],
     pkcs7_index: usize,
     digest_check: CmsDigestCheck<'_>,
@@ -189,24 +189,12 @@ fn verify_pkcs7_trust_cms_rsa_sha256_fallback(
 
     match digest_check {
         CmsDigestCheck::AuthenticodeIndirect(subject_digest) => {
-            verify_signed_data_authenticode_indirect_digest_and_rsa_sha256_pkcs1v15_signature(
-                &sd,
-                0,
-                subject_digest,
-            )
-            .map_err(|e| {
-                anyhow!("CMS RSA/SHA-256 Authenticode fallback (PKCS#7 {pkcs7_index}): {e}")
-            })?;
+            verify_signed_data_authenticode_indirect_digest_and_signature(&sd, 0, subject_digest)
+                .map_err(|e| anyhow!("CMS Authenticode fallback (PKCS#7 {pkcs7_index}): {e}"))?;
         }
         CmsDigestCheck::Pkcs9MessageDigest(content_digest) => {
-            verify_signed_data_pkcs9_message_digest_and_rsa_sha256_pkcs1v15_signature(
-                &sd,
-                0,
-                content_digest,
-            )
-            .map_err(|e| {
-                anyhow!("CMS RSA/SHA-256 detached fallback (PKCS#7 {pkcs7_index}): {e}")
-            })?;
+            verify_signed_data_pkcs9_message_digest_and_signature(&sd, 0, content_digest)
+                .map_err(|e| anyhow!("CMS detached fallback (PKCS#7 {pkcs7_index}): {e}"))?;
         }
     }
 
@@ -288,12 +276,17 @@ fn verify_authenticode_pkcs7_trust_chain(
     let normalized = normalize_pkcs7_der_for_authenticode(pkcs7_der);
     let slice = normalized.as_ref();
 
-    let picky_sig_result = AuthenticodeSignature::from_der(slice);
+    // picky parses ML-DSA certificates but cannot verify ML-DSA signatures; use the CMS path.
+    let picky_sig_result = if pkcs7_der_has_ml_dsa_signer(slice) {
+        Err(())
+    } else {
+        AuthenticodeSignature::from_der(slice).map_err(|_| ())
+    };
 
     let picky_sig = match picky_sig_result {
         Ok(sig) => sig,
         Err(_) => {
-            return verify_pkcs7_trust_cms_rsa_sha256_fallback(
+            return verify_pkcs7_trust_cms_fallback(
                 slice,
                 pkcs7_index,
                 CmsDigestCheck::AuthenticodeIndirect(subject_digest),
@@ -408,7 +401,7 @@ fn verify_pkcs9_message_digest_pkcs7_trust_chain(
 ) -> Result<VerifiedPkcs7Chain> {
     let normalized = normalize_pkcs7_der_for_authenticode(pkcs7_der);
     let slice = normalized.as_ref();
-    verify_pkcs7_trust_cms_rsa_sha256_fallback(
+    verify_pkcs7_trust_cms_fallback(
         slice,
         pkcs7_index,
         CmsDigestCheck::Pkcs9MessageDigest(content_digest),

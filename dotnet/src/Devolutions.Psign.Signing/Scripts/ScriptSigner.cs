@@ -60,7 +60,8 @@ public static class ScriptSigner
     public static bool IsSignableExtension(string extension) => SignableExtensions.Contains(RustText.ToAsciiLowercase(extension));
 
     /// <summary>
-    /// Sign a PowerShell-class script: build the Authenticode PKCS#7 over the unsigned bytes, optionally pass it through
+    /// Sign a PowerShell-class script, replacing an existing signature block: build the Authenticode PKCS#7 over the
+    /// unsigned bytes, optionally pass it through
     /// <paramref name="timestamp"/> (for an RFC 3161 countersignature), and append the signature block in the script's
     /// own encoding (Rust <c>sign_script</c>).
     /// </summary>
@@ -79,13 +80,14 @@ public static class ScriptSigner
             throw new PsignException("portable script signing supports ps1, psd1, psm1, ps1xml, psc1, cdxml, and mof scripts");
         }
 
-        var pkcs7 = CreateScriptAuthenticodePkcs7(script, kind, signerCert, chainCerts, signer);
+        var unsignedScript = PsScript.StripPowerShellSignatureBlock(script, ext);
+        var pkcs7 = CreateScriptAuthenticodePkcs7(unsignedScript, kind, signerCert, chainCerts, signer);
         if (timestamp is not null)
         {
             pkcs7 = timestamp(pkcs7);
         }
 
-        return ScriptSignatureBlock.Embed(script, pkcs7, ext);
+        return ScriptSignatureBlock.Embed(unsignedScript, pkcs7, ext);
     }
 
     /// <summary>Sign a script with a local RSA key.</summary>
@@ -125,6 +127,15 @@ public static class ScriptSigner
         }
 
         var script = ReadFile(inputPath);
+        try
+        {
+            script = PsScript.StripPowerShellSignatureBlock(script, ext);
+        }
+        catch (PsignException e)
+        {
+            throw new PsignException($"remove existing signature from {inputPath}", e);
+        }
+
         byte[] pkcs7;
         try
         {

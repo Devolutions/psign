@@ -135,7 +135,7 @@ pub struct CodeArgs {
         conflicts_with_all = ["cert_sha1", "pfx"]
     )]
     pub cert: Option<PathBuf>,
-    /// RSA private key as PKCS#8 or PKCS#1, DER or unencrypted PEM for initial local package signing execution.
+    /// RSA (PKCS#8 or PKCS#1) or ML-DSA (PKCS#8) private key, DER or unencrypted PEM, for local signing.
     #[arg(
         long,
         value_name = "PATH",

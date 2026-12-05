@@ -1,6 +1,7 @@
 using System.Formats.Asn1;
 using System.Security.Cryptography;
 using Devolutions.Psign.Core.Cms;
+using Devolutions.Psign.Core.Crypto;
 
 namespace Devolutions.Psign.Core.X509;
 
@@ -10,12 +11,19 @@ public static class SignatureVerifier
     /// <summary>
     /// Verify <paramref name="signature"/> over <paramref name="data"/> with the algorithm from
     /// <paramref name="signatureAlgorithm"/>. Supports RSA PKCS#1 v1.5 (with explicit sha*WithRSA or bare rsaEncryption
-    /// plus <paramref name="digestHint"/>), RSA-PSS, and ECDSA.
+    /// plus <paramref name="digestHint"/>), RSA-PSS, ECDSA, and pure ML-DSA-44/65/87 (RFC 9881: the key and signature
+    /// algorithm must name the same parameter set, parameters absent, empty context string).
     /// </summary>
     public static bool Verify(byte[] spkiDer, AlgorithmIdentifier signatureAlgorithm, ReadOnlySpan<byte> data, ReadOnlySpan<byte> signature, AuthenticodeHashKind? digestHint = null)
     {
         try
         {
+            if (MlDsaX509.IsMlDsaOid(signatureAlgorithm.Oid) || MlDsaX509.SpkiParameterSet(spkiDer) is not null)
+            {
+                MlDsaX509.VerifyWithSpki(spkiDer, signatureAlgorithm, data, signature);
+                return true;
+            }
+
             var hash = ResolveHash(signatureAlgorithm, digestHint);
             if (hash is null)
             {
@@ -45,7 +53,7 @@ public static class SignatureVerifier
 
             return false;
         }
-        catch (Exception e) when (e is CryptographicException or AsnContentException)
+        catch (Exception e) when (e is CryptographicException or AsnContentException or PsignException)
         {
             return false;
         }

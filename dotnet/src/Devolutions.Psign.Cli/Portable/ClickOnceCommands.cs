@@ -151,7 +151,7 @@ internal static class ClickOnceCommands
                     _ = ClickOnceManifest.UnsignedManifestText(text);
                     var cert = p.Required("cert");
                     var certBytes = ReadAndParseCert(cert);
-                    using var key = LoadKey(p.Required("key"));
+                    using var key = LoadRsaKey(p.Required("key"), certBytes, "ClickOnce XML digital signature");
                     var (signed, r) = ClickOnceSigner.SignManifest(text, digest, certBytes, key, cert);
                     CliIo.Write(output, Encoding.UTF8.GetBytes(signed), $"write ClickOnce manifest {output}");
                     return r;

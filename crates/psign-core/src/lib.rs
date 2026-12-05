@@ -35,6 +35,7 @@ pub mod authroot_cache;
 pub mod authroot_ctl;
 pub mod chain;
 pub mod inspect;
+pub mod ml_dsa;
 pub mod online;
 pub mod policy;
 pub mod rfc3161_extract;

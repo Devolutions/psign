@@ -58,14 +58,14 @@ pub fn resolve_signing_identity(
     let key_text = std::fs::read_to_string(&key_path).with_context(|| {
         format!("resolve private key for SHA1 {thumbprint} in {scope}\\{store_name}")
     })?;
-    let key = validate_pkcs8_key_pem(&key_text).with_context(|| {
-        format!(
-            "parse private key '{}'; expected PEM unencrypted PKCS#8 (BEGIN PRIVATE KEY)",
-            key_path.display()
-        )
-    })?;
-    ensure_key_matches_cert(&cert_der, &key)?;
-    let key_pem = canonical_pkcs8_key_pem(&key)?.into_bytes();
+    let key_pem = canonical_pkcs8_key_pem_for_cert(&key_text, &cert_der)
+        .with_context(|| {
+            format!(
+                "parse private key '{}'; expected PEM unencrypted PKCS#8 (BEGIN PRIVATE KEY)",
+                key_path.display()
+            )
+        })?
+        .into_bytes();
     Ok(SigningIdentity {
         thumbprint_sha1: thumbprint,
         scope,
@@ -195,6 +195,34 @@ pub fn canonical_pkcs8_key_pem(key: &PrivateKey) -> Result<String> {
             s
         })
         .context("encode PKCS#8 private key PEM")
+}
+
+/// Validate an unencrypted PKCS#8 PEM private key (RSA, EC, or pure ML-DSA) against the public
+/// key of `cert_der` and return its canonical PKCS#8 PEM with a trailing newline.
+///
+/// ML-DSA keys keep their seed form when the PEM carries the seed, otherwise the expanded key.
+///
+/// # Errors
+///
+/// Returns an error if the PEM is not an unencrypted `PRIVATE KEY`, cannot be parsed, or does not
+/// match the certificate.
+pub fn canonical_pkcs8_key_pem_for_cert(pem: &str, cert_der: &[u8]) -> Result<String> {
+    let parsed = picky::pem::parse_pem(pem.as_bytes()).context("parse private key PEM")?;
+    if parsed.label() != "PRIVATE KEY" {
+        return Err(anyhow!(
+            "private key PEM label must be PRIVATE KEY, got {}",
+            parsed.label()
+        ));
+    }
+    if crate::ml_dsa_key::MlDsaPrivateKey::is_ml_dsa_pkcs8_der(parsed.data()) {
+        let key = crate::ml_dsa_key::MlDsaPrivateKey::from_pkcs8_der(parsed.data())?;
+        let cert = Certificate::from_der(cert_der).context("parse certificate for key matching")?;
+        key.ensure_matches_certificate(&cert)?;
+        return Ok(key.to_pkcs8_pem()?.to_string());
+    }
+    let key = validate_pkcs8_key_pem(pem)?;
+    ensure_key_matches_cert(cert_der, &key)?;
+    canonical_pkcs8_key_pem(&key)
 }
 
 /// Verify that `key` matches the public key in `cert_der`.

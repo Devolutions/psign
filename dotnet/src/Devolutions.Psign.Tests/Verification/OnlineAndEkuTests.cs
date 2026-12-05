@@ -102,7 +102,7 @@ public class OnlineAndEkuTests
     public void VerifiesRealSha384RsaCrlSignature()
     {
         var crl = OnlineTrust.ParseCertificateListDer(Fixtures.Bytes("artifact-signing/microsoft-public-rsa-timestamping-ca-2020.crl"));
-        Assert.Equal(OnlineTrust.RsaPkcs1v15Hash.Sha384, crl.SignatureHash);
+        Assert.Equal(OnlineTrust.OnlineSignatureAlgorithm.RsaPkcs1v15(OnlineTrust.RsaPkcs1v15Hash.Sha384), crl.SignatureHash);
         var issuer = Anchors.ParseCertBytes(Fixtures.Bytes("artifact-signing/microsoft-public-rsa-timestamping-ca-2020.pem"));
         OnlineTrust.VerifyCrlSignature(crl, issuer);
 
@@ -116,7 +116,7 @@ public class OnlineAndEkuTests
     {
         var d1 = new DateTimeOffset(2024, 1, 1, 0, 0, 0, TimeSpan.Zero);
         var d2 = new DateTimeOffset(2049, 1, 1, 0, 0, 0, TimeSpan.Zero);
-        var parsed = new OnlineTrust.ParsedOcspResponse([], OnlineTrust.RsaPkcs1v15Hash.Sha256, [],
+        var parsed = new OnlineTrust.ParsedOcspResponse([], OnlineTrust.OnlineSignatureAlgorithm.RsaPkcs1v15(OnlineTrust.RsaPkcs1v15Hash.Sha256), [],
         [
             new([0x30, 0x01, 0x01], OnlineTrust.OcspCheckOutcome.Revoked, d1, d2),
             new([0x30, 0x01, 0x02], OnlineTrust.OcspCheckOutcome.Good, d1, d2),

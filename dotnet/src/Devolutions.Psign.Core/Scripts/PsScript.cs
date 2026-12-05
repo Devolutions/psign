@@ -90,8 +90,11 @@ public static class PsScript
             "/* SIG # End signature block */"),
     };
 
-    /// <summary>Remove the signature block from a UTF-16 view of the file (Rust <c>strip_signature_region_utf16</c>).</summary>
-    public static char[] StripSignatureRegionUtf16(ReadOnlySpan<char> units, PowerShellMarkerFamily family)
+    /// <summary>
+    /// Code-unit range <c>[start, end)</c> of the signature block (leading and trailing CRLF included when present), or
+    /// <c>null</c> when no begin marker exists (Rust <c>signature_region</c> over UTF-16 units).
+    /// </summary>
+    private static (int Start, int End)? SignatureRegion(ReadOnlySpan<char> units, PowerShellMarkerFamily family)
     {
         var (beginCr, begin, endCr, end) = Markers(family);
         int start = RustText.IndexOf(units, beginCr);
@@ -102,29 +105,110 @@ public static class PsScript
 
         if (start < 0)
         {
-            throw new PsignException("signature begin marker not found when interpreting file as UTF-16");
+            return null;
         }
 
         var tail = units[start..];
-        int endRel;
-        int patLen;
         int i = RustText.IndexOf(tail, endCr);
         if (i >= 0)
         {
-            endRel = i;
-            patLen = endCr.Length;
+            return (start, start + i + endCr.Length);
         }
-        else if ((i = RustText.IndexOf(tail, end)) >= 0)
+
+        i = RustText.IndexOf(tail, end);
+        if (i >= 0)
         {
-            endRel = i;
-            patLen = end.Length;
+            return (start, start + i + end.Length);
+        }
+
+        throw new PsignException("signature end marker not found");
+    }
+
+    /// <summary>Rust <c>signature_region</c> over raw (UTF-8 / ANSI) bytes: markers are ASCII.</summary>
+    private static (int Start, int End)? SignatureRegion(ReadOnlySpan<byte> bytes, PowerShellMarkerFamily family)
+    {
+        var (beginCr, begin, endCr, end) = Markers(family);
+        static int Find(ReadOnlySpan<byte> hay, string needle)
+        {
+            if (needle.Length == 0 || needle.Length > hay.Length)
+            {
+                return -1;
+            }
+
+            return hay.IndexOf(System.Text.Encoding.ASCII.GetBytes(needle));
+        }
+
+        int start = Find(bytes, beginCr);
+        if (start < 0)
+        {
+            start = Find(bytes, begin);
+        }
+
+        if (start < 0)
+        {
+            return null;
+        }
+
+        var tail = bytes[start..];
+        int i = Find(tail, endCr);
+        if (i >= 0)
+        {
+            return (start, start + i + endCr.Length);
+        }
+
+        i = Find(tail, end);
+        if (i >= 0)
+        {
+            return (start, start + i + end.Length);
+        }
+
+        throw new PsignException("signature end marker not found");
+    }
+
+    /// <summary>
+    /// Remove an existing PowerShell-class signature block (<c># SIG # Begin signature block</c> and the XML / MOF comment
+    /// forms), keeping the file's encoding. Returns the input unchanged when it has no signature block, so re-signing
+    /// replaces the block instead of appending a second one (Rust <c>strip_powershell_signature_block</c>).
+    /// </summary>
+    public static byte[] StripPowerShellSignatureBlock(ReadOnlySpan<byte> raw, string ext)
+    {
+        var family = MarkerFamily(ext);
+        bool le = raw.StartsWith((ReadOnlySpan<byte>)[0xFF, 0xFE]);
+        bool be = !le && raw.StartsWith((ReadOnlySpan<byte>)[0xFE, 0xFF]);
+        (int Start, int End)? region;
+        int unitSize;
+        int skip;
+        if (le || be)
+        {
+            var body = raw[2..];
+            body = body[..(body.Length / 2 * 2)];
+            var units = le ? RustText.Utf16LeUnits(body) : RustText.Utf16BeUnits(body);
+            region = SignatureRegion(units, family);
+            unitSize = 2;
+            skip = 2;
         }
         else
         {
-            throw new PsignException("signature end marker not found when interpreting file as UTF-16");
+            region = SignatureRegion(raw, family);
+            unitSize = 1;
+            skip = 0;
         }
 
-        int endExclusive = start + endRel + patLen;
+        if (region is not { } r)
+        {
+            return raw.ToArray();
+        }
+
+        int cutStart = skip + (unitSize * r.Start);
+        int cutEnd = skip + (unitSize * r.End);
+        return [.. raw[..cutStart], .. raw[cutEnd..]];
+    }
+
+    /// <summary>Remove the signature block from a UTF-16 view of the file (Rust <c>strip_signature_region_utf16</c>).</summary>
+    public static char[] StripSignatureRegionUtf16(ReadOnlySpan<char> units, PowerShellMarkerFamily family)
+    {
+        var (start, endExclusive) = SignatureRegion(units, family)
+            ?? throw new PsignException("signature begin marker not found when interpreting file as UTF-16");
         var result = new char[start + (units.Length - endExclusive)];
         units[..start].CopyTo(result);
         units[endExclusive..].CopyTo(result.AsSpan(start));

@@ -6,6 +6,7 @@
 use std::net::IpAddr;
 use std::time::{Duration, SystemTime};
 
+use crate::ml_dsa_key::MlDsaPrivateKey;
 pub use crate::pkcs12::{ParsedPfxIdentity, parse_pfx_identity};
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine as _;
@@ -20,6 +21,7 @@ use picky::pkcs12::{
     Pkcs12HashAlgorithm, Pkcs12MacAlgorithmHmac, SafeBag, SafeContents,
 };
 use picky::x509::Cert as PickyCert;
+pub use psign_core::ml_dsa::MlDsaParameterSet;
 use psign_core::rdp;
 use rand::RngCore as _;
 use rand::rngs::OsRng;
@@ -82,6 +84,158 @@ pub struct CaIssuerMaterial {
     pub cert_der: Vec<u8>,
     pub private_key: RsaPrivateKey,
     pub extra_chain_certs_der: Vec<Vec<u8>>,
+}
+
+/// Public-key algorithm of a generated test certificate key.
+///
+/// RSA (default) uses [`RootCaSpec::key_bits`] / [`CodeSigningCertSpec::key_bits`]; ML-DSA keys are
+/// pure FIPS 204 keys whose size is fixed by the parameter set (the AD CS code-signing set:
+/// ML-DSA-44, ML-DSA-65, ML-DSA-87). Certificates issued by an ML-DSA CA are signed with
+/// `id-ml-dsa-*` (RFC 9881, absent parameters); certificates issued by an RSA CA keep
+/// `sha256WithRSAEncryption`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum TestPkiKeyAlgorithm {
+    /// RSA with the spec's `key_bits` (2048, 3072, or 4096).
+    #[default]
+    Rsa,
+    /// Pure ML-DSA with the given parameter set.
+    MlDsa(MlDsaParameterSet),
+}
+
+impl TestPkiKeyAlgorithm {
+    /// Every supported algorithm, in CLI listing order.
+    pub const ALL: [Self; 4] = [
+        Self::Rsa,
+        Self::MlDsa(MlDsaParameterSet::MlDsa44),
+        Self::MlDsa(MlDsaParameterSet::MlDsa65),
+        Self::MlDsa(MlDsaParameterSet::MlDsa87),
+    ];
+
+    /// Canonical lower-case name (`rsa`, `ml-dsa-44`, `ml-dsa-65`, `ml-dsa-87`).
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Rsa => "rsa",
+            Self::MlDsa(MlDsaParameterSet::MlDsa44) => "ml-dsa-44",
+            Self::MlDsa(MlDsaParameterSet::MlDsa65) => "ml-dsa-65",
+            Self::MlDsa(MlDsaParameterSet::MlDsa87) => "ml-dsa-87",
+        }
+    }
+}
+
+impl std::fmt::Display for TestPkiKeyAlgorithm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+impl std::str::FromStr for TestPkiKeyAlgorithm {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        let trimmed = s.trim();
+        if trimmed.eq_ignore_ascii_case("rsa") {
+            return Ok(Self::Rsa);
+        }
+        MlDsaParameterSet::from_name(trimmed)
+            .map(Self::MlDsa)
+            .ok_or_else(|| {
+                anyhow!(
+                    "unsupported key algorithm '{trimmed}'; supported values are rsa, ml-dsa-44, ml-dsa-65, ml-dsa-87"
+                )
+            })
+    }
+}
+
+/// Private key of a test CA issuer: RSA or pure ML-DSA.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub enum TestPkiPrivateKey {
+    Rsa(Box<RsaPrivateKey>),
+    MlDsa(Box<MlDsaPrivateKey>),
+}
+
+impl TestPkiPrivateKey {
+    fn generate(algorithm: TestPkiKeyAlgorithm, key_bits: usize, role: &str) -> Result<Self> {
+        match algorithm {
+            TestPkiKeyAlgorithm::Rsa => {
+                validate_key_bits(key_bits)?;
+                RsaPrivateKey::new(&mut OsRng, key_bits)
+                    .with_context(|| format!("generate {role} RSA key"))
+                    .map(|key| Self::Rsa(Box::new(key)))
+            }
+            TestPkiKeyAlgorithm::MlDsa(set) => {
+                Ok(Self::MlDsa(Box::new(MlDsaPrivateKey::generate(set))))
+            }
+        }
+    }
+
+    /// Key algorithm of this key.
+    #[must_use]
+    pub fn algorithm(&self) -> TestPkiKeyAlgorithm {
+        match self {
+            Self::Rsa(_) => TestPkiKeyAlgorithm::Rsa,
+            Self::MlDsa(key) => TestPkiKeyAlgorithm::MlDsa(key.parameter_set()),
+        }
+    }
+
+    fn subject_public_key_info(&self) -> Result<SubjectPublicKeyInfoOwned> {
+        match self {
+            Self::Rsa(key) => SubjectPublicKeyInfoOwned::from_key(
+                SigningKey::<Sha256>::new((**key).clone()).verifying_key(),
+            )
+            .context("encode RSA SubjectPublicKeyInfo"),
+            Self::MlDsa(key) => key.subject_public_key_info(),
+        }
+    }
+
+    /// X.509 `signatureAlgorithm` used when this key signs a certificate.
+    fn certificate_signature_algorithm(&self) -> AlgorithmIdentifierOwned {
+        match self {
+            Self::Rsa(_) => sha256_with_rsa_alg_id(),
+            Self::MlDsa(key) => key.parameter_set().algorithm_identifier(),
+        }
+    }
+
+    fn sign(&self, message: &[u8]) -> Result<Vec<u8>> {
+        match self {
+            Self::Rsa(key) => Ok(SigningKey::<Sha256>::new((**key).clone())
+                .sign(message)
+                .to_vec()),
+            Self::MlDsa(key) => key.sign(message),
+        }
+    }
+
+    fn to_pkcs8_pem(&self) -> Result<String> {
+        match self {
+            Self::Rsa(key) => Ok(key
+                .to_pkcs8_pem(LineEnding::LF)
+                .context("encode RSA private key PKCS#8 PEM")?
+                .to_string()),
+            Self::MlDsa(key) => Ok(key.to_pkcs8_pem()?.to_string()),
+        }
+    }
+}
+
+/// CA signing material (RSA or ML-DSA) used to issue leaf certificates.
+#[derive(Debug, Clone)]
+pub struct TestCaIssuer {
+    pub cert: Certificate,
+    pub cert_der: Vec<u8>,
+    pub private_key: TestPkiPrivateKey,
+    pub extra_chain_certs_der: Vec<Vec<u8>>,
+}
+
+impl From<CaIssuerMaterial> for TestCaIssuer {
+    fn from(ca: CaIssuerMaterial) -> Self {
+        Self {
+            cert: ca.cert,
+            cert_der: ca.cert_der,
+            private_key: TestPkiPrivateKey::Rsa(Box::new(ca.private_key)),
+            extra_chain_certs_der: ca.extra_chain_certs_der,
+        }
+    }
 }
 
 /// Parameters for issuing a Code Signing leaf certificate.
@@ -490,6 +644,36 @@ pub fn load_ca_issuer_from_pfx(pfx_bytes: &[u8], password: &str) -> Result<CaIss
     )
 }
 
+/// Load RSA or ML-DSA CA signing material from a password-protected PKCS#12 (`.pfx`) archive.
+///
+/// # Errors
+///
+/// Returns an error if the PFX is invalid or the matched certificate is not a CA certificate.
+pub fn load_test_ca_issuer_from_pfx(pfx_bytes: &[u8], password: &str) -> Result<TestCaIssuer> {
+    let parsed = parse_pfx_identity(pfx_bytes, password)?;
+    build_test_ca_issuer(
+        parsed.signer_cert_der,
+        parsed.private_key_pem.as_bytes(),
+        parsed.chain_certs_der,
+    )
+}
+
+/// Load RSA or ML-DSA CA signing material from separate certificate (DER or PEM) and PKCS#8 /
+/// PKCS#1 private key (DER or PEM) bytes.
+///
+/// # Errors
+///
+/// Returns an error if the certificate or key cannot be parsed, do not match, or the certificate is not a CA.
+pub fn load_test_ca_issuer_from_cert_and_key(
+    cert_bytes: &[u8],
+    key_bytes: &[u8],
+    extra_chain_certs_der: Vec<Vec<u8>>,
+) -> Result<TestCaIssuer> {
+    let cert = rdp::parse_certificate(cert_bytes).context("parse CA certificate")?;
+    let cert_der = cert.to_der().context("encode CA certificate DER")?;
+    build_test_ca_issuer(cert_der, key_bytes, extra_chain_certs_der)
+}
+
 /// Load CA signing material from separate certificate (DER or PEM) and RSA private key (DER or PEM) bytes.
 ///
 /// # Errors
@@ -510,6 +694,26 @@ fn build_ca_issuer_material(
     key_bytes: &[u8],
     extra_chain_certs_der: Vec<Vec<u8>>,
 ) -> Result<CaIssuerMaterial> {
+    let issuer = build_test_ca_issuer(cert_der, key_bytes, extra_chain_certs_der)?;
+    match issuer.private_key {
+        TestPkiPrivateKey::Rsa(private_key) => Ok(CaIssuerMaterial {
+            cert: issuer.cert,
+            cert_der: issuer.cert_der,
+            private_key: *private_key,
+            extra_chain_certs_der: issuer.extra_chain_certs_der,
+        }),
+        other => bail!(
+            "CA private key is {}, not RSA; load it with load_test_ca_issuer_from_pfx / load_test_ca_issuer_from_cert_and_key",
+            other.algorithm()
+        ),
+    }
+}
+
+fn build_test_ca_issuer(
+    cert_der: Vec<u8>,
+    key_bytes: &[u8],
+    extra_chain_certs_der: Vec<Vec<u8>>,
+) -> Result<TestCaIssuer> {
     let cert = Certificate::from_der(&cert_der).context("parse CA X.509 certificate")?;
     let is_ca = cert
         .tbs_certificate
@@ -523,6 +727,18 @@ fn build_ca_issuer_material(
             format_windows_dn(&cert.tbs_certificate.subject)
         );
     }
+    if let Some(key) =
+        MlDsaPrivateKey::from_pem_or_der(key_bytes).context("parse CA ML-DSA private key")?
+    {
+        key.ensure_matches_certificate(&cert)
+            .context("verify CA private key matches CA certificate")?;
+        return Ok(TestCaIssuer {
+            cert,
+            cert_der,
+            private_key: TestPkiPrivateKey::MlDsa(Box::new(key)),
+            extra_chain_certs_der,
+        });
+    }
     let private_key = rdp::parse_rsa_private_key(key_bytes).context("parse CA RSA private key")?;
     let key_pem = private_key
         .to_pkcs8_pem(LineEnding::LF)
@@ -530,10 +746,10 @@ fn build_ca_issuer_material(
     let picky_key = PrivateKey::from_pem_str(&key_pem).context("parse CA key for verification")?;
     crate::pkcs12::key_matches_cert(&cert_der, &picky_key)
         .context("verify CA private key matches CA certificate")?;
-    Ok(CaIssuerMaterial {
+    Ok(TestCaIssuer {
         cert,
         cert_der,
-        private_key,
+        private_key: TestPkiPrivateKey::Rsa(Box::new(private_key)),
         extra_chain_certs_der,
     })
 }
@@ -544,15 +760,28 @@ fn build_ca_issuer_material(
 ///
 /// Returns an error if `spec.subject` is invalid, `spec.key_bits` is unsupported, or key generation fails.
 pub fn generate_root_ca(spec: &RootCaSpec) -> Result<GeneratedCertMaterial> {
-    validate_key_bits(spec.key_bits)?;
+    generate_root_ca_with_key_algorithm(spec, TestPkiKeyAlgorithm::Rsa)
+}
+
+/// Generate a self-signed X.509 v3 Root CA certificate with an RSA (`spec.key_bits`) or ML-DSA key.
+///
+/// # Errors
+///
+/// Returns an error if `spec.subject` is invalid, the RSA key size is unsupported, or key generation fails.
+pub fn generate_root_ca_with_key_algorithm(
+    spec: &RootCaSpec,
+    key_algorithm: TestPkiKeyAlgorithm,
+) -> Result<GeneratedCertMaterial> {
+    if key_algorithm == TestPkiKeyAlgorithm::Rsa {
+        validate_key_bits(spec.key_bits)?;
+    }
     if spec.validity_days == 0 {
         bail!("validity_days must be at least 1");
     }
     let subject = parse_distinguished_name(&spec.subject)?;
-    let private_key =
-        RsaPrivateKey::new(&mut OsRng, spec.key_bits).context("generate Root CA RSA key")?;
-    let signing_key = SigningKey::<Sha256>::new(private_key.clone());
-    let spki = SubjectPublicKeyInfoOwned::from_key(signing_key.verifying_key())
+    let private_key = TestPkiPrivateKey::generate(key_algorithm, spec.key_bits, "Root CA")?;
+    let spki = private_key
+        .subject_public_key_info()
         .context("encode Root CA SubjectPublicKeyInfo")?;
 
     let now = SystemTime::now();
@@ -578,7 +807,7 @@ pub fn generate_root_ca(spec: &RootCaSpec) -> Result<GeneratedCertMaterial> {
     let tbs = TbsCertificate {
         version: Version::V3,
         serial_number: random_serial_number()?,
-        signature: sha256_with_rsa_alg_id(),
+        signature: private_key.certificate_signature_algorithm(),
         issuer: subject.clone(),
         validity,
         subject,
@@ -587,7 +816,7 @@ pub fn generate_root_ca(spec: &RootCaSpec) -> Result<GeneratedCertMaterial> {
         subject_unique_id: None,
         extensions: Some(extensions),
     };
-    let cert = sign_tbs_certificate(tbs, &signing_key)?;
+    let cert = sign_tbs_certificate(tbs, &private_key)?;
     finalize_generated_material(
         cert,
         &private_key,
@@ -610,7 +839,30 @@ pub fn issue_code_signing_cert(
     ca: &CaIssuerMaterial,
     spec: &CodeSigningCertSpec,
 ) -> Result<GeneratedCertMaterial> {
-    validate_key_bits(spec.key_bits)?;
+    issue_code_signing_cert_with_key_algorithm(
+        &TestCaIssuer::from(ca.clone()),
+        spec,
+        TestPkiKeyAlgorithm::Rsa,
+    )
+}
+
+/// Issue an X.509 v3 Code Signing leaf certificate with an RSA (`spec.key_bits`) or ML-DSA key,
+/// chained to an RSA or ML-DSA `ca`.
+///
+/// The certificate is signed with the CA key's algorithm (`sha256WithRSAEncryption` or
+/// `id-ml-dsa-*`). Extensions match [`issue_code_signing_cert`].
+///
+/// # Errors
+///
+/// Returns an error if parameters are invalid, the CA is expired, or signing fails.
+pub fn issue_code_signing_cert_with_key_algorithm(
+    ca: &TestCaIssuer,
+    spec: &CodeSigningCertSpec,
+    key_algorithm: TestPkiKeyAlgorithm,
+) -> Result<GeneratedCertMaterial> {
+    if key_algorithm == TestPkiKeyAlgorithm::Rsa {
+        validate_key_bits(spec.key_bits)?;
+    }
     if spec.validity_days == 0 {
         bail!("validity_days must be at least 1");
     }
@@ -625,11 +877,11 @@ pub fn issue_code_signing_cert(
     }
 
     let leaf_private_key =
-        RsaPrivateKey::new(&mut OsRng, spec.key_bits).context("generate Code Signing RSA key")?;
-    let leaf_signing_key = SigningKey::<Sha256>::new(leaf_private_key.clone());
-    let leaf_spki = SubjectPublicKeyInfoOwned::from_key(leaf_signing_key.verifying_key())
+        TestPkiPrivateKey::generate(key_algorithm, spec.key_bits, "Code Signing")?;
+    let leaf_spki = leaf_private_key
+        .subject_public_key_info()
         .context("encode Code Signing SubjectPublicKeyInfo")?;
-    let validity = leaf_validity_clamped_to_ca(ca, spec.validity_days)?;
+    let validity = leaf_validity_clamped_to_ca(&ca.cert, spec.validity_days)?;
 
     let ski = SubjectKeyIdentifier(compute_ski_octet_string(&leaf_spki)?);
     let aki = AuthorityKeyIdentifier {
@@ -651,11 +903,10 @@ pub fn issue_code_signing_cert(
     push_extension(&mut extensions, &ku, &subject)?;
     push_extension(&mut extensions, &eku, &subject)?;
 
-    let ca_signing_key = SigningKey::<Sha256>::new(ca.private_key.clone());
     let tbs = TbsCertificate {
         version: Version::V3,
         serial_number: random_serial_number()?,
-        signature: sha256_with_rsa_alg_id(),
+        signature: ca.private_key.certificate_signature_algorithm(),
         issuer: ca.cert.tbs_certificate.subject.clone(),
         validity,
         subject,
@@ -664,7 +915,7 @@ pub fn issue_code_signing_cert(
         subject_unique_id: None,
         extensions: Some(extensions),
     };
-    let cert = sign_tbs_certificate(tbs, &ca_signing_key)?;
+    let cert = sign_tbs_certificate(tbs, &ca.private_key)?;
     let mut chain = Vec::with_capacity(1 + ca.extra_chain_certs_der.len());
     chain.push(ca.cert_der.clone());
     chain.extend(ca.extra_chain_certs_der.iter().cloned());
@@ -742,11 +993,11 @@ pub fn issue_tls_server_cert(
     let subject = parse_distinguished_name(subject_str)?;
 
     let leaf_private_key =
-        RsaPrivateKey::new(&mut OsRng, spec.key_bits).context("generate TLS Server RSA key")?;
-    let leaf_signing_key = SigningKey::<Sha256>::new(leaf_private_key.clone());
-    let leaf_spki = SubjectPublicKeyInfoOwned::from_key(leaf_signing_key.verifying_key())
+        TestPkiPrivateKey::generate(TestPkiKeyAlgorithm::Rsa, spec.key_bits, "TLS Server")?;
+    let leaf_spki = leaf_private_key
+        .subject_public_key_info()
         .context("encode TLS Server SubjectPublicKeyInfo")?;
-    let validity = leaf_validity_clamped_to_ca(ca, spec.validity_days)?;
+    let validity = leaf_validity_clamped_to_ca(&ca.cert, spec.validity_days)?;
 
     let ski = SubjectKeyIdentifier(compute_ski_octet_string(&leaf_spki)?);
     let aki = AuthorityKeyIdentifier {
@@ -770,7 +1021,7 @@ pub fn issue_tls_server_cert(
     push_extension(&mut extensions, &eku, &subject)?;
     push_extension(&mut extensions, &san, &subject)?;
 
-    let ca_signing_key = SigningKey::<Sha256>::new(ca.private_key.clone());
+    let ca_signing_key = TestPkiPrivateKey::Rsa(Box::new(ca.private_key.clone()));
     let tbs = TbsCertificate {
         version: Version::V3,
         serial_number: random_serial_number()?,
@@ -808,8 +1059,15 @@ pub fn issue_tls_server_cert(
 pub fn encode_pfx_der(material: &GeneratedCertMaterial, password: &str) -> Result<Vec<u8>> {
     let leaf_cert =
         PickyCert::from_der(&material.cert_der).context("parse generated certificate for PFX")?;
-    let private_key = PrivateKey::from_pem_str(&material.private_key_pem)
-        .context("parse generated PKCS#8 private key for PFX")?;
+    let ml_dsa_key = MlDsaPrivateKey::from_pem_or_der(material.private_key_pem.as_bytes())
+        .context("parse generated ML-DSA private key for PFX")?;
+    let private_key = match ml_dsa_key {
+        Some(_) => None,
+        None => Some(
+            PrivateKey::from_pem_str(&material.private_key_pem)
+                .context("parse generated PKCS#8 private key for PFX")?,
+        ),
+    };
     let local_key_id = Sha1::digest(
         material
             .cert
@@ -847,17 +1105,35 @@ pub fn encode_pfx_der(material: &GeneratedCertMaterial, password: &str) -> Resul
     let cert_contents = SafeContents::new_encrypted(cert_bags, cert_encryption, &context)
         .context("encrypt PFX certificate SafeContents")?;
 
-    let key_encryption = Pkcs12Encryption::new_pbes2(
-        Pbes2Encryption::new(Pbes2Cipher::Aes256Cbc, Pkcs12HashAlgorithm::Sha256),
-        &mut context,
-    );
-    let key_bag = SafeBag::new_encrypted_key(
-        private_key,
-        vec![Pkcs12Attribute::new_local_key_id(local_key_id)],
-        key_encryption,
-        &context,
-    )
-    .context("encrypt PFX private key SafeBag")?;
+    let key_attributes = vec![Pkcs12Attribute::new_local_key_id(local_key_id)];
+    let key_bag = match (private_key, ml_dsa_key) {
+        (Some(private_key), _) => {
+            let key_encryption = Pkcs12Encryption::new_pbes2(
+                Pbes2Encryption::new(Pbes2Cipher::Aes256Cbc, Pkcs12HashAlgorithm::Sha256),
+                &mut context,
+            );
+            SafeBag::new_encrypted_key(private_key, key_attributes, key_encryption, &context)
+                .context("encrypt PFX private key SafeBag")?
+        }
+        (None, Some(ml_dsa_key)) => {
+            // picky cannot model ML-DSA keys: emit the same PBES2 (PBKDF2-HMAC-SHA256,
+            // AES-256-CBC) pkcs8ShroudedKeyBag ourselves.
+            let encrypted = crate::pkcs8_pbe::encrypt_private_key_info_pbes2_aes256(
+                &ml_dsa_key.to_pkcs8_der()?,
+                password,
+            )
+            .context("encrypt PFX ML-DSA private key")?;
+            let shrouded_key_bag_oid =
+                picky::oid::ObjectIdentifier::try_from("1.2.840.113549.1.12.10.1.2")
+                    .map_err(|e| anyhow!("pkcs8ShroudedKeyBag OID: {e:?}"))?;
+            SafeBag::new_custom(
+                shrouded_key_bag_oid,
+                picky_asn1_der::Asn1RawDer(encrypted),
+                key_attributes,
+            )
+        }
+        (None, None) => unreachable!("private key parsed as RSA/EC or ML-DSA"),
+    };
     let key_contents = SafeContents::new(vec![key_bag]);
 
     Pfx::new_with_hmac(
@@ -959,14 +1235,14 @@ fn build_validity(not_before: SystemTime, not_after: SystemTime) -> Result<Valid
     })
 }
 
-fn leaf_validity_clamped_to_ca(ca: &CaIssuerMaterial, validity_days: u32) -> Result<Validity> {
+fn leaf_validity_clamped_to_ca(ca_cert: &Certificate, validity_days: u32) -> Result<Validity> {
     let now = SystemTime::now();
-    let ca_not_before = ca.cert.tbs_certificate.validity.not_before.to_system_time();
-    let ca_not_after = ca.cert.tbs_certificate.validity.not_after.to_system_time();
+    let ca_not_before = ca_cert.tbs_certificate.validity.not_before.to_system_time();
+    let ca_not_after = ca_cert.tbs_certificate.validity.not_after.to_system_time();
     if ca_not_after <= now {
         bail!(
             "CA certificate is expired (not_after={})",
-            ca.cert.tbs_certificate.validity.not_after
+            ca_cert.tbs_certificate.validity.not_after
         );
     }
     let desired_not_before = now
@@ -982,22 +1258,26 @@ fn leaf_validity_clamped_to_ca(ca: &CaIssuerMaterial, validity_days: u32) -> Res
 
 fn sign_tbs_certificate(
     tbs: TbsCertificate,
-    signing_key: &SigningKey<Sha256>,
+    issuer_key: &TestPkiPrivateKey,
 ) -> Result<Certificate> {
+    let signature_algorithm = issuer_key.certificate_signature_algorithm();
+    if tbs.signature != signature_algorithm {
+        bail!("TBSCertificate signature algorithm does not match the issuer key");
+    }
     let tbs_der = tbs.to_der().context("encode TBSCertificate DER")?;
-    let sig = signing_key.sign(&tbs_der);
-    let signature = BitString::from_bytes(&sig.to_bytes())
+    let sig = issuer_key.sign(&tbs_der).context("sign TBSCertificate")?;
+    let signature = BitString::from_bytes(&sig)
         .map_err(|e| anyhow!("encode X.509 signature BIT STRING: {e}"))?;
     Ok(Certificate {
         tbs_certificate: tbs,
-        signature_algorithm: sha256_with_rsa_alg_id(),
+        signature_algorithm,
         signature,
     })
 }
 
 fn finalize_generated_material(
     cert: Certificate,
-    private_key: &RsaPrivateKey,
+    private_key: &TestPkiPrivateKey,
     chain_certs_der: Vec<Vec<u8>>,
     eku_oids: Vec<String>,
     dns_names: Vec<String>,
@@ -1013,9 +1293,8 @@ fn finalize_generated_material(
         .to_der()
         .context("encode generated X.509 certificate DER")?;
     let private_key_pem = private_key
-        .to_pkcs8_pem(LineEnding::LF)
-        .context("encode generated private key PKCS#8 PEM")?
-        .to_string();
+        .to_pkcs8_pem()
+        .context("encode generated private key PKCS#8 PEM")?;
     let summary = GeneratedCertSummary {
         subject: format_windows_dn(&cert.tbs_certificate.subject),
         issuer: format_windows_dn(&cert.tbs_certificate.issuer),
@@ -1206,5 +1485,167 @@ mod tests {
             )
             .expect("verify picky chain to generated root");
         }
+    }
+
+    #[test]
+    fn ml_dsa_root_codesign_pfx_roundtrip_and_chain_verify() {
+        let now = UtcDate::now();
+        for set in MlDsaParameterSet::ALL {
+            let algorithm = TestPkiKeyAlgorithm::MlDsa(set);
+            assert_eq!(
+                algorithm.name().parse::<TestPkiKeyAlgorithm>().unwrap(),
+                algorithm
+            );
+            let root = generate_root_ca_with_key_algorithm(
+                &RootCaSpec {
+                    subject: format!("CN=psign {set} Test Root CA, C=CA"),
+                    validity_days: 3650,
+                    key_bits: 0,
+                },
+                algorithm,
+            )
+            .expect("generate ML-DSA root CA");
+            assert_eq!(
+                psign_core::ml_dsa::MlDsaParameterSet::from_oid(&root.cert.signature_algorithm.oid),
+                Some(set)
+            );
+            assert!(root.cert.signature_algorithm.parameters.is_none());
+            assert!(root.private_key_pem.contains("BEGIN PRIVATE KEY"));
+
+            let root_pfx = encode_pfx_der(&root, "RootPass123!").expect("encode ML-DSA root PFX");
+            // RSA-only loader rejects ML-DSA CAs with a pointer to the generic loader.
+            let err = load_ca_issuer_from_pfx(&root_pfx, "RootPass123!").unwrap_err();
+            assert!(
+                format!("{err:#}").contains("load_test_ca_issuer_from_pfx"),
+                "{err:#}"
+            );
+            assert!(load_test_ca_issuer_from_pfx(&root_pfx, "wrong").is_err());
+            let ca = load_test_ca_issuer_from_pfx(&root_pfx, "RootPass123!")
+                .expect("load ML-DSA CA PFX");
+            assert_eq!(ca.private_key.algorithm(), algorithm);
+            let ca_from_pem = load_test_ca_issuer_from_cert_and_key(
+                &root.cert_der,
+                root.private_key_pem.as_bytes(),
+                Vec::new(),
+            )
+            .expect("load ML-DSA CA from cert + key");
+            assert_eq!(ca_from_pem.cert_der, root.cert_der);
+
+            let leaf = issue_code_signing_cert_with_key_algorithm(
+                &ca,
+                &CodeSigningCertSpec {
+                    subject: format!("CN=psign {set} Code Signing, C=CA"),
+                    validity_days: 365,
+                    key_bits: 0,
+                    extra_eku_oids: Vec::new(),
+                },
+                algorithm,
+            )
+            .expect("issue ML-DSA code signing cert");
+            assert_eq!(leaf.chain_certs_der, vec![root.cert_der.clone()]);
+            let leaf_pfx = encode_pfx_der(&leaf, "SignPass123!").expect("encode leaf PFX");
+            let extracted = parse_pfx_identity(&leaf_pfx, "SignPass123!").expect("parse leaf PFX");
+            assert_eq!(extracted.signer_cert_der, leaf.cert_der);
+            assert_eq!(extracted.chain_certs_der, vec![root.cert_der.clone()]);
+            let key = MlDsaPrivateKey::from_pem_or_der(extracted.private_key_pem.as_bytes())
+                .expect("parse extracted key")
+                .expect("extracted key is ML-DSA");
+            assert!(key.matches_certificate(&leaf.cert));
+
+            let root_picky = PickyCert::from_der(&root.cert_der).expect("picky ML-DSA root");
+            let leaf_picky = PickyCert::from_der(&leaf.cert_der).expect("picky ML-DSA leaf");
+            let mut anchors = AnchorStore::empty();
+            anchors
+                .merge_cert_thumbprints(std::slice::from_ref(&root_picky))
+                .expect("merge anchor");
+            verify_certificate_chain_to_anchors(
+                &leaf_picky,
+                Vec::new(),
+                &anchors,
+                std::slice::from_ref(&root_picky),
+                &OnlineTrustOptions::default(),
+                &now,
+                false,
+            )
+            .expect("verify ML-DSA chain to generated root");
+        }
+    }
+
+    #[test]
+    fn self_issued_ml_dsa_anchor_checks_validity_and_self_signature() {
+        let root = generate_root_ca_with_key_algorithm(
+            &RootCaSpec {
+                subject: "CN=psign self-issued ML-DSA anchor".into(),
+                validity_days: 1,
+                key_bits: 0,
+            },
+            TestPkiKeyAlgorithm::MlDsa(MlDsaParameterSet::MlDsa44),
+        )
+        .expect("generate ML-DSA root");
+        let cert = PickyCert::from_der(&root.cert_der).expect("picky root");
+        let now = UtcDate::now();
+        psign_core::chain::verify_self_issued_anchor_at(&cert, &now).expect("valid anchor");
+        psign_core::chain::verify_cert_chain_at(&cert, &[], &now).expect("valid anchor chain");
+
+        // Expired (notAfter is now + 1 day) and not yet valid (notBefore is now - 1 day).
+        let later = UtcDate::ymd(2200, 1, 1).unwrap();
+        let earlier = UtcDate::ymd(2000, 1, 1).unwrap();
+        for instant in [&later, &earlier] {
+            let err = psign_core::chain::verify_self_issued_anchor_at(&cert, instant).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("expired")
+                    || format!("{err:#}").contains("not yet valid"),
+                "{err:#}"
+            );
+            assert!(psign_core::chain::verify_cert_chain_at(&cert, &[], instant).is_err());
+        }
+
+        // A corrupted self-signature is rejected even though the certificate is its own anchor.
+        let mut tampered = root.cert_der.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0x01;
+        let tampered = PickyCert::from_der(&tampered).expect("picky tampered root");
+        let err = psign_core::chain::verify_self_issued_anchor_at(&tampered, &now).unwrap_err();
+        assert!(format!("{err:#}").contains("signature"), "{err:#}");
+        assert!(psign_core::chain::verify_cert_chain_at(&tampered, &[], &now).is_err());
+    }
+
+    #[test]
+    fn rsa_ca_can_issue_ml_dsa_code_signing_leaf() {
+        let root = generate_root_ca(&RootCaSpec {
+            subject: "CN=psign RSA Root, C=CA".into(),
+            validity_days: 30,
+            key_bits: 2048,
+        })
+        .expect("generate RSA root");
+        let ca = load_test_ca_issuer_from_cert_and_key(
+            &root.cert_der,
+            root.private_key_pem.as_bytes(),
+            Vec::new(),
+        )
+        .expect("load RSA CA");
+        let leaf = issue_code_signing_cert_with_key_algorithm(
+            &ca,
+            &CodeSigningCertSpec {
+                subject: "CN=psign mixed leaf".into(),
+                validity_days: 30,
+                key_bits: 0,
+                extra_eku_oids: Vec::new(),
+            },
+            TestPkiKeyAlgorithm::MlDsa(MlDsaParameterSet::MlDsa65),
+        )
+        .expect("issue ML-DSA leaf from RSA CA");
+        assert_eq!(
+            leaf.cert.signature_algorithm.oid,
+            OID_SHA256_WITH_RSA_ENCRYPTION
+        );
+        assert_eq!(
+            psign_core::ml_dsa::certificate_parameter_set(&leaf.cert),
+            Some(MlDsaParameterSet::MlDsa65)
+        );
+        let root_picky = PickyCert::from_der(&root.cert_der).expect("picky root");
+        let leaf_picky = PickyCert::from_der(&leaf.cert_der).expect("picky leaf");
+        psign_core::chain::verify_cert_chain_at(&leaf_picky, &[&root_picky], &UtcDate::now())
+            .expect("verify RSA-signed ML-DSA leaf");
     }
 }

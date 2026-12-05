@@ -235,13 +235,13 @@ public class BugFixRegressionTests
     {
         using var pfx = Signing.PfxIdentity.Default();
         byte[] origDigest = SHA256.HashData("original"u8);
-        var origIndirect = SpcIndirectDataContent.ForCab(AuthenticodeHashKind.Sha256, origDigest);
+        var origIndirect = SpcIndirectDataContent.ForCab(AuthenticodeHashKind.Sha256, origDigest, 1234);
         byte[] pkcs7 = Devolutions.Psign.Signing.Cms.Pkcs7Builder.CreateAuthenticode(origIndirect, AuthenticodeHashKind.Sha256, pfx.Signer, [], pfx.Key);
 
         // Tamper eContent to claim a different subject digest while keeping signedAttrs + RSA signature untouched
         var sd = CmsSignedData.Parse(pkcs7);
         byte[] tamperedDigest = SHA256.HashData("tampered"u8);
-        sd.EncapContent = SpcIndirectDataContent.ForCab(AuthenticodeHashKind.Sha256, tamperedDigest).Encode();
+        sd.EncapContent = SpcIndirectDataContent.ForCab(AuthenticodeHashKind.Sha256, tamperedDigest, 1234).Encode();
 
         Assert.Throws<PsignException>(() =>
             Devolutions.Psign.Verification.CmsTrustHelpers.VerifyAuthenticodeIndirectDigestAndRsaSha256(sd, 0, tamperedDigest));

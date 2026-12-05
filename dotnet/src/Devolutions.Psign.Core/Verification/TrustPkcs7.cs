@@ -42,16 +42,17 @@ public static class TrustPkcs7
             log.WriteLine($"trust-verify:   root subject: {PickyCert.SubjectDisplay(root)} (thumb SHA-1 {Hex.Lower(rootThumb)})");
         }
 
-        if (PickyCert.IsSelfIssued(leaf) && Anchors.CertSha1Thumbprint(leaf).AsSpan().SequenceEqual(rootThumb))
-        {
-            return;
-        }
-
         try
         {
-            PickyCert.VerifyExact(leaf, chain, verificationInstant);
+            if (PickyCert.IsSelfIssued(leaf) && Anchors.CertSha1Thumbprint(leaf).AsSpan().SequenceEqual(rootThumb))
+            {
+                TrustChain.VerifySelfIssuedAnchorAt(leaf, verificationInstant);
+                return;
+            }
+
+            TrustChain.VerifyCertChainAt(leaf, chain, verificationInstant);
         }
-        catch (PickyException e)
+        catch (PsignException e)
         {
             throw new PsignException($"certificate chain verification (PKCS#7 {pkcs7Index}): {e.Message}");
         }
@@ -67,7 +68,7 @@ public static class TrustPkcs7
         }
     }
 
-    private static VerifiedPkcs7Chain VerifyCmsRsaSha256Fallback(
+    private static VerifiedPkcs7Chain VerifyCmsFallback(
         byte[] slice,
         int pkcs7Index,
         Pkcs7DigestBinding binding,
@@ -94,22 +95,22 @@ public static class TrustPkcs7
         {
             try
             {
-                CmsTrustHelpers.VerifyAuthenticodeIndirectDigestAndRsaSha256(sd, 0, digest);
+                CmsTrustHelpers.VerifyAuthenticodeIndirectDigestAndSignature(sd, 0, digest);
             }
             catch (PsignException e)
             {
-                throw new PsignException($"CMS RSA/SHA-256 Authenticode fallback (PKCS#7 {pkcs7Index}): {e.Message}");
+                throw new PsignException($"CMS Authenticode fallback (PKCS#7 {pkcs7Index}): {e.Message}");
             }
         }
         else
         {
             try
             {
-                CmsTrustHelpers.VerifyPkcs9MessageDigestAndRsaSha256(sd, 0, digest);
+                CmsTrustHelpers.VerifyPkcs9MessageDigestAndSignature(sd, 0, digest);
             }
             catch (PsignException e)
             {
-                throw new PsignException($"CMS RSA/SHA-256 detached fallback (PKCS#7 {pkcs7Index}): {e.Message}");
+                throw new PsignException($"CMS detached fallback (PKCS#7 {pkcs7Index}): {e.Message}");
             }
         }
 
@@ -160,10 +161,11 @@ public static class TrustPkcs7
         TextWriter? log = null)
     {
         var slice = Pkcs7Wire.NormalizeForAuthenticode(pkcs7Der);
-        var picky = PickyAuthenticode.TryParse(slice);
+        // picky parses ML-DSA certificates but cannot verify ML-DSA signatures; use the CMS path.
+        var picky = CmsTrustHelpers.Pkcs7DerHasMlDsaSigner(slice) ? null : PickyAuthenticode.TryParse(slice);
         if (picky is null)
         {
-            return VerifyCmsRsaSha256Fallback(slice, pkcs7Index, Pkcs7DigestBinding.AuthenticodeIndirect, subjectDigest, anchors, anchorCerts, policy, online, verificationInstant, verboseChain, log);
+            return VerifyCmsFallback(slice, pkcs7Index, Pkcs7DigestBinding.AuthenticodeIndirect, subjectDigest, anchors, anchorCerts, policy, online, verificationInstant, verboseChain, log);
         }
 
         try
@@ -229,7 +231,7 @@ public static class TrustPkcs7
         TextWriter? log = null)
     {
         var slice = Pkcs7Wire.NormalizeForAuthenticode(pkcs7Der);
-        return VerifyCmsRsaSha256Fallback(slice, pkcs7Index, Pkcs7DigestBinding.Pkcs9MessageDigest, contentDigest, anchors, anchorCerts, policy, online, verificationInstant, verboseChain, log);
+        return VerifyCmsFallback(slice, pkcs7Index, Pkcs7DigestBinding.Pkcs9MessageDigest, contentDigest, anchors, anchorCerts, policy, online, verificationInstant, verboseChain, log);
     }
 
     /// <summary>Verify CMS / PKCS#7 where PKCS#9 <c>messageDigest</c> binds the signature to an external content digest.</summary>

@@ -277,19 +277,119 @@ pub fn prepare_unsigned_cab_for_authenticode_signature(
     Ok(out)
 }
 
-/// Prepare an unsigned CAB and append a PKCS#7 Authenticode signature blob.
-pub fn cab_append_authenticode_pkcs7_signature(data: &[u8], pkcs7: &[u8]) -> Result<Vec<u8>> {
-    let mut out = prepare_unsigned_cab_for_authenticode_signature(data, pkcs7.len())?;
-    out.extend_from_slice(pkcs7);
+/// Remove an embedded Authenticode signature and its 20-byte reserve header from a CAB, giving the
+/// unsigned layout (header offsets shifted back by 24 bytes). An unsigned CAB is returned as-is.
+///
+/// Only the Authenticode reserve shape (`cbCFHeader = 20`, no per-folder or per-data reserve) is
+/// accepted; other reserve layouts are rejected rather than rewritten.
+pub fn cab_strip_authenticode_signature(data: &[u8]) -> Result<Vec<u8>> {
+    let ctx = parse_cab_context(data)?;
+    if ctx.flags & FLAG_RESERVE_PRESENT == 0 {
+        return Ok(data.to_vec());
+    }
+    if data.get(38..40) != Some(&[0, 0][..]) {
+        return Err(anyhow!(
+            "CAB has per-folder or per-data reserve bytes; replacing its signature is not supported"
+        ));
+    }
+    let body_end = if ctx.sigpos != 0 {
+        usize::try_from(ctx.sigpos).map_err(|_| anyhow!("sigpos"))?
+    } else {
+        data.len()
+    };
+    let cb_cabinet = read_u32_le(data, 8)? as usize;
+    if ctx.sigpos != 0 && cb_cabinet != body_end {
+        return Err(anyhow!(
+            "signed CAB cbCabinet {cb_cabinet} does not match signature offset {body_end}"
+        ));
+    }
+    if body_end < 60 {
+        return Err(anyhow!("signed CAB is shorter than its reserve header"));
+    }
+    let mut out = Vec::with_capacity(body_end - 24);
+    out.extend_from_slice(&data[..36]);
+    out.extend_from_slice(&data[60..body_end]);
+    let unsigned_len = u32::try_from(out.len()).map_err(|_| anyhow!("CAB file too large"))?;
+    let flags = ctx.flags & !FLAG_RESERVE_PRESENT;
+    write_u32_le(&mut out, 8, unsigned_len)?;
+    let coff_files = read_u32_le(&out, 16)?
+        .checked_sub(24)
+        .ok_or_else(|| anyhow!("signed CAB coffFiles precedes its reserve header"))?;
+    write_u32_le(&mut out, 16, coff_files)?;
+    write_u16_le(&mut out, 30, flags)?;
+    let folder_count = read_u16_le(&out, 26)? as usize;
+    let folder_table = cffolder_table_offset(&out, flags)?;
+    for folder_index in 0..folder_count {
+        let entry = folder_table + folder_index * 8;
+        let coff_cab_start = read_u32_le(&out, entry)?
+            .checked_sub(24)
+            .ok_or_else(|| anyhow!("signed CAB CFFOLDER offset precedes its reserve header"))?;
+        write_u32_le(&mut out, entry, coff_cab_start)?;
+    }
     Ok(out)
 }
 
+/// Length of the CAB signature area for a PKCS#7 blob: Windows CAB SIP signing zero-pads the
+/// PKCS#7 to an 8-byte boundary and records the padded size in the reserve header.
+pub fn cab_signature_area_len(pkcs7_len: usize) -> usize {
+    pkcs7_len.div_ceil(8) * 8
+}
+
+/// Strip any existing signature, add the Authenticode reserve header, and append a PKCS#7
+/// Authenticode signature blob (zero-padded like Windows CAB SIP signing).
+pub fn cab_append_authenticode_pkcs7_signature(data: &[u8], pkcs7: &[u8]) -> Result<Vec<u8>> {
+    let unsigned = cab_strip_authenticode_signature(data)?;
+    let area = cab_signature_area_len(pkcs7.len());
+    let mut out = prepare_unsigned_cab_for_authenticode_signature(&unsigned, area)?;
+    out.extend_from_slice(pkcs7);
+    out.resize(out.len() + (area - pkcs7.len()), 0);
+    Ok(out)
+}
+
+/// Signature offset (`sigpos`, also the signed `cbCabinet`) the CAB will have once signed.
+pub fn cab_signature_offset_for_signing(cab: &[u8]) -> Result<u32> {
+    let unsigned = cab_strip_authenticode_signature(cab)?;
+    let len = u32::try_from(unsigned.len()).map_err(|_| anyhow!("CAB file too large"))?;
+    checked_u32_add(len, 24, "signed CAB header")
+}
+
+/// Check the signature-offset digest a Windows-style CAB `SpcLink` carries against the CAB's
+/// actual `sigpos`. Signatures without that serialized object (legacy `SpcLink`) pass.
+pub fn verify_cab_signature_offset_digest(
+    pkcs7_der: &[u8],
+    sigpos: u32,
+    kind: PeAuthenticodeHashKind,
+) -> Result<()> {
+    let sd = crate::pkcs7::parse_pkcs7_signed_data_der(pkcs7_der)?;
+    let indirect = sd
+        .encap_content_info
+        .econtent
+        .as_ref()
+        .ok_or_else(|| anyhow!("CAB SignedData missing encapsulated content"))?
+        .decode_as::<crate::pkcs7::SpcIndirectDataContent>()
+        .map_err(|e| anyhow!("CAB SpcIndirectDataContent: {e}"))?;
+    let Some(embedded) = crate::pkcs7::cab_spc_link_signature_offset_digest(&indirect)? else {
+        return Ok(());
+    };
+    let mut hasher = RunningHasher::new(kind);
+    hasher.update(&sigpos.to_le_bytes());
+    if hasher.finalize() != embedded {
+        return Err(anyhow!(
+            "CAB SpcLink signature-offset digest does not match the signature offset {sigpos} (Windows reports a hash mismatch)"
+        ));
+    }
+    Ok(())
+}
+
 /// Compute the CAB Authenticode digest over the post-reserve, pre-signature byte layout.
+///
+/// An existing signature is ignored (the digest is that of the re-signed layout).
 pub fn cab_authenticode_digest_for_signing(
-    unsigned_cab: &[u8],
+    cab: &[u8],
     kind: PeAuthenticodeHashKind,
 ) -> Result<Vec<u8>> {
-    let prepared = prepare_unsigned_cab_for_authenticode_signature(unsigned_cab, 0)?;
+    let unsigned_cab = cab_strip_authenticode_signature(cab)?;
+    let prepared = prepare_unsigned_cab_for_authenticode_signature(&unsigned_cab, 0)?;
     let sigpos = u32::try_from(prepared.len()).map_err(|_| anyhow!("CAB file too large"))?;
     let flags = read_u16_le(&prepared, 30)?;
     let ctx = CabCtx {
@@ -432,12 +532,59 @@ pub fn verify_cab_digest_consistency(path: &Path) -> Result<()> {
             "CAB Authenticode digest mismatch (Rust SIP vs PKCS#7 indirect digest)"
         ));
     }
-    Ok(())
+    verify_cab_signature_offset_digest(pkcs7, ctx.sigpos, kind)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn unsigned_sample_cab() -> Vec<u8> {
+        std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/generated-unsigned/cab/sample.cab"
+        ))
+        .expect("read unsigned sample.cab")
+    }
+
+    #[test]
+    fn signature_area_is_padded_to_eight_bytes() {
+        assert_eq!(cab_signature_area_len(0), 0);
+        assert_eq!(cab_signature_area_len(1), 8);
+        assert_eq!(cab_signature_area_len(8), 8);
+        assert_eq!(cab_signature_area_len(13), 16);
+    }
+
+    #[test]
+    fn append_strips_previous_signature_and_pads_pkcs7() {
+        let unsigned = unsigned_sample_cab();
+        let offset = cab_signature_offset_for_signing(&unsigned).expect("offset");
+        assert_eq!(offset as usize, unsigned.len() + 24);
+
+        let once = cab_append_authenticode_pkcs7_signature(&unsigned, &[0xAB; 13]).expect("sign");
+        let ctx = parse_cab_context(&once).expect("parse signed");
+        assert_eq!(ctx.sigpos, offset);
+        assert_eq!(ctx.siglen, 16);
+        assert_eq!(once.len(), offset as usize + 16);
+        assert_eq!(&once[offset as usize..offset as usize + 13], &[0xAB; 13]);
+        assert_eq!(&once[offset as usize + 13..], &[0; 3]);
+        assert_eq!(cab_strip_authenticode_signature(&once).unwrap(), unsigned);
+        assert_eq!(cab_signature_offset_for_signing(&once).unwrap(), offset);
+
+        let twice = cab_append_authenticode_pkcs7_signature(&once, &[0xCD; 21]).expect("re-sign");
+        let ctx = parse_cab_context(&twice).expect("parse re-signed");
+        assert_eq!((ctx.sigpos, ctx.siglen), (offset, 24));
+        assert_eq!(cab_strip_authenticode_signature(&twice).unwrap(), unsigned);
+        for kind in [
+            PeAuthenticodeHashKind::Sha256,
+            PeAuthenticodeHashKind::Sha384,
+        ] {
+            assert_eq!(
+                cab_authenticode_digest_for_signing(&twice, kind).unwrap(),
+                cab_authenticode_digest_for_signing(&unsigned, kind).unwrap()
+            );
+        }
+    }
 
     #[test]
     fn rejects_non_mscf() {

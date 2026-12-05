@@ -3,7 +3,10 @@ using Devolutions.Psign.Core;
 using Devolutions.Psign.Core.Asn1;
 using Devolutions.Psign.Core.Authenticode;
 using Devolutions.Psign.Core.Cms;
+using Devolutions.Psign.Core.Crypto;
 using Devolutions.Psign.Core.X509;
+using Devolutions.Psign.Signing.Keys;
+using Devolutions.Psign.Signing.Providers;
 
 namespace Devolutions.Psign.Signing.Cms;
 
@@ -72,6 +75,59 @@ public sealed class PrecomputedDigestSigner : IDigestSigner
     private readonly byte[] _signature;
 
     public PrecomputedDigestSigner(byte[] signature) => _signature = signature;
+
+    public byte[] SignDigest(byte[] digest, AuthenticodeHashKind hash) => _signature;
+}
+
+/// <summary>
+/// A signer that signs the DER signed attributes themselves rather than a digest of them, and names its own
+/// <c>SignerInfo.signatureAlgorithm</c> (pure ML-DSA, RFC 9882). <see cref="Pkcs7Builder"/> detects this interface and
+/// calls <see cref="SignMessage"/> instead of <see cref="IDigestSigner.SignDigest"/>.
+/// </summary>
+public interface IMessageSigner : IDigestSigner
+{
+    /// <summary><c>SignerInfo.signatureAlgorithm</c> written for signatures from this signer.</summary>
+    AlgorithmIdentifier SignatureAlgorithm { get; }
+
+    /// <summary>Sign <paramref name="message"/> (the DER <c>SignedAttributes</c> <c>SET OF Attribute</c> octets).</summary>
+    byte[] SignMessage(byte[] message);
+}
+
+/// <summary>
+/// Local pure ML-DSA signer (FIPS 204 deterministic variant, empty context; Rust <c>LocalSigningKey::MlDsa</c>). The
+/// signature covers the DER signed attributes and <c>SignerInfo.signatureAlgorithm</c> is <c>id-ml-dsa-*</c> with absent
+/// parameters.
+/// </summary>
+public sealed class MlDsaMessageSigner : IMessageSigner
+{
+    public MlDsaMessageSigner(MlDsaPrivateKey key) => Key = key;
+
+    /// <summary>The ML-DSA private key.</summary>
+    public MlDsaPrivateKey Key { get; }
+
+    public AlgorithmIdentifier SignatureAlgorithm => Key.SignatureAlgorithm;
+
+    public byte[] SignMessage(byte[] message) => Key.Sign(message);
+
+    /// <summary>ML-DSA (pure mode) cannot sign a precomputed digest.</summary>
+    public byte[] SignDigest(byte[] digest, AuthenticodeHashKind hash) =>
+        throw new PsignException($"{MlDsaX509.Name(Key.ParameterSet)} keys sign the full message (pure ML-DSA); they cannot sign a precomputed digest");
+}
+
+/// <summary>Message signer that returns a precomputed signature with its <c>SignerInfo.signatureAlgorithm</c>.</summary>
+public sealed class PrecomputedMessageSigner : IMessageSigner
+{
+    private readonly byte[] _signature;
+
+    public PrecomputedMessageSigner(byte[] signature, AlgorithmIdentifier signatureAlgorithm)
+    {
+        _signature = signature;
+        SignatureAlgorithm = signatureAlgorithm;
+    }
+
+    public AlgorithmIdentifier SignatureAlgorithm { get; }
+
+    public byte[] SignMessage(byte[] message) => _signature;
 
     public byte[] SignDigest(byte[] digest, AuthenticodeHashKind hash) => _signature;
 }
@@ -207,6 +263,36 @@ public static class Pkcs7Builder
     public static byte[] SignedAttributesDigest(IEnumerable<CmsAttribute> attributes, AuthenticodeHashKind kind) =>
         kind.Hash(SignedAttributesDer(attributes));
 
+    /// <summary>
+    /// The message signer behind <paramref name="signer"/> (itself, or the local key of a
+    /// <see cref="LocalKeySigningProvider"/>), or <c>null</c> for digest signers.
+    /// </summary>
+    public static IMessageSigner? MessageSignerOf(IDigestSigner signer) => signer switch
+    {
+        IMessageSigner m => m,
+        LocalKeySigningProvider p => p.Identity.Signer as IMessageSigner,
+        _ => null,
+    };
+
+    /// <summary>
+    /// Sign DER signed attributes: message signers (ML-DSA) sign the octets and supply their algorithm; digest signers sign
+    /// the <paramref name="kind"/> hash and use <paramref name="digestSignatureAlgorithm"/>.
+    /// </summary>
+    private static (byte[] Signature, AlgorithmIdentifier SignatureAlgorithm) SignAttributes(
+        IDigestSigner signer,
+        List<CmsAttribute> attrs,
+        AuthenticodeHashKind kind,
+        AlgorithmIdentifier digestSignatureAlgorithm)
+    {
+        var der = SignedAttributesDer(attrs);
+        if (MessageSignerOf(signer) is { } messageSigner)
+        {
+            return (messageSigner.SignMessage(der), messageSigner.SignatureAlgorithm);
+        }
+
+        return (signer.SignDigest(kind.Hash(der), kind), digestSignatureAlgorithm);
+    }
+
     /// <summary>Replace the PKCS#9 <c>messageDigest</c> value.</summary>
     public static List<CmsAttribute> ReplaceMessageDigest(IEnumerable<CmsAttribute> attributes, byte[] newDigest)
     {
@@ -240,6 +326,14 @@ public static class Pkcs7Builder
         SignedAttributesDigest(AuthenticodeSignedAttributes(indirect, kind), kind);
 
     /// <summary>
+    /// DER <c>SignedAttributes</c> an Authenticode signer signs for <paramref name="indirect"/> (Rust
+    /// <c>authenticode_signed_attrs_der</c>): RSA signers sign a digest of these octets, pure ML-DSA signers (RFC 9882) the
+    /// octets themselves.
+    /// </summary>
+    public static byte[] AuthenticodeSignedAttributesDer(SpcIndirectDataContent indirect, AuthenticodeHashKind kind) =>
+        SignedAttributesDer(AuthenticodeSignedAttributes(indirect, kind));
+
+    /// <summary>
     /// Create Authenticode PKCS#7 <c>ContentInfo(SignedData)</c> DER. <paramref name="signer"/> receives the digest of the
     /// DER signed attributes.
     /// </summary>
@@ -252,13 +346,13 @@ public static class Pkcs7Builder
     {
         RequireSigningDigest(kind);
         var attrs = AuthenticodeSignedAttributes(indirect, kind);
-        var signature = signer.SignDigest(SignedAttributesDigest(attrs, kind), kind);
+        var (signature, signatureAlgorithm) = SignAttributes(signer, attrs, kind, AuthenticodeRsaSignatureAlgorithm());
         var signerInfo = new CmsSignerInfo(
             1,
             CmsSignerInfo.IssuerAndSerialSid(signerCert),
             AuthenticodeDigestAlgorithm(kind),
             attrs,
-            AuthenticodeRsaSignatureAlgorithm(),
+            signatureAlgorithm,
             signature,
             null);
         return Assemble(Oids.SpcIndirectData, indirect.Encode(), AuthenticodeDigestAlgorithm(kind), signerCert, chainCerts, signerInfo, attached: true);
@@ -280,6 +374,20 @@ public static class Pkcs7Builder
         IEnumerable<CertificateInfo> chainCerts,
         byte[] encryptedDigest) =>
         CreateAuthenticode(indirect, kind, signerCert, chainCerts, new PrecomputedDigestSigner(encryptedDigest));
+
+    /// <summary>
+    /// Create Authenticode PKCS#7 DER from an externally produced signature over
+    /// <see cref="AuthenticodeSignedAttributesDer"/> and the matching <c>SignerInfo.signatureAlgorithm</c> (for example
+    /// <see cref="MlDsaX509.AlgorithmIdentifier"/>; Rust <c>create_authenticode_pkcs7_der_with_signature</c>).
+    /// </summary>
+    public static byte[] CreateAuthenticodeWithSignature(
+        SpcIndirectDataContent indirect,
+        AuthenticodeHashKind kind,
+        CertificateInfo signerCert,
+        IEnumerable<CertificateInfo> chainCerts,
+        byte[] signature,
+        AlgorithmIdentifier signatureAlgorithm) =>
+        CreateAuthenticode(indirect, kind, signerCert, chainCerts, new PrecomputedMessageSigner(signature, signatureAlgorithm));
 
     // ---------------------------------------------------------------- generic CMS
 
@@ -308,13 +416,13 @@ public static class Pkcs7Builder
     {
         RequireSigningDigest(kind);
         var attrs = signedAttributes ?? SignedAttributes(econtentType, econtentDer, kind, Pkcs7SignedAttributeProfile.Basic, null);
-        var signature = signer.SignDigest(SignedAttributesDigest(attrs, kind), kind);
+        var (signature, signatureAlgorithm) = SignAttributes(signer, attrs, kind, RsaDigestSignatureAlgorithm(kind));
         var signerInfo = new CmsSignerInfo(
             1,
             CmsSignerInfo.IssuerAndSerialSid(signerCert),
             DigestAlgorithm(kind),
             attrs,
-            RsaDigestSignatureAlgorithm(kind),
+            signatureAlgorithm,
             signature,
             null);
         return Assemble(econtentType, econtentDer, DigestAlgorithm(kind), signerCert, chainCerts, signerInfo, contentMode == Pkcs7ContentMode.Attached);

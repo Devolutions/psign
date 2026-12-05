@@ -16,6 +16,7 @@ cms = { version = "0.2.3", features = ["builder"] }
 der = { version = "0.7", features = ["derive"] }
 digest = "0.10"
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc"] }
 object = { version = "0.37", default-features = false, features = ["pe", "read_core", "unaligned", "std"] }
 picky = { version = "7.0.0-rc.23", features = ["pkcs7", "time_conversion"] }
 picky-asn1-x509 = "0.15.4"

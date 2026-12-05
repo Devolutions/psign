@@ -111,8 +111,9 @@ public class CabDigestTests
         var ctx = CabDigest.ParseContext(withBlob);
         Assert.Equal(CabDigest.SignedHeaderExtra, ctx.HeaderSize);
         Assert.Equal((uint)prepared.Length, ctx.SigPos);
-        Assert.Equal(100u, ctx.SigLen);
-        Assert.Equal(fakePkcs7, CabDigest.SignaturePkcs7Der(withBlob));
+        // The signature area is zero-padded to an 8-byte boundary, and siglen covers the padding.
+        Assert.Equal(104u, ctx.SigLen);
+        Assert.Equal([.. fakePkcs7, 0, 0, 0, 0], CabDigest.SignaturePkcs7Der(withBlob));
         Assert.Equal(
             CabDigest.AuthenticodeDigestForSigning(unsigned, AuthenticodeHashKind.Sha256),
             CabDigest.ComputeAuthenticodeDigest(withBlob, ctx, AuthenticodeHashKind.Sha256));

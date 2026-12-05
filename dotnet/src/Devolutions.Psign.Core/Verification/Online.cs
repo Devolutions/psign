@@ -5,13 +5,15 @@ using System.Security.Cryptography;
 using System.Text;
 using Devolutions.Psign.Core;
 using Devolutions.Psign.Core.Asn1;
+using Devolutions.Psign.Core.Cms;
+using Devolutions.Psign.Core.Crypto;
 using Devolutions.Psign.Core.X509;
 
 namespace Devolutions.Psign.Verification;
 
 /// <summary>
 /// Explicit online certificate retrieval for portable trust verification (Rust <c>online.rs</c>): AIA caIssuers,
-/// OCSP (RSA PKCS#1 v1.5 responses) and CRL checks over plain <c>http://</c>.
+/// OCSP (RSA PKCS#1 v1.5 or pure ML-DSA responses) and CRL checks over plain <c>http://</c>.
 /// </summary>
 public static class OnlineTrust
 {
@@ -32,6 +34,35 @@ public static class OnlineTrust
         Sha512,
     }
 
+    /// <summary>
+    /// Signature algorithm accepted for CRL and OCSP response signatures (Rust <c>OnlineSignatureAlgorithm</c>):
+    /// <c>sha{256,384,512}WithRSAEncryption</c> (<see cref="Rsa"/>) or pure ML-DSA (<see cref="MlDsa"/>, RFC 9881).
+    /// </summary>
+    internal readonly record struct OnlineSignatureAlgorithm(RsaPkcs1v15Hash? Rsa, MlDsaParameterSet? MlDsa)
+    {
+        public static OnlineSignatureAlgorithm RsaPkcs1v15(RsaPkcs1v15Hash hash) => new(hash, null);
+
+        public static OnlineSignatureAlgorithm MlDsaSet(MlDsaParameterSet set) => new(null, set);
+    }
+
+    /// <summary><c>OnlineSignatureAlgorithm::from_algorithm_identifier_tlv</c>.</summary>
+    internal static OnlineSignatureAlgorithm? SignatureAlgorithmFromAlgorithmIdentifierTlv(byte[] tlv)
+    {
+        if (RsaHashFromAlgorithmIdentifierTlv(tlv) is { } hash)
+        {
+            return OnlineSignatureAlgorithm.RsaPkcs1v15(hash);
+        }
+
+        try
+        {
+            return MlDsaX509.AlgorithmParameterSet(AlgorithmIdentifier.Parse(tlv)) is { } set ? OnlineSignatureAlgorithm.MlDsaSet(set) : null;
+        }
+        catch (PsignException)
+        {
+            return null;
+        }
+    }
+
     internal enum OcspCheckOutcome
     {
         NotConfigured,
@@ -42,9 +73,9 @@ public static class OnlineTrust
 
     internal sealed record ParsedOcspSingleResponse(byte[] CertIdTlv, OcspCheckOutcome Status, DateTimeOffset ThisUpdate, DateTimeOffset NextUpdate);
 
-    internal sealed record ParsedOcspResponse(byte[] TbsResponseDataTlv, RsaPkcs1v15Hash SignatureHash, byte[] Signature, List<ParsedOcspSingleResponse> Responses);
+    internal sealed record ParsedOcspResponse(byte[] TbsResponseDataTlv, OnlineSignatureAlgorithm SignatureHash, byte[] Signature, List<ParsedOcspSingleResponse> Responses);
 
-    internal sealed record ParsedCrl(byte[] TbsTlv, byte[] IssuerTlv, RsaPkcs1v15Hash SignatureHash, byte[] Signature, DateTimeOffset ThisUpdate, DateTimeOffset NextUpdate, List<byte[]> RevokedSerialTlvs);
+    internal sealed record ParsedCrl(byte[] TbsTlv, byte[] IssuerTlv, OnlineSignatureAlgorithm SignatureHash, byte[] Signature, DateTimeOffset ThisUpdate, DateTimeOffset NextUpdate, List<byte[]> RevokedSerialTlvs);
 
     /// <summary>Map a DER <c>AlgorithmIdentifier</c> to <c>sha{256,384,512}WithRSAEncryption</c> (NULL params or absent).</summary>
     internal static RsaPkcs1v15Hash? RsaHashFromAlgorithmIdentifierTlv(byte[] tlv)
@@ -254,7 +285,7 @@ public static class OnlineTrust
             throw PsignException.Context($"parse OCSP response from {url}", e);
         }
 
-        VerifyRsaPkcs1v15Signature(parsed.SignatureHash, parsed.TbsResponseDataTlv, parsed.Signature, issuer, "OCSP");
+        VerifyOnlineSignature(parsed.SignatureHash, parsed.TbsResponseDataTlv, parsed.Signature, issuer, "OCSP");
         var certId = BuildOcspCertIdDer(cert, issuer);
         var entry = OcspResponseForCertId(parsed, certId);
         EnsureTimeWindowFresh("OCSP SingleResponse", entry.ThisUpdate, entry.NextUpdate);
@@ -390,7 +421,7 @@ public static class OnlineTrust
         int pos = 0;
         var tbsResponseDataTlv = Ctx("BasicOCSPResponse.tbsResponseData", () => ReadTlv(outer, ref pos));
         var sigAlg = Ctx("BasicOCSPResponse.signatureAlgorithm", () => ReadTlv(outer, ref pos));
-        var signatureHash = RsaHashFromAlgorithmIdentifierTlv(sigAlg)
+        var signatureHash = SignatureAlgorithmFromAlgorithmIdentifierTlv(sigAlg)
             ?? throw new PsignException("unsupported OCSP signature algorithm");
         var sigTlv = Ctx("BasicOCSPResponse.signature", () => ReadTlv(outer, ref pos));
         var signatureBody = Ctx("OCSP signature BIT STRING", () => ExpectTlv(sigTlv, 0x03));
@@ -464,7 +495,7 @@ public static class OnlineTrust
             throw new PsignException("CertificateList has trailing fields");
         }
 
-        var signatureHash = RsaHashFromAlgorithmIdentifierTlv(signatureAlgorithmTlv)
+        var signatureHash = SignatureAlgorithmFromAlgorithmIdentifierTlv(signatureAlgorithmTlv)
             ?? throw new PsignException("unsupported CRL signature algorithm");
         var signatureBody = Ctx("CRL signature BIT STRING", () => ExpectTlv(signatureTlv, 0x03));
         if (signatureBody is not [0, ..])
@@ -520,7 +551,26 @@ public static class OnlineTrust
     }
 
     internal static void VerifyCrlSignature(ParsedCrl crl, CertificateInfo issuer) =>
-        VerifyRsaPkcs1v15Signature(crl.SignatureHash, crl.TbsTlv, crl.Signature, issuer, "CRL");
+        VerifyOnlineSignature(crl.SignatureHash, crl.TbsTlv, crl.Signature, issuer, "CRL");
+
+    private static void VerifyOnlineSignature(OnlineSignatureAlgorithm algorithm, byte[] signedTlv, byte[] signature, CertificateInfo issuer, string label)
+    {
+        if (algorithm.MlDsa is { } set)
+        {
+            try
+            {
+                MlDsaX509.VerifyWithSpki(issuer.SubjectPublicKeyInfo, MlDsaX509.AlgorithmIdentifier(set), signedTlv, signature);
+            }
+            catch (PsignException e)
+            {
+                throw new PsignException($"{label} signature verification failed: {e.Message}");
+            }
+
+            return;
+        }
+
+        VerifyRsaPkcs1v15Signature(algorithm.Rsa!.Value, signedTlv, signature, issuer, label);
+    }
 
     private static void VerifyRsaPkcs1v15Signature(RsaPkcs1v15Hash hash, byte[] signedTlv, byte[] signature, CertificateInfo issuer, string label)
     {
