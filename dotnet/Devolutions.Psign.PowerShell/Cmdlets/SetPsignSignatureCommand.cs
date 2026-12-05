@@ -3,6 +3,7 @@ using System.Security;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Management.Automation;
+using Devolutions.Psign.Core;
 using Devolutions.Psign.PowerShell.Models;
 using Devolutions.Psign.PowerShell.Portable;
 using Devolutions.Psign.PowerShell.Provider;
@@ -463,7 +464,8 @@ public sealed class SetPsignSignatureCommand : PSCmdlet
         }
         else if (PfxPath is not null)
         {
-            ValidateCodeSigningCertificate(LoadPfxCertificate(), requirePrivateKey: true, "-PfxPath");
+            // The portable PKCS#12 reader only returns a certificate that matches a private key in the archive.
+            ValidateCodeSigningCertificate(LoadPfxCertificate(), requirePrivateKey: false, "-PfxPath");
         }
         else if (Thumbprint is not null)
         {
@@ -528,10 +530,14 @@ public sealed class SetPsignSignatureCommand : PSCmdlet
 
         string resolved = SessionState.Path.GetUnresolvedProviderPathFromPSPath(PfxPath);
         string? password = Password is null ? null : SecureStringToString(Password);
-        pfxCertificate = new X509Certificate2(
-            resolved,
-            password,
-            X509KeyStorageFlags.Exportable);
+        try
+        {
+            pfxCertificate = CertificateKeyExport.LoadPfxSignerCertificate(resolved, password);
+        }
+        catch (PsignException ex)
+        {
+            throw new PSInvalidOperationException($"-PfxPath could not be read: {ex.Message}", ex);
+        }
         return pfxCertificate;
     }
 
@@ -559,15 +565,29 @@ public sealed class SetPsignSignatureCommand : PSCmdlet
             return null;
         }
 
+        if (CertificateKeyExport.IsMlDsa(cert))
+        {
+            try
+            {
+                return Convert.ToBase64String(CertificateKeyExport.ExportMlDsaPkcs8(cert));
+            }
+            catch (Exception ex) when (ex is CryptographicException or PsignException)
+            {
+                throw new PSInvalidOperationException(
+                    "Portable signing requires an exportable ML-DSA private key. Use -CertificatePath/-PrivateKeyPath, -PfxPath, or -Thumbprint instead.",
+                    ex);
+            }
+        }
+
         using RSA? rsa = cert.GetRSAPrivateKey();
         if (rsa is null)
         {
             if (cert.GetECDsaPrivateKey() is not null)
             {
                 throw new PSInvalidOperationException(
-                    $"Portable signing does not support ECDSA certificates. Use an RSA certificate instead.");
+                    $"Portable signing does not support ECDSA certificates. Use an RSA or ML-DSA certificate instead.");
             }
-            throw new PSInvalidOperationException("Portable signing requires a certificate with an exportable RSA private key.");
+            throw new PSInvalidOperationException("Portable signing requires a certificate with an exportable RSA or ML-DSA private key.");
         }
         try
         {

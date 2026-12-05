@@ -2313,9 +2313,8 @@ enum Command {
     },
     /// Sign a PE image with portable Authenticode CMS + `WIN_CERTIFICATE` embedding.
     ///
-    /// This is the first production-oriented portable Authenticode signing path. It supports local RSA
-    /// PKCS#1 v1.5 keys or Azure Key Vault RSA signing and SHA-2 digests; timestamp embedding and
-    /// non-PE formats remain separate backlog.
+    /// Supports local RSA PKCS#1 v1.5 or pure ML-DSA-44/65/87 keys, or Azure Key Vault RSA signing, with
+    /// SHA-2 digests, and optional RFC 3161 timestamping.
     SignPe {
         /// Input PE path.
         #[arg(value_name = "PATH")]
@@ -2323,7 +2322,7 @@ enum Command {
         /// Signer certificate as DER or PEM.
         #[arg(long, value_name = "PATH")]
         cert: Option<PathBuf>,
-        /// RSA private key as PKCS#8 or PKCS#1, DER or unencrypted PEM.
+        /// RSA (PKCS#8 or PKCS#1) or ML-DSA (PKCS#8) private key, DER or unencrypted PEM.
         #[arg(long, value_name = "PATH")]
         key: Option<PathBuf>,
         /// Additional certificate to include in the PKCS#7 certificate set.
@@ -2378,7 +2377,7 @@ enum Command {
         /// Signer certificate as DER or PEM. Omit when using --artifact-signing-*.
         #[arg(long, value_name = "PATH")]
         cert: Option<PathBuf>,
-        /// RSA private key as PKCS#8 or PKCS#1, DER or unencrypted PEM. Omit when using --artifact-signing-*.
+        /// RSA (PKCS#8 or PKCS#1) or ML-DSA (PKCS#8) private key, DER or unencrypted PEM. Omit when using --artifact-signing-*.
         #[arg(long, value_name = "PATH")]
         key: Option<PathBuf>,
         /// Additional certificate to include in the PKCS#7 certificate set.
@@ -2407,7 +2406,7 @@ enum Command {
         /// Signer certificate as DER or PEM. Omit when using --artifact-signing-*.
         #[arg(long, value_name = "PATH")]
         cert: Option<PathBuf>,
-        /// RSA private key as PKCS#8 or PKCS#1, DER or unencrypted PEM. Omit when using --artifact-signing-*.
+        /// RSA (PKCS#8 or PKCS#1) or ML-DSA (PKCS#8) private key, DER or unencrypted PEM. Omit when using --artifact-signing-*.
         #[arg(long, value_name = "PATH")]
         key: Option<PathBuf>,
         /// Additional certificate to include in the PKCS#7 certificate set.
@@ -2439,7 +2438,7 @@ enum Command {
         /// Signer certificate as DER or PEM. Omit when using --artifact-signing-*.
         #[arg(long, value_name = "PATH")]
         cert: Option<PathBuf>,
-        /// RSA private key as PKCS#8 or PKCS#1, DER or unencrypted PEM. Omit when using --artifact-signing-*.
+        /// RSA (PKCS#8 or PKCS#1) or ML-DSA (PKCS#8) private key, DER or unencrypted PEM. Omit when using --artifact-signing-*.
         #[arg(long, value_name = "PATH")]
         key: Option<PathBuf>,
         /// Additional certificate to include in the PKCS#7 certificate set.
@@ -2822,7 +2821,7 @@ enum Command {
         #[arg(long, value_name = "PATH")]
         output: Option<PathBuf>,
     },
-    /// Create local RSA/SHA-2 CMS for NuGet signature content bytes.
+    /// Create local RSA or ML-DSA SHA-2 CMS for NuGet signature content bytes.
     NupkgSignaturePkcs7 {
         path: PathBuf,
         /// Package hash and CMS signer digest algorithm.
@@ -2831,7 +2830,7 @@ enum Command {
         /// Signer certificate as DER or PEM.
         #[arg(long, value_name = "PATH")]
         cert: PathBuf,
-        /// RSA private key as PKCS#8 or PKCS#1, DER or unencrypted PEM.
+        /// RSA (PKCS#8 or PKCS#1) or ML-DSA (PKCS#8) private key, DER or unencrypted PEM.
         #[arg(long, value_name = "PATH")]
         key: PathBuf,
         /// Additional certificate to include in the PKCS#7 certificate set.
@@ -2889,7 +2888,7 @@ enum Command {
         #[arg(long, value_name = "PATH")]
         output: PathBuf,
     },
-    /// Create and embed a local RSA/SHA-2 NuGet `.signature.p7s` signature.
+    /// Create and embed a local RSA or ML-DSA SHA-2 NuGet `.signature.p7s` signature.
     NupkgSign {
         path: PathBuf,
         /// Package hash and CMS signer digest algorithm.
@@ -2898,7 +2897,7 @@ enum Command {
         /// Signer certificate as DER or PEM.
         #[arg(long, value_name = "PATH")]
         cert: PathBuf,
-        /// RSA private key as PKCS#8 or PKCS#1, DER or unencrypted PEM.
+        /// RSA (PKCS#8 or PKCS#1) or ML-DSA (PKCS#8) private key, DER or unencrypted PEM.
         #[arg(long, value_name = "PATH")]
         key: PathBuf,
         /// Additional certificate to include in the PKCS#7 certificate set.
@@ -3077,7 +3076,7 @@ enum Command {
         /// Signer certificate as DER or PEM.
         #[arg(long, value_name = "PATH")]
         cert: PathBuf,
-        /// RSA private key as PKCS#8 or PKCS#1, DER or unencrypted PEM.
+        /// RSA (PKCS#8 or PKCS#1) or ML-DSA (PKCS#8) private key, DER or unencrypted PEM.
         #[arg(long, value_name = "PATH")]
         key: PathBuf,
         /// Additional certificate to include in the PKCS#7 certificate set.

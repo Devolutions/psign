@@ -2,6 +2,7 @@ using System.Security;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Management.Automation;
+using Devolutions.Psign.Core;
 using Devolutions.Psign.PowerShell.Models;
 using Devolutions.Psign.PowerShell.Portable;
 using Devolutions.Psign.PowerShell.Utilities;
@@ -439,7 +440,20 @@ public sealed class ProtectPsignModuleCommand : PSCmdlet
         if (Certificate is not null)
         {
             certDerBase64 = Convert.ToBase64String(Certificate.Export(X509ContentType.Cert));
-            if (Certificate.HasPrivateKey)
+            if (Certificate.HasPrivateKey && CertificateKeyExport.IsMlDsa(Certificate))
+            {
+                try
+                {
+                    privateKeyDerBase64 = Convert.ToBase64String(CertificateKeyExport.ExportMlDsaPkcs8(Certificate));
+                }
+                catch (Exception ex) when (ex is CryptographicException or PsignException)
+                {
+                    throw new PSInvalidOperationException(
+                        "Portable signing requires an exportable ML-DSA private key. Use -CertificatePath/-PrivateKeyPath, -PfxPath, or -Thumbprint instead.",
+                        ex);
+                }
+            }
+            else if (Certificate.HasPrivateKey)
             {
                 using RSA? rsa = Certificate.GetRSAPrivateKey();
                 using ECDsa? ecdsa = Certificate.GetECDsaPrivateKey();

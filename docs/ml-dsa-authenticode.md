@@ -65,6 +65,7 @@ These results were checked on Windows 11 build 26200 with the Windows SDK 10.0.2
 | Windows mode (`sign`, `verify`) | Delegates to `SignerSignEx3` / `WinVerifyTrust`, so it works where the OS has ML-DSA in CNG (verified on Windows 11 build 26200). PFX import falls back to the CNG KSP. |
 | Test PKI (`portable generate-root-ca`, `issue-code-signing-cert`) | `--key-algorithm rsa|ml-dsa-44|ml-dsa-65|ml-dsa-87`. ML-DSA CAs sign with `id-ml-dsa-*` and can be loaded from PFX or from a certificate plus PKCS#8 key. |
 | Portable certificate store (`cert-store import`, `import-pfx`) | ML-DSA PKCS#8 keys and PFX files. |
+| PowerShell module (`Set-PsignSignature`, `Protect-PsignModule`) | `-PfxPath`, `-CertificatePath`/`-PrivateKeyPath` and `-Thumbprint` on every platform. A `-Certificate` object works when the runtime can export its ML-DSA key as PKCS#12 (.NET 10, or Windows with ML-DSA in CNG) and the key is exportable. |
 
 ## Not supported
 
