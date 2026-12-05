@@ -16,7 +16,7 @@ use psign_signing::azure_kv::{
     fetch_kv_certificate, kv_decode_cer_b64, kv_public_key_kind_from_cer_der,
     kv_sign_digest_from_certificate,
 };
-use rsa::signature::{SignatureEncoding as _, Signer as _, hazmat::PrehashSigner as _};
+use rsa::signature::{SignatureEncoding as _, Signer as _};
 use serde::{Deserialize, Serialize};
 use sha2::Digest as _;
 use std::collections::{BTreeMap, BTreeSet};
@@ -1842,8 +1842,9 @@ impl CodeSigner {
                 .with_context(|| format!("parse signer certificate {}", cert.display()))?;
             let key_bytes =
                 std::fs::read(key).with_context(|| format!("read {}", key.display()))?;
-            let private_key = rdp::parse_rsa_private_key(&key_bytes)
-                .with_context(|| format!("parse RSA private key {}", key.display()))?;
+            let private_key =
+                psign_signing::LocalSigningKey::from_pem_or_der(&key_bytes, &signer_cert)
+                    .with_context(|| format!("parse private key {}", key.display()))?;
             let signed_attrs = pkcs7::pkcs7_signed_attrs(
                 econtent_type,
                 econtent_der,
@@ -1851,12 +1852,12 @@ impl CodeSigner {
                 signed_attribute_profile,
                 Some(&signer_cert),
             )?;
-            let prehash = pkcs7::pkcs7_signed_attrs_digest(&signed_attrs, digest)?;
-            let signature = sign_pkcs7_signed_attrs_digest(digest, private_key, &prehash)?;
+            let signature = private_key
+                .sign_signed_attributes(&pkcs7::pkcs7_signed_attrs_der(&signed_attrs)?, digest)?;
             let mut full_chain = Vec::with_capacity(self.chain_certs.len() + chain.len());
             full_chain.extend(self.chain_certs.iter().cloned());
             full_chain.extend(chain);
-            return pkcs7::create_pkcs7_signed_data_der_with_signed_attrs_and_rsa_signature(
+            return private_key.create_pkcs7_signed_data_der_with_signed_attrs(
                 pkcs7::Pkcs7SignedDataDerInput {
                     econtent_type,
                     econtent_der,
@@ -1978,8 +1979,11 @@ impl CodeSigner {
                 .context("encode signer certificate DER")?;
             let key_bytes =
                 std::fs::read(key).with_context(|| format!("read {}", key.display()))?;
-            let private_key = rdp::parse_rsa_private_key(&key_bytes)
-                .with_context(|| format!("parse RSA private key {}", key.display()))?;
+            let private_key =
+                psign_signing::LocalSigningKey::from_pem_or_der(&key_bytes, &signer_cert)
+                    .with_context(|| format!("parse private key {}", key.display()))?
+                    .require_rsa("XML digital signature (VSIX, ClickOnce, App Installer)")?
+                    .clone();
             return Ok((
                 sign_xml_signed_info(algorithm, private_key, signed_info),
                 cert_der,
@@ -2003,7 +2007,15 @@ impl CodeSigner {
                 std::fs::read(cert).with_context(|| format!("read {}", cert.display()))?;
             let key_bytes =
                 std::fs::read(key).with_context(|| format!("read {}", key.display()))?;
-            if self.chain_certs.is_empty() {
+            let signer_cert = rdp::parse_certificate(&cert_bytes)
+                .with_context(|| format!("parse signer certificate {}", cert.display()))?;
+            let private_key =
+                psign_signing::LocalSigningKey::from_pem_or_der(&key_bytes, &signer_cert)
+                    .with_context(|| format!("parse private key {}", key.display()))?;
+            if self.chain_certs.is_empty()
+                && signing_digest == pkcs7::AuthenticodeSigningDigest::Sha256
+                && !private_key.is_ml_dsa()
+            {
                 return psign_signing::pe_sign::sign_pe_image_rsa_sha256(
                     input_bytes,
                     &cert_bytes,
@@ -2012,16 +2024,14 @@ impl CodeSigner {
             }
             let prepared = pe_embed::pe_prepare_for_authenticode_signing(input_bytes.to_vec())
                 .context("prepare PE certificate table alignment")?;
-            let signer_cert = rdp::parse_certificate(&cert_bytes)
-                .with_context(|| format!("parse signer certificate {}", cert.display()))?;
-            let private_key = rdp::parse_rsa_private_key(&key_bytes)
-                .with_context(|| format!("parse RSA private key {}", key.display()))?;
-            let pkcs7 = pkcs7::create_pe_authenticode_pkcs7_der_rsa(
-                &prepared,
+            let pe_digest =
+                pe_digest::pe_authenticode_digest(&prepared, signing_digest.pe_hash_kind())
+                    .context("compute PE/WinMD Authenticode digest")?;
+            let pkcs7 = private_key.create_authenticode_pkcs7_der(
+                pkcs7::pe_spc_indirect_data(signing_digest, &pe_digest)?,
                 signing_digest,
                 signer_cert,
                 self.chain_certs.clone(),
-                private_key,
             )?;
             return pe_embed::pe_append_authenticode_pkcs7_certificate(prepared, &pkcs7)
                 .context("embed Authenticode PKCS#7");
@@ -2568,37 +2578,6 @@ fn vsix_hash_algorithm(digest: DigestAlgorithm) -> Result<vsix::VsixHashAlgorith
             "`psign-tool code` package signing supports SHA-256, SHA-384, or SHA-512 file digests"
         )),
     }
-}
-
-fn sign_pkcs7_signed_attrs_digest(
-    digest: pkcs7::AuthenticodeSigningDigest,
-    private_key: rsa::RsaPrivateKey,
-    signed_attrs_digest: &[u8],
-) -> Result<Vec<u8>> {
-    let signature = match digest {
-        pkcs7::AuthenticodeSigningDigest::Sha256 => {
-            let key = rsa::pkcs1v15::SigningKey::<sha2::Sha256>::new(private_key);
-            key.sign_prehash(signed_attrs_digest)
-                .map_err(|e| anyhow!("RSA/SHA-256 signed attributes prehash sign: {e}"))?
-                .to_bytes()
-                .to_vec()
-        }
-        pkcs7::AuthenticodeSigningDigest::Sha384 => {
-            let key = rsa::pkcs1v15::SigningKey::<sha2::Sha384>::new(private_key);
-            key.sign_prehash(signed_attrs_digest)
-                .map_err(|e| anyhow!("RSA/SHA-384 signed attributes prehash sign: {e}"))?
-                .to_bytes()
-                .to_vec()
-        }
-        pkcs7::AuthenticodeSigningDigest::Sha512 => {
-            let key = rsa::pkcs1v15::SigningKey::<sha2::Sha512>::new(private_key);
-            key.sign_prehash(signed_attrs_digest)
-                .map_err(|e| anyhow!("RSA/SHA-512 signed attributes prehash sign: {e}"))?
-                .to_bytes()
-                .to_vec()
-        }
-    };
-    Ok(signature)
 }
 
 fn certificates_der_equal(a: &x509_cert::Certificate, b: &x509_cert::Certificate) -> Result<bool> {

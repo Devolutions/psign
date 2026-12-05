@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Security.Cryptography;
 using Devolutions.Psign.Core;
 using Devolutions.Psign.Core.Cms;
@@ -176,5 +177,38 @@ public class MsiDigestTests
         }
 
         Assert.Equal(code == 0, ok);
+    }
+    /// <summary>
+    /// The <c>\u0005DigitalSignature</c> sector-order normalization rejects out-of-bounds and reserved sector numbers in
+    /// the header (Rust <c>normalize_rejects_out_of_bounds_and_reserved_sectors</c>).
+    /// </summary>
+    [Fact]
+    public void NormalizeRejectsOutOfBoundsAndReservedSectors()
+    {
+        var cfb = CfbFile.Create(CfbVersion.V3);
+        cfb.CreateStream("Payload", Enumerable.Repeat((byte)0xA5, 5000).ToArray());
+        var signed = MsiDigest.EmbedPkcs7Signature(cfb.ToArray(), Enumerable.Repeat((byte)0x11, 5000).ToArray());
+        MsiDigest.NormalizeRootStreamSectorOrder((byte[])signed.Clone(), MsiDigest.DigitalSignatureEntry);
+
+        string Corrupt(int offset, uint value)
+        {
+            var image = (byte[])signed.Clone();
+            BinaryPrimitives.WriteUInt32LittleEndian(image.AsSpan(offset), value);
+            return Assert.Throws<PsignException>(() => MsiDigest.NormalizeRootStreamSectorOrder(image, MsiDigest.DigitalSignatureEntry)).Message;
+        }
+
+        // Directory start sector (header 0x30) far past the end of the image, at MAXREGSECT, and at a reserved value
+        // (0xFFFFFFFC = DIFSECT) that would otherwise end the chain early.
+        foreach (uint value in new uint[] { 0x00FF_FFFF, 0xFFFF_FFFA })
+        {
+            var err = Corrupt(0x30, value);
+            Assert.True(err.Contains("outside the FAT", StringComparison.Ordinal) || err.Contains("out of bounds", StringComparison.Ordinal), err);
+        }
+
+        Assert.Equal("compound file sector chain ends with reserved value 0xfffffffc", Corrupt(0x30, 0xFFFF_FFFC));
+
+        // First FAT sector (header DIFAT 0x4C) set to a reserved value, and to a sector far past the image.
+        Assert.Equal("compound file sector 0xfffffffb is not a regular sector", Corrupt(0x4C, 0xFFFF_FFFB));
+        Assert.Equal("compound file sector 0xfffffff0 is out of bounds", Corrupt(0x4C, 0xFFFF_FFF0));
     }
 }

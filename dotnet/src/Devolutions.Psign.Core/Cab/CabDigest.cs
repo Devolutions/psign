@@ -276,28 +276,170 @@ public static class CabDigest
         return output;
     }
 
-    /// <summary>Prepare an unsigned CAB and append a PKCS#7 Authenticode signature blob (Rust <c>cab_append_authenticode_pkcs7_signature</c>).</summary>
+    /// <summary>
+    /// Remove an embedded Authenticode signature and its 20-byte reserve header from a CAB, giving the unsigned layout
+    /// (header offsets shifted back by 24 bytes). An unsigned CAB is returned as-is (Rust
+    /// <c>cab_strip_authenticode_signature</c>).
+    /// <para>
+    /// Only the Authenticode reserve shape (<c>cbCFHeader = 20</c>, no per-folder or per-data reserve) is accepted; other
+    /// reserve layouts are rejected rather than rewritten.
+    /// </para>
+    /// </summary>
+    public static byte[] StripAuthenticodeSignature(ReadOnlySpan<byte> data)
+    {
+        var ctx = ParseContext(data);
+        if ((ctx.Flags & FlagReservePresent) == 0)
+        {
+            return data.ToArray();
+        }
+
+        if (data[38] != 0 || data[39] != 0)
+        {
+            throw new PsignException(
+                "CAB has per-folder or per-data reserve bytes; replacing its signature is not supported");
+        }
+
+        int bodyEnd = ctx.SigPos != 0 ? checked((int)ctx.SigPos) : data.Length;
+        uint cbCabinet = ReadU32(data, 8);
+        if (ctx.SigPos != 0 && cbCabinet != (uint)bodyEnd)
+        {
+            throw new PsignException($"signed CAB cbCabinet {cbCabinet} does not match signature offset {bodyEnd}");
+        }
+
+        if (bodyEnd < 60)
+        {
+            throw new PsignException("signed CAB is shorter than its reserve header");
+        }
+
+        var output = new byte[bodyEnd - 24];
+        data[..36].CopyTo(output);
+        data[60..bodyEnd].CopyTo(output.AsSpan(36));
+        ushort flags = (ushort)(ctx.Flags & ~FlagReservePresent);
+        WriteU32(output, 8, (uint)output.Length);
+        uint coffFiles = ReadU32(output, 16);
+        if (coffFiles < 24)
+        {
+            throw new PsignException("signed CAB coffFiles precedes its reserve header");
+        }
+
+        WriteU32(output, 16, coffFiles - 24);
+        WriteU16(output, 30, flags);
+        int folderCount = ReadU16(output, 26);
+        int folderTable = CfFolderTableOffset(output, flags);
+        for (int folderIndex = 0; folderIndex < folderCount; folderIndex++)
+        {
+            int entry = folderTable + (folderIndex * 8);
+            uint coffCabStart = ReadU32(output, entry);
+            if (coffCabStart < 24)
+            {
+                throw new PsignException("signed CAB CFFOLDER offset precedes its reserve header");
+            }
+
+            WriteU32(output, entry, coffCabStart - 24);
+        }
+
+        return output;
+    }
+
+    /// <summary>
+    /// Length of the CAB signature area for a PKCS#7 blob: Windows CAB SIP signing zero-pads the PKCS#7 to an 8-byte
+    /// boundary and records the padded size in the reserve header (Rust <c>cab_signature_area_len</c>).
+    /// </summary>
+    public static int SignatureAreaLength(int pkcs7Length) => checked((pkcs7Length + 7) / 8 * 8);
+
+    /// <summary>
+    /// Strip any existing signature, add the Authenticode reserve header, and append a PKCS#7 Authenticode signature
+    /// blob, zero-padded like Windows CAB SIP signing (Rust <c>cab_append_authenticode_pkcs7_signature</c>).
+    /// </summary>
     public static byte[] AppendAuthenticodePkcs7Signature(ReadOnlySpan<byte> data, ReadOnlySpan<byte> pkcs7)
     {
-        var prepared = PrepareUnsignedForAuthenticodeSignature(data, pkcs7.Length);
-        var output = new byte[prepared.Length + pkcs7.Length];
+        var unsignedCab = StripAuthenticodeSignature(data);
+        int area = SignatureAreaLength(pkcs7.Length);
+        var prepared = PrepareUnsignedForAuthenticodeSignature(unsignedCab, area);
+        var output = new byte[prepared.Length + area];
         prepared.CopyTo(output, 0);
         pkcs7.CopyTo(output.AsSpan(prepared.Length));
         return output;
     }
 
     /// <summary>
-    /// Compute the CAB Authenticode digest over the post-reserve, pre-signature byte layout (Rust
-    /// <c>cab_authenticode_digest_for_signing</c>).
+    /// Signature offset (<c>sigpos</c>, also the signed <c>cbCabinet</c>) the CAB will have once signed (Rust
+    /// <c>cab_signature_offset_for_signing</c>).
     /// </summary>
-    public static byte[] AuthenticodeDigestForSigning(ReadOnlySpan<byte> unsignedCab, AuthenticodeHashKind kind)
+    public static uint SignatureOffsetForSigning(ReadOnlySpan<byte> cab)
     {
+        var unsignedCab = StripAuthenticodeSignature(cab);
+        return CheckedU32Add((uint)unsignedCab.Length, 24, "signed CAB header");
+    }
+
+    /// <summary>
+    /// Check the signature-offset digest a Windows-style CAB <c>SpcLink</c> carries against the CAB's actual
+    /// <c>sigpos</c>; signatures without that serialized object (legacy <c>SpcLink</c>) pass (Rust
+    /// <c>verify_cab_signature_offset_digest</c>).
+    /// </summary>
+    public static void VerifySignatureOffsetDigest(byte[] pkcs7Der, uint sigpos, AuthenticodeHashKind kind)
+    {
+        CmsSignedData sd;
+        try
+        {
+            sd = CmsSignedData.Parse(pkcs7Der);
+        }
+        catch (Exception e) when (e is System.Formats.Asn1.AsnContentException or FormatException or OverflowException)
+        {
+            throw new PsignException(e.Message, e);
+        }
+
+        if (sd.EncapContent is null)
+        {
+            throw new PsignException("CAB SignedData missing encapsulated content");
+        }
+
+        SpcIndirectDataContent indirect;
+        try
+        {
+            indirect = SpcIndirectDataContent.Parse(sd.EncapContent);
+        }
+        catch (PsignException e)
+        {
+            throw new PsignException($"CAB SpcIndirectDataContent: {e.Message}", e);
+        }
+
+        var embedded = SpcIndirectDataContent.CabSpcLinkSignatureOffsetDigest(indirect);
+        if (embedded is null)
+        {
+            return;
+        }
+
+        Span<byte> offset = stackalloc byte[4];
+        BinaryPrimitives.WriteUInt32LittleEndian(offset, sigpos);
+        if (!kind.Hash(offset).AsSpan().SequenceEqual(embedded))
+        {
+            throw new PsignException(
+                $"CAB SpcLink signature-offset digest does not match the signature offset {sigpos} (Windows reports a hash mismatch)");
+        }
+    }
+
+    /// <summary>
+    /// Compute the CAB Authenticode digest over the post-reserve, pre-signature byte layout (Rust
+    /// <c>cab_authenticode_digest_for_signing</c>). An existing signature is ignored (the digest is that of the re-signed
+    /// layout).
+    /// </summary>
+    public static byte[] AuthenticodeDigestForSigning(ReadOnlySpan<byte> cab, AuthenticodeHashKind kind)
+    {
+        var unsignedCab = StripAuthenticodeSignature(cab);
         var prepared = PrepareUnsignedForAuthenticodeSignature(unsignedCab, 0);
         uint sigpos = (uint)prepared.Length;
         ushort flags = ReadU16(prepared, 30);
         var ctx = new CabCtx(SignedHeaderExtra, sigpos, 0, sigpos, flags);
         return ComputeAuthenticodeDigest(prepared, ctx, kind);
     }
+
+    /// <summary>
+    /// CAB <c>SpcIndirectDataContent</c> for an unsigned or signed CAB image; any existing signature is ignored, as it is
+    /// replaced when signing (Rust <c>cab_authenticode_spc_indirect_data</c>).
+    /// </summary>
+    public static SpcIndirectDataContent AuthenticodeSpcIndirectData(ReadOnlySpan<byte> cab, AuthenticodeHashKind kind) =>
+        SpcIndirectDataContent.ForCab(kind, AuthenticodeDigestForSigning(cab, kind), SignatureOffsetForSigning(cab));
 
     private static int HashSzField(IncrementalHash hasher, ReadOnlySpan<byte> data, int idx, int fileEnd)
     {
@@ -470,6 +612,8 @@ public static class CabDigest
         {
             throw new PsignException("CAB Authenticode digest mismatch (Rust SIP vs PKCS#7 indirect digest)");
         }
+
+        VerifySignatureOffsetDigest(pkcs7, ctx.SigPos, kind);
     }
 
     /// <summary>File-path overload of <see cref="VerifyDigestConsistency(ReadOnlySpan{byte})"/>.</summary>

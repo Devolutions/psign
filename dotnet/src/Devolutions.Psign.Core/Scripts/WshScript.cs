@@ -17,6 +17,93 @@ public enum WshKind
     Wsf,
 }
 
+/// <summary>Text encoding of a WSH script, kept when the signature block is inserted (Rust <c>WshTextEncoding</c>).</summary>
+public enum WshTextEncoding
+{
+    /// <summary>BOM-less UTF-8 (ASCII, or a <c>.wsf</c> declaring UTF-8).</summary>
+    Utf8,
+
+    /// <summary>UTF-8 with a byte order mark.</summary>
+    Utf8Bom,
+
+    /// <summary>UTF-16LE with a byte order mark.</summary>
+    Utf16Le,
+
+    /// <summary>UTF-16BE with a byte order mark.</summary>
+    Utf16Be,
+}
+
+/// <summary>
+/// A WSH script decoded for signing: the text without any existing signature block and where the new block goes (Rust
+/// <c>PreparedWshScript</c>).
+/// </summary>
+public sealed class PreparedWshScript
+{
+    private readonly char[] _units;
+
+    internal PreparedWshScript(WshKind kind, WshTextEncoding encoding, char[] units, int insertAt)
+    {
+        Kind = kind;
+        Encoding = encoding;
+        _units = units;
+        InsertAt = insertAt;
+    }
+
+    /// <summary>Script language.</summary>
+    public WshKind Kind { get; }
+
+    /// <summary>Encoding of the input, reused for the signed output.</summary>
+    public WshTextEncoding Encoding { get; }
+
+    /// <summary>UTF-16 code-unit offset where the signature block is inserted.</summary>
+    public int InsertAt { get; }
+
+    /// <summary>
+    /// Bytes hashed into the WSH <c>SpcIndirectData</c> digest: the UTF-16LE script text followed by the little-endian
+    /// <c>u32</c> code-unit offset of the signature block (<c>wshext.dll</c> <c>HashFile</c>; Rust <c>digest_payload</c>).
+    /// </summary>
+    public byte[] DigestPayload()
+    {
+        var payload = new byte[(_units.Length * 2) + 4];
+        RustText.Utf16LeBytes(_units).CopyTo(payload, 0);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(payload.AsSpan(_units.Length * 2), (uint)InsertAt);
+        return payload;
+    }
+
+    /// <summary>The <c>SpcIndirectDataContent</c> for this script (Rust <c>wsh_authenticode_spc_indirect_data</c>).</summary>
+    public SpcIndirectDataContent SpcIndirectData(AuthenticodeHashKind kind) =>
+        SpcIndirectDataContent.ForWsh(Kind, kind, kind.Hash(DigestPayload()));
+
+    /// <summary>The signed script: the text with the signature block inserted, in the original encoding (Rust <c>embed_pkcs7</c>).</summary>
+    public byte[] EmbedPkcs7(ReadOnlySpan<byte> pkcs7Der)
+    {
+        var block = WshScript.FormatSignatureBlock(Kind, pkcs7Der);
+        var units = new char[_units.Length + block.Length];
+        _units.AsSpan(0, InsertAt).CopyTo(units);
+        block.CopyTo(units.AsSpan(InsertAt));
+        _units.AsSpan(InsertAt).CopyTo(units.AsSpan(InsertAt + block.Length));
+        switch (Encoding)
+        {
+            case WshTextEncoding.Utf16Le:
+                return [0xFF, 0xFE, .. RustText.Utf16LeBytes(units)];
+            case WshTextEncoding.Utf16Be:
+                return [0xFE, 0xFF, .. RustText.Utf16BeBytes(units)];
+            default:
+                byte[] utf8;
+                try
+                {
+                    utf8 = new UTF8Encoding(false, true).GetBytes(units);
+                }
+                catch (EncoderFallbackException e)
+                {
+                    throw new PsignException("WSH script contains unpaired UTF-16 surrogates", e);
+                }
+
+                return Encoding == WshTextEncoding.Utf8Bom ? [0xEF, 0xBB, 0xBF, .. utf8] : utf8;
+        }
+    }
+}
+
 /// <summary>
 /// Windows Script Host Authenticode (<c>wshext.dll</c>) — PKCS#7 indirect digest vs recomputed hash (port of
 /// <c>wsh_script.rs</c>). <c>HashFile</c> hashes the UTF-16LE bytes of the stripped script followed by a little-endian
@@ -250,6 +337,180 @@ public static class WshScript
         }
 
         return new ScriptAuthenticodeDigestReport(pkcs7, embedded.ToArray(), computed);
+    }
+
+    /// <summary><c>SpcSigInfo.sipGuid</c> octets (little-endian GUID layout) written by <c>wshext.dll</c> signing (Rust <c>WshKind::sip_guid</c>).</summary>
+    public static byte[] SipGuid(WshKind kind) => kind switch
+    {
+        // {1629F04E-2799-4DB5-8FE5-ACE10F17EBAB}
+        WshKind.Vbs => [0x4e, 0xf0, 0x29, 0x16, 0x99, 0x27, 0xb5, 0x4d, 0x8f, 0xe5, 0xac, 0xe1, 0x0f, 0x17, 0xeb, 0xab],
+        // {06C9E010-38CE-11D4-A2A3-00104BD35090}
+        WshKind.Js => [0x10, 0xe0, 0xc9, 0x06, 0xce, 0x38, 0xd4, 0x11, 0xa2, 0xa3, 0x00, 0x10, 0x4b, 0xd3, 0x50, 0x90],
+        // {1A610570-38CE-11D4-A2A3-00104BD35090}
+        _ => [0x70, 0x05, 0x61, 0x1a, 0xce, 0x38, 0xd4, 0x11, 0xa2, 0xa3, 0x00, 0x10, 0x4b, 0xd3, 0x50, 0x90],
+    };
+
+    /// <summary>
+    /// Decode a WSH script for signing, dropping an existing signature block and locating the insert point used by
+    /// <c>wshext.dll</c>: the end of <c>.vbs</c> / <c>.js</c> scripts, or before the last <c>&lt;/package&gt;</c> (else
+    /// <c>&lt;/job&gt;</c>) of <c>.wsf</c> files (Rust <c>prepare_wsh_for_signing</c>).
+    /// <para>
+    /// Scripts must be UTF-16 (with BOM), UTF-8 with BOM, or BOM-less text that Windows decodes the same way as UTF-8:
+    /// ASCII, or a <c>.wsf</c> whose XML declaration is absent or names UTF-8. BOM-less non-ASCII <c>.vbs</c> / <c>.js</c>
+    /// text is decoded by Windows with the system ANSI code page and is rejected.
+    /// </para>
+    /// </summary>
+    public static PreparedWshScript PrepareForSigning(ReadOnlySpan<byte> raw, string ext)
+    {
+        var kind = WshKindFromExt(ext) ?? throw new PsignException($"not a WSH script extension .{ext}");
+        WshTextEncoding encoding;
+        char[] units;
+        if (raw.StartsWith((ReadOnlySpan<byte>)[0xFF, 0xFE]))
+        {
+            if ((raw.Length - 2) % 2 != 0)
+            {
+                throw new PsignException("UTF-16LE WSH script has an odd byte length");
+            }
+
+            encoding = WshTextEncoding.Utf16Le;
+            units = PsScript.FileUtf16Units(raw);
+        }
+        else if (raw.StartsWith((ReadOnlySpan<byte>)[0xFE, 0xFF]))
+        {
+            if ((raw.Length - 2) % 2 != 0)
+            {
+                throw new PsignException("UTF-16BE WSH script has an odd byte length");
+            }
+
+            encoding = WshTextEncoding.Utf16Be;
+            units = PsScript.FileUtf16Units(raw);
+        }
+        else
+        {
+            var body = raw;
+            encoding = WshTextEncoding.Utf8;
+            if (raw.StartsWith((ReadOnlySpan<byte>)[0xEF, 0xBB, 0xBF]))
+            {
+                encoding = WshTextEncoding.Utf8Bom;
+                body = raw[3..];
+            }
+
+            var text = RustText.TryFromUtf8(body)
+                ?? throw new PsignException("WSH script is neither UTF-16 nor valid UTF-8; save it as UTF-8 with BOM or UTF-16");
+            if (encoding == WshTextEncoding.Utf8 && !IsAscii(text) && !WsfDeclaresUtf8(kind, text))
+            {
+                throw new PsignException(
+                    "WSH script has non-ASCII text without a byte order mark; Windows decodes it with the system ANSI code page, so save it as UTF-8 with BOM or UTF-16 before signing");
+            }
+
+            units = text.ToCharArray();
+        }
+
+        if (RustText.LastIndexOf(units, BeginMarker(kind)) >= 0)
+        {
+            try
+            {
+                units = StripWshSignatureUnits(units, kind).Stripped;
+            }
+            catch (PsignException e)
+            {
+                throw new PsignException($"remove existing WSH signature block: {e.Message}", e);
+            }
+        }
+
+        int insertAt;
+        if (kind == WshKind.Wsf)
+        {
+            insertAt = RustText.LastIndexOf(units, "</package>");
+            if (insertAt < 0)
+            {
+                insertAt = RustText.LastIndexOf(units, "</job>");
+            }
+
+            if (insertAt < 0)
+            {
+                throw new PsignException("WSF script has no </package> or </job> element to sign");
+            }
+        }
+        else
+        {
+            insertAt = units.Length;
+        }
+
+        return new PreparedWshScript(kind, encoding, units, insertAt);
+    }
+
+    private static bool IsAscii(string text)
+    {
+        foreach (char c in text)
+        {
+            if (c >= 0x80)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Whether a BOM-less <c>.wsf</c> is decoded as UTF-8 by Windows: no XML declaration, no <c>encoding</c>
+    /// pseudo-attribute, or <c>encoding="utf-8"</c> (Rust <c>wsf_declares_utf8</c>).
+    /// </summary>
+    internal static bool WsfDeclaresUtf8(WshKind kind, string text)
+    {
+        if (kind != WshKind.Wsf)
+        {
+            return false;
+        }
+
+        var trimmed = text.TrimStart();
+        if (!trimmed.StartsWith("<?xml", StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        var rest = trimmed["<?xml".Length..];
+        int close = rest.IndexOf("?>", StringComparison.Ordinal);
+        var decl = close >= 0 ? rest[..close] : rest;
+        var lower = RustText.ToAsciiLowercase(decl);
+        int at = lower.IndexOf("encoding", StringComparison.Ordinal);
+        if (at < 0)
+        {
+            return true;
+        }
+
+        var value = lower[(at + "encoding".Length)..].TrimStart().TrimStart('=').TrimStart().TrimStart('"', '\'');
+        int quote = value.IndexOfAny(['"', '\'']);
+        if (quote >= 0)
+        {
+            value = value[..quote];
+        }
+
+        return value is "utf-8" or "utf8";
+    }
+
+    /// <summary>
+    /// Format a PKCS#7 blob as a <c>wshext.dll</c> signature block: begin marker, base64 lines of 33 bytes (a final 1–2
+    /// byte remainder joins the previous line, as Windows does), end marker (Rust <c>format_wsh_signature_block</c>).
+    /// </summary>
+    public static string FormatSignatureBlock(WshKind kind, ReadOnlySpan<byte> pkcs7Der)
+    {
+        var prefix = SigLinePrefix(kind);
+        var block = new StringBuilder(BeginMarker(kind));
+        block.Append("\r\n");
+        var rest = pkcs7Der;
+        while (!rest.IsEmpty)
+        {
+            int take = rest.Length >= 36 ? 33 : rest.Length;
+            block.Append(prefix);
+            block.Append(Convert.ToBase64String(rest[..take]));
+            block.Append("\r\n");
+            rest = rest[take..];
+        }
+
+        block.Append(EndMarker(kind).AsSpan("\r\n".Length));
+        return block.ToString();
     }
 
     /// <summary>Rust <c>{:?}</c> rendering of a <c>&amp;str</c> (quoted; CR, LF, TAB, double quote and backslash escaped).</summary>

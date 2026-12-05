@@ -261,7 +261,7 @@ public sealed class PortableCertStore
             throw new PsignException($"resolve signing certificate SHA1 {thumbprint} in {loc.Scope}\\{loc.StoreName}", e);
         }
 
-        var cert = ParseX509(certDer, certPath);
+        _ = ParseX509(certDer, certPath);
         string keyText;
         try
         {
@@ -275,15 +275,26 @@ public sealed class PortableCertStore
         PrivateKeyMaterial key;
         try
         {
-            key = PrivateKeyMaterial.FromPkcs8Pem(keyText);
+            key = CanonicalPkcs8KeyForCertificate(keyText, certDer);
         }
         catch (PsignException e)
         {
             throw new PsignException($"parse private key '{keyPath}'; expected PEM unencrypted PKCS#8 (BEGIN PRIVATE KEY)", e);
         }
 
-        key.EnsureMatchesCertificate(cert);
         return new CertStoreSigningIdentity(thumbprint, loc.Scope, loc.StoreName, loc.StoreDir, certPath, keyPath, certDer, key);
+    }
+
+    /// <summary>
+    /// Validate an unencrypted PKCS#8 PEM private key (RSA, EC, or pure ML-DSA) against the public key of
+    /// <paramref name="certDer"/> and return it in canonical form (Rust <c>canonical_pkcs8_key_pem_for_cert</c>; ML-DSA keys
+    /// keep their seed form when the PEM carries the seed, otherwise the expanded key).
+    /// </summary>
+    public static PrivateKeyMaterial CanonicalPkcs8KeyForCertificate(string pem, byte[] certDer)
+    {
+        var key = PrivateKeyMaterial.FromPkcs8Pem(pem);
+        Pkcs12Identity.EnsureKeyMatchesCertificate(certDer, key);
+        return key;
     }
 
     /// <summary>Import a DER / PEM certificate and optional PKCS#8 PEM key (Rust <c>import_cert</c>).</summary>
@@ -299,8 +310,26 @@ public sealed class PortableCertStore
         var keyImported = false;
         if (keyPath is not null)
         {
-            var key = PrivateKeyLoader.LoadPkcs8KeyPemFile(keyPath);
-            Pkcs12Identity.EnsureKeyMatchesCertificate(der, key);
+            string keyText;
+            try
+            {
+                keyText = File.ReadAllText(keyPath);
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+            {
+                throw new PsignException($"read private key '{keyPath}'", e);
+            }
+
+            PrivateKeyMaterial key;
+            try
+            {
+                key = CanonicalPkcs8KeyForCertificate(keyText, der);
+            }
+            catch (PsignException e)
+            {
+                throw new PsignException($"parse private key '{keyPath}'; expected PEM unencrypted PKCS#8 (BEGIN PRIVATE KEY)", e);
+            }
+
             storedKeyPath = loc.KeyPath(thumbprint);
             keyImported = WriteKeyIfNeeded(storedKeyPath, Encoding.ASCII.GetBytes(key.ToPkcs8Pem()));
         }

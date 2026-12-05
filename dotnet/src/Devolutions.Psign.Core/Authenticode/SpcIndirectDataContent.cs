@@ -16,14 +16,19 @@ public sealed class SpcIndirectDataContent
         0x3e, 0x00, 0x3e, 0x00, 0x3e,
     ];
 
-    /// <summary>Stable CAB <c>SpcLink</c> value DER observed in Windows CAB Authenticode signatures.</summary>
-    public static ReadOnlySpan<byte> SpcCabLinkValueDer =>
+    /// <summary>
+    /// <c>SpcSerializedObject.classId</c> of the CAB <c>SpcLink</c> moniker written by Windows CAB SIP signing (Rust
+    /// <c>SPC_CAB_SERIALIZED_OBJECT_CLASS_ID</c>).
+    /// </summary>
+    public static ReadOnlySpan<byte> SpcCabSerializedObjectClassId =>
     [
-        0xa1, 0x48, 0x04, 0x10, 0xa6, 0xb5, 0x86, 0xd5, 0xb4, 0xa1, 0x24, 0x66, 0xae, 0x05, 0xa2, 0x17,
-        0xda, 0x8e, 0x60, 0xd6, 0x04, 0x34, 0x31, 0x32, 0x30, 0x30, 0x06, 0x0a, 0x2b, 0x06, 0x01, 0x04,
-        0x01, 0x82, 0x37, 0x02, 0x05, 0x01, 0x31, 0x22, 0x04, 0x20, 0x1f, 0xa1, 0x2d, 0xdc, 0xd1, 0x11,
-        0x50, 0x32, 0xe8, 0x90, 0x3f, 0x91, 0x52, 0x54, 0xb2, 0x19, 0x3a, 0x87, 0x34, 0xb1, 0x7e, 0x92,
-        0x10, 0xd5, 0x52, 0x10, 0x8b, 0x77, 0x16, 0xee, 0x52, 0x9b,
+        0xa6, 0xb5, 0x86, 0xd5, 0xb4, 0xa1, 0x24, 0x66, 0xae, 0x05, 0xa2, 0x17, 0xda, 0x8e, 0x60, 0xd6,
+    ];
+
+    /// <summary><c>EsdSip.dll</c> SIP GUID <c>{9F3053C5-439D-4BF7-8A77-04F0450A1D9F}</c> in <c>SpcSigInfo</c> octet order.</summary>
+    public static ReadOnlySpan<byte> EsdSipGuid =>
+    [
+        0xc5, 0x53, 0x30, 0x9f, 0x9d, 0x43, 0xf7, 0x4b, 0x8a, 0x77, 0x04, 0xf0, 0x45, 0x0a, 0x1d, 0x9f,
     ];
 
     /// <summary>Stable MSI / MSIX <c>SpcSigInfo</c> value DER.</summary>
@@ -162,9 +167,188 @@ public sealed class SpcIndirectDataContent
     public static SpcIndirectDataContent ForPe(AuthenticodeHashKind kind, byte[] digest) =>
         Build(kind, digest, Oids.SpcPeImageData, Der.EncodeTlv(0x30, SpcPeImageDataValue), "PE");
 
-    /// <summary>CAB <c>SpcIndirectDataContent</c>.</summary>
-    public static SpcIndirectDataContent ForCab(AuthenticodeHashKind kind, byte[] digest) =>
-        Build(kind, digest, Oids.SpcLink, SpcCabLinkValueDer.ToArray(), "CAB");
+    /// <summary>
+    /// CAB <c>SpcIndirectDataContent</c> (Rust <c>cab_spc_indirect_data</c>). <paramref name="signatureOffset"/> is the
+    /// CAB reserve <c>sigpos</c> (equal to the signed <c>cbCabinet</c>); its little-endian <c>u32</c> encoding is hashed
+    /// with <paramref name="kind"/> into the <c>SpcLink</c> serialized object exactly as Windows CAB SIP signing does.
+    /// </summary>
+    public static SpcIndirectDataContent ForCab(AuthenticodeHashKind kind, byte[] digest, uint signatureOffset) =>
+        Build(kind, digest, Oids.SpcLink, CabSpcLinkValueDer(kind, signatureOffset), "CAB");
+
+    /// <summary>
+    /// <c>SpcLink ::= [1] SpcSerializedObject</c> value for CAB signatures (Rust <c>cab_spc_link_value_der</c>):
+    /// <c>classId</c> plus <c>serializedData = SET { SEQUENCE { 1.3.6.1.4.1.311.2.5.1, SET { OCTET STRING H(u32le(sigpos)) } } }</c>.
+    /// </summary>
+    public static byte[] CabSpcLinkValueDer(AuthenticodeHashKind kind, uint signatureOffset)
+    {
+        Span<byte> offset = stackalloc byte[4];
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(offset, signatureOffset);
+        var offsetDigest = kind.Hash(offset);
+        var attribute = Der.EncodeSequence(
+            Der.EncodeOid(Oids.SpcCabSignatureOffsetDigest),
+            Der.EncodeTlv(0x31, Der.EncodeTlv(0x04, offsetDigest)));
+        var serialized = Der.EncodeTlv(0x31, attribute);
+        byte[] classId = Der.EncodeTlv(0x04, SpcCabSerializedObjectClassId);
+        byte[] serializedData = Der.EncodeTlv(0x04, serialized);
+        return Der.EncodeTlv(0xa1, classId, serializedData);
+    }
+
+    /// <summary>
+    /// The signature-offset digest carried in a CAB <c>SpcLink</c> serialized object, or <c>null</c> when the
+    /// <c>SpcLink</c> is not a serialized object with <see cref="Oids.SpcCabSignatureOffsetDigest"/> (for example the
+    /// legacy <c>&lt;&lt;&lt;Obsolete&gt;&gt;&gt;</c> file link). Rust <c>cab_spc_link_signature_offset_digest</c>.
+    /// </summary>
+    public static byte[]? CabSpcLinkSignatureOffsetDigest(SpcIndirectDataContent indirect)
+    {
+        if (indirect.DataType != Oids.SpcLink || indirect.DataValue is not { } link)
+        {
+            return null;
+        }
+
+        var (tag, objStart, objEnd, _) = ReadTlv(link, 0, link.Length);
+        if (tag != 0xa1)
+        {
+            return null;
+        }
+
+        var (classTag, classStart, classEnd, rest) = ReadTlv(link, objStart, objEnd);
+        if (classTag != 0x04 || !link.AsSpan(classStart, classEnd - classStart).SequenceEqual(SpcCabSerializedObjectClassId))
+        {
+            return null;
+        }
+
+        var (serializedTag, serializedStart, serializedEnd, _) = ReadTlv(link, rest, objEnd);
+        if (serializedTag != 0x04)
+        {
+            throw new PsignException("CAB SpcSerializedObject serializedData is not an OCTET STRING");
+        }
+
+        var (setTag, attributes, attributesEnd, _) = ReadTlv(link, serializedStart, serializedEnd);
+        if (setTag != 0x31)
+        {
+            throw new PsignException("CAB SpcSerializedObject attributes are not a SET");
+        }
+
+        var oidContent = Der.EncodeOid(Oids.SpcCabSignatureOffsetDigest).AsSpan(2);
+        while (attributes < attributesEnd)
+        {
+            var (attrTag, attrStart, attrEnd, next) = ReadTlv(link, attributes, attributesEnd);
+            attributes = next;
+            if (attrTag != 0x30)
+            {
+                continue;
+            }
+
+            var (oidTag, oidStart, oidEnd, values) = ReadTlv(link, attrStart, attrEnd);
+            if (oidTag != 0x06 || !link.AsSpan(oidStart, oidEnd - oidStart).SequenceEqual(oidContent))
+            {
+                continue;
+            }
+
+            var (valuesTag, valuesStart, valuesEnd, _) = ReadTlv(link, values, attrEnd);
+            if (valuesTag != 0x31)
+            {
+                throw new PsignException("CAB signature-offset digest attribute values are not a SET");
+            }
+
+            var (digestTag, digestStart, digestEnd, _) = ReadTlv(link, valuesStart, valuesEnd);
+            if (digestTag != 0x04)
+            {
+                throw new PsignException("CAB signature-offset digest is not an OCTET STRING");
+            }
+
+            return link.AsSpan(digestStart, digestEnd - digestStart).ToArray();
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Minimal DER TLV split of <c>buf[start..end]</c> (Rust <c>der_read_tlv</c>): tag, value range and the offset of the
+    /// remaining input.
+    /// </summary>
+    private static (byte Tag, int ValueStart, int ValueEnd, int Next) ReadTlv(byte[] buf, int start, int end)
+    {
+        if (end - start < 2)
+        {
+            throw new PsignException("truncated DER");
+        }
+
+        byte tag = buf[start];
+        byte first = buf[start + 1];
+        int pos = start + 2;
+        long len;
+        if (first < 0x80)
+        {
+            len = first;
+        }
+        else
+        {
+            int n = first & 0x7f;
+            if (n == 0 || n > 4 || end - pos < n)
+            {
+                throw new PsignException("unsupported DER length");
+            }
+
+            len = 0;
+            for (int i = 0; i < n; i++)
+            {
+                len = (len << 8) | buf[pos + i];
+            }
+
+            pos += n;
+        }
+
+        if (end - pos < len)
+        {
+            throw new PsignException("truncated DER value");
+        }
+
+        return (tag, pos, pos + (int)len, pos + (int)len);
+    }
+
+    /// <summary>
+    /// <c>SpcSigInfo ::= SEQUENCE { dwSipVersion INTEGER, gSIPGuid OCTET STRING, five reserved INTEGER 0 }</c> (Rust
+    /// <c>spc_sig_info_value_der</c>).
+    /// </summary>
+    public static byte[] SpcSigInfoValueDer(uint sipVersion, ReadOnlySpan<byte> sipGuid)
+    {
+        Span<byte> be = stackalloc byte[4];
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(be, sipVersion);
+        int skip = 0;
+        while (skip < 3 && be[skip] == 0)
+        {
+            skip++;
+        }
+
+        var version = be[skip..].ToArray();
+        if ((version[0] & 0x80) != 0)
+        {
+            version = [0, .. version];
+        }
+
+        var items = new List<byte[]> { Der.EncodeTlv(0x02, version), Der.EncodeTlv(0x04, sipGuid) };
+        for (int i = 0; i < 5; i++)
+        {
+            items.Add(Der.EncodeTlv(0x02, new byte[] { 0 }));
+        }
+
+        return Der.EncodeSequence([.. items]);
+    }
+
+    /// <summary>
+    /// WSH (<c>.vbs</c> / <c>.js</c> / <c>.wsf</c>) script <c>SpcIndirectDataContent</c>: <c>SpcSigInfo</c> version 1 with
+    /// the <c>wshext.dll</c> SIP GUID of the script language (Rust <c>wsh_spc_indirect_data</c>).
+    /// </summary>
+    public static SpcIndirectDataContent ForWsh(Scripts.WshKind wshKind, AuthenticodeHashKind kind, byte[] digest) =>
+        Build(kind, digest, Oids.SpcSigInfo, SpcSigInfoValueDer(1, Scripts.WshScript.SipGuid(wshKind)), "WSH script");
+
+    /// <summary>
+    /// WIM / ESD image <c>SpcIndirectDataContent</c>: <c>SpcSigInfo</c> version <c>0x10000</c> with the <c>EsdSip.dll</c> SIP
+    /// GUID (Rust <c>wim_spc_indirect_data</c>).
+    /// </summary>
+    public static SpcIndirectDataContent ForWim(AuthenticodeHashKind kind, byte[] digest) =>
+        Build(kind, digest, Oids.SpcSigInfo, SpcSigInfoValueDer(0x0001_0000, EsdSipGuid), "WIM/ESD");
 
     /// <summary>MSI / MSP <c>SpcIndirectDataContent</c>.</summary>
     public static SpcIndirectDataContent ForMsi(AuthenticodeHashKind kind, byte[] digest) =>

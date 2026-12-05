@@ -2,6 +2,7 @@ using System.Formats.Asn1;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using Devolutions.Psign.Core;
+using Devolutions.Psign.Core.Crypto;
 using Devolutions.Psign.Core.X509;
 using Devolutions.Psign.Signing.Cms;
 using Devolutions.Psign.Signing.Internal;
@@ -14,22 +15,31 @@ public enum PrivateKeyAlgorithm
     Rsa,
     Ec,
     Other,
+
+    /// <summary>Pure ML-DSA-44/65/87 (FIPS 204, RFC 9881 <c>id-ml-dsa-*</c>).</summary>
+    MlDsa,
 }
 
 /// <summary>
 /// An unencrypted PKCS#8 private key in the canonical form psign writes (Rust <c>picky::key::PrivateKey</c>
-/// <c>to_pem_str</c>): attributes are dropped and RSA keys use <c>rsaEncryption</c> with <c>NULL</c> parameters.
+/// <c>to_pem_str</c>): attributes are dropped and RSA keys use <c>rsaEncryption</c> with <c>NULL</c> parameters. ML-DSA keys
+/// are re-encoded like Rust <c>MlDsaPrivateKey::to_pkcs8_der</c> (RFC 9881 <c>seed</c> form when the seed is known,
+/// otherwise <c>expandedKey</c>; no public key).
 /// </summary>
 public sealed class PrivateKeyMaterial
 {
     private readonly byte[] _privateKeyOctets;
 
-    private PrivateKeyMaterial(byte[] pkcs8Der, string algorithmOid, byte[] privateKeyOctets)
+    private PrivateKeyMaterial(byte[] pkcs8Der, string algorithmOid, byte[] privateKeyOctets, MlDsaPrivateKey? mlDsa = null)
     {
         Pkcs8Der = pkcs8Der;
         AlgorithmOid = algorithmOid;
         _privateKeyOctets = privateKeyOctets;
+        MlDsaKey = mlDsa;
     }
+
+    /// <summary>The parsed ML-DSA key when <see cref="Algorithm"/> is <see cref="PrivateKeyAlgorithm.MlDsa"/>.</summary>
+    public MlDsaPrivateKey? MlDsaKey { get; }
 
     /// <summary>Canonical PKCS#8 <c>PrivateKeyInfo</c> DER.</summary>
     public byte[] Pkcs8Der { get; }
@@ -38,16 +48,33 @@ public sealed class PrivateKeyMaterial
     public string AlgorithmOid { get; }
 
     /// <summary>Algorithm family.</summary>
-    public PrivateKeyAlgorithm Algorithm => AlgorithmOid switch
-    {
-        KeyOids.RsaEncryption => PrivateKeyAlgorithm.Rsa,
-        KeyOids.EcPublicKey => PrivateKeyAlgorithm.Ec,
-        _ => PrivateKeyAlgorithm.Other,
-    };
+    public PrivateKeyAlgorithm Algorithm => MlDsaKey is not null
+        ? PrivateKeyAlgorithm.MlDsa
+        : AlgorithmOid switch
+        {
+            KeyOids.RsaEncryption => PrivateKeyAlgorithm.Rsa,
+            KeyOids.EcPublicKey => PrivateKeyAlgorithm.Ec,
+            _ => PrivateKeyAlgorithm.Other,
+        };
 
-    /// <summary>Parse an unencrypted PKCS#8 <c>PrivateKeyInfo</c> and canonicalize it.</summary>
+    /// <summary>Wrap an ML-DSA key (canonical PKCS#8 from <see cref="MlDsaPrivateKey.ToPkcs8Der"/>).</summary>
+    public static PrivateKeyMaterial FromMlDsa(MlDsaPrivateKey key)
+    {
+        var der = key.ToPkcs8Der();
+        return new PrivateKeyMaterial(der, MlDsa.GetOid(key.ParameterSet), [], key);
+    }
+
+    /// <summary>
+    /// Parse an unencrypted PKCS#8 <c>PrivateKeyInfo</c> and canonicalize it. <c>id-ml-dsa-*</c> keys are decoded and
+    /// validated with <see cref="MlDsaPrivateKey.FromPkcs8Der"/>.
+    /// </summary>
     public static PrivateKeyMaterial FromPkcs8Der(ReadOnlySpan<byte> der)
     {
+        if (MlDsaPrivateKey.IsMlDsaPkcs8Der(der))
+        {
+            return FromMlDsa(MlDsaPrivateKey.FromPkcs8Der(der));
+        }
+
         try
         {
             var reader = new AsnReader(der.ToArray(), AsnEncodingRules.BER);
@@ -177,12 +204,20 @@ public sealed class PrivateKeyMaterial
         }
     }
 
-    /// <summary>RSA PKCS#1 v1.5 digest signer for this key (portable Authenticode signing supports RSA keys only).</summary>
+    /// <summary>
+    /// Signer for this key: RSA PKCS#1 v1.5 (<see cref="RsaDigestSigner"/>) or pure ML-DSA
+    /// (<see cref="MlDsaMessageSigner"/>, which signs the DER signed attributes).
+    /// </summary>
     public IDigestSigner CreateDigestSigner()
     {
+        if (MlDsaKey is { } mlDsa)
+        {
+            return new MlDsaMessageSigner(mlDsa);
+        }
+
         if (Algorithm != PrivateKeyAlgorithm.Rsa)
         {
-            throw new PsignException($"portable signing supports RSA private keys only (got {AlgorithmOid})");
+            throw new PsignException($"portable signing supports RSA and ML-DSA private keys only (got {AlgorithmOid})");
         }
 
         return new RsaDigestSigner(CreateRsa(), ownsKey: true);
@@ -195,6 +230,9 @@ public sealed class PrivateKeyMaterial
         {
             switch (Algorithm)
             {
+                case PrivateKeyAlgorithm.MlDsa:
+                    return MlDsaKey!.MatchesCertificate(cert);
+
                 case PrivateKeyAlgorithm.Rsa:
                     {
                         if (cert.PublicKeyAlgorithm.Oid != KeyOids.RsaEncryption)
@@ -241,6 +279,12 @@ public sealed class PrivateKeyMaterial
     /// <summary>Rust <c>key_matches_cert</c> / <c>ensure_key_matches_cert</c>.</summary>
     public void EnsureMatchesCertificate(CertificateInfo cert)
     {
+        if (MlDsaKey is { } mlDsa)
+        {
+            mlDsa.EnsureMatchesCertificate(cert);
+            return;
+        }
+
         if (!MatchesCertificate(cert))
         {
             throw new PsignException("private key does not match certificate public key");

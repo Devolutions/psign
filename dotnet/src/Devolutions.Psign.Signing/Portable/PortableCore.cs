@@ -99,6 +99,7 @@ public static partial class PortableCore
             "zip" => PortableFileFormat.Zip,
             "ps1" or "psm1" or "psd1" or "ps1xml" or "psc1" or "cdxml" or "mof" => PortableFileFormat.PowerShellScript,
             "vbs" or "vbe" or "js" or "jse" or "wsf" => PortableFileFormat.WshScript,
+            "wim" or "esd" => PortableFileFormat.Wim,
             _ => PortableFileFormat.Unknown,
         };
     }

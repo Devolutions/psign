@@ -50,14 +50,15 @@ const SPC_PE_IMAGE_DATA_VALUE: &[u8] = &[
     0x4f, 0x00, 0x62, 0x00, 0x73, 0x00, 0x6f, 0x00, 0x6c, 0x00, 0x65, 0x00, 0x74, 0x00, 0x65, 0x00,
     0x3e, 0x00, 0x3e, 0x00, 0x3e,
 ];
-/// Stable CAB `SpcLink` value DER observed in Windows CAB Authenticode signatures.
-const SPC_CAB_LINK_VALUE_DER: &[u8] = &[
-    0xa1, 0x48, 0x04, 0x10, 0xa6, 0xb5, 0x86, 0xd5, 0xb4, 0xa1, 0x24, 0x66, 0xae, 0x05, 0xa2, 0x17,
-    0xda, 0x8e, 0x60, 0xd6, 0x04, 0x34, 0x31, 0x32, 0x30, 0x30, 0x06, 0x0a, 0x2b, 0x06, 0x01, 0x04,
-    0x01, 0x82, 0x37, 0x02, 0x05, 0x01, 0x31, 0x22, 0x04, 0x20, 0x1f, 0xa1, 0x2d, 0xdc, 0xd1, 0x11,
-    0x50, 0x32, 0xe8, 0x90, 0x3f, 0x91, 0x52, 0x54, 0xb2, 0x19, 0x3a, 0x87, 0x34, 0xb1, 0x7e, 0x92,
-    0x10, 0xd5, 0x52, 0x10, 0x8b, 0x77, 0x16, 0xee, 0x52, 0x9b,
+/// `SpcSerializedObject.classId` of the CAB `SpcLink` moniker written by Windows CAB SIP signing.
+const SPC_CAB_SERIALIZED_OBJECT_CLASS_ID: [u8; 16] = [
+    0xa6, 0xb5, 0x86, 0xd5, 0xb4, 0xa1, 0x24, 0x66, 0xae, 0x05, 0xa2, 0x17, 0xda, 0x8e, 0x60, 0xd6,
 ];
+/// Attribute inside the CAB `SpcLink` serialized object whose value is the signing-digest hash of
+/// the little-endian `u32` signature offset (`cbCabinet` / reserve `sigpos`). Windows CAB SIP
+/// verification rejects a signature whose value does not match the file (`TRUST_E_BAD_DIGEST`).
+pub const SPC_CAB_SIGNATURE_OFFSET_DIGEST_OID: ObjectIdentifier =
+    ObjectIdentifier::new_unwrap("1.3.6.1.4.1.311.2.5.1");
 /// Stable MSI `SpcSigInfo` value DER observed in Windows MSI/MSP Authenticode signatures.
 const SPC_MSI_SIGINFO_VALUE_DER: &[u8] = &[
     0x30, 0x24, 0x02, 0x01, 0x02, 0x04, 0x10, 0xf1, 0x10, 0x0c, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc0,
@@ -71,6 +72,8 @@ const SPC_SCRIPT_SIGINFO_VALUE_DER: &[u8] = &[
     0x01, 0x00, 0x02, 0x01, 0x00, 0x02, 0x01, 0x00,
 ];
 
+/// `rsaEncryption` SubjectPublicKeyInfo algorithm OID.
+const RSA_ENCRYPTION_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.1");
 /// **`SignerInfo.digestAlgorithm`** / **`DigestInfo.digestAlgorithm`** SHA-1 OID.
 const DIGEST_OID_SHA1: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.14.3.2.26");
 /// SHA-256 OID (**`id-sha256`**).
@@ -241,17 +244,154 @@ pub fn pe_spc_indirect_data(
 }
 
 /// Build the Authenticode `SpcIndirectDataContent` for a CAB file digest.
+///
+/// `signature_offset` is the CAB reserve `sigpos` (equal to the signed `cbCabinet`); its
+/// little-endian `u32` encoding is hashed with `digest_algorithm` into the `SpcLink` serialized
+/// object exactly as Windows CAB SIP signing does.
 pub fn cab_spc_indirect_data(
     digest_algorithm: AuthenticodeSigningDigest,
     cab_digest: &[u8],
+    signature_offset: u32,
 ) -> Result<SpcIndirectDataContent> {
+    let link = cab_spc_link_value_der(digest_algorithm, signature_offset);
     spc_indirect_data(
         digest_algorithm,
         cab_digest,
         SPC_CAB_LINK_OBJID,
-        Any::from_der(SPC_CAB_LINK_VALUE_DER).map_err(|e| anyhow!("SPC_CAB_LINK Any: {e}"))?,
+        Any::from_der(&link).map_err(|e| anyhow!("SPC_CAB_LINK Any: {e}"))?,
         "CAB",
     )
+}
+
+/// Build the CAB `SpcIndirectDataContent` for an unsigned or signed CAB image (any existing
+/// signature is ignored, as it is replaced when signing).
+pub fn cab_authenticode_spc_indirect_data(
+    cab: &[u8],
+    digest_algorithm: AuthenticodeSigningDigest,
+) -> Result<SpcIndirectDataContent> {
+    let cab_digest = crate::cab_digest::cab_authenticode_digest_for_signing(
+        cab,
+        digest_algorithm.pe_hash_kind(),
+    )?;
+    let signature_offset = crate::cab_digest::cab_signature_offset_for_signing(cab)?;
+    cab_spc_indirect_data(digest_algorithm, &cab_digest, signature_offset)
+}
+
+fn der_length(len: usize, out: &mut Vec<u8>) {
+    if len < 0x80 {
+        out.push(len as u8);
+    } else {
+        let bytes = len.to_be_bytes();
+        let skip = bytes.iter().take_while(|b| **b == 0).count();
+        out.push(0x80 | (bytes.len() - skip) as u8);
+        out.extend_from_slice(&bytes[skip..]);
+    }
+}
+
+fn der_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(content.len() + 6);
+    out.push(tag);
+    der_length(content.len(), &mut out);
+    out.extend_from_slice(content);
+    out
+}
+
+/// `SpcLink ::= [1] SpcSerializedObject` value for CAB signatures.
+fn cab_spc_link_value_der(
+    digest_algorithm: AuthenticodeSigningDigest,
+    signature_offset: u32,
+) -> Vec<u8> {
+    let offset_digest = digest_algorithm.digest_bytes(&signature_offset.to_le_bytes());
+    let oid = SPC_CAB_SIGNATURE_OFFSET_DIGEST_OID.as_bytes();
+    let mut attribute = der_tlv(0x06, oid);
+    attribute.extend(der_tlv(0x31, &der_tlv(0x04, &offset_digest)));
+    let serialized = der_tlv(0x31, &der_tlv(0x30, &attribute));
+    let mut object = der_tlv(0x04, &SPC_CAB_SERIALIZED_OBJECT_CLASS_ID);
+    object.extend(der_tlv(0x04, &serialized));
+    der_tlv(0xa1, &object)
+}
+
+fn der_read_tlv(input: &[u8]) -> Result<(u8, &[u8], &[u8])> {
+    let (&tag, rest) = input
+        .split_first()
+        .ok_or_else(|| anyhow!("truncated DER"))?;
+    let (&first, rest) = rest.split_first().ok_or_else(|| anyhow!("truncated DER"))?;
+    let (len, rest) = if first < 0x80 {
+        (usize::from(first), rest)
+    } else {
+        let n = usize::from(first & 0x7f);
+        if n == 0 || n > 4 || rest.len() < n {
+            return Err(anyhow!("unsupported DER length"));
+        }
+        let len = rest[..n]
+            .iter()
+            .fold(0usize, |acc, b| (acc << 8) | usize::from(*b));
+        (len, &rest[n..])
+    };
+    if rest.len() < len {
+        return Err(anyhow!("truncated DER value"));
+    }
+    Ok((tag, &rest[..len], &rest[len..]))
+}
+
+/// The signature-offset digest carried in a CAB `SpcLink` serialized object, if present.
+///
+/// Returns `Ok(None)` when the `SpcLink` is not a serialized object with
+/// [`SPC_CAB_SIGNATURE_OFFSET_DIGEST_OID`] (for example the legacy `<<<Obsolete>>>` file link).
+pub fn cab_spc_link_signature_offset_digest(
+    indirect: &SpcIndirectDataContent,
+) -> Result<Option<Vec<u8>>> {
+    if indirect.data.value_type != SPC_CAB_LINK_OBJID {
+        return Ok(None);
+    }
+    let link = indirect
+        .data
+        .value
+        .to_der()
+        .map_err(|e| anyhow!("encode CAB SpcLink: {e}"))?;
+    let (tag, object, _) = der_read_tlv(&link)?;
+    if tag != 0xa1 {
+        return Ok(None);
+    }
+    let (tag, class_id, rest) = der_read_tlv(object)?;
+    if tag != 0x04 || class_id != SPC_CAB_SERIALIZED_OBJECT_CLASS_ID {
+        return Ok(None);
+    }
+    let (tag, serialized, _) = der_read_tlv(rest)?;
+    if tag != 0x04 {
+        return Err(anyhow!(
+            "CAB SpcSerializedObject serializedData is not an OCTET STRING"
+        ));
+    }
+    let (tag, mut attributes, _) = der_read_tlv(serialized)?;
+    if tag != 0x31 {
+        return Err(anyhow!("CAB SpcSerializedObject attributes are not a SET"));
+    }
+    while !attributes.is_empty() {
+        let (tag, attribute, rest) = der_read_tlv(attributes)?;
+        attributes = rest;
+        if tag != 0x30 {
+            continue;
+        }
+        let (tag, oid, values) = der_read_tlv(attribute)?;
+        if tag != 0x06 || oid != SPC_CAB_SIGNATURE_OFFSET_DIGEST_OID.as_bytes() {
+            continue;
+        }
+        let (tag, values, _) = der_read_tlv(values)?;
+        if tag != 0x31 {
+            return Err(anyhow!(
+                "CAB signature-offset digest attribute values are not a SET"
+            ));
+        }
+        let (tag, digest, _) = der_read_tlv(values)?;
+        if tag != 0x04 {
+            return Err(anyhow!(
+                "CAB signature-offset digest is not an OCTET STRING"
+            ));
+        }
+        return Ok(Some(digest.to_vec()));
+    }
+    Ok(None)
 }
 
 /// Build the Authenticode `SpcIndirectDataContent` for an MSI/MSP OLE package digest.
@@ -281,6 +421,70 @@ pub fn script_spc_indirect_data(
         Any::from_der(SPC_SCRIPT_SIGINFO_VALUE_DER)
             .map_err(|e| anyhow!("SPC_SCRIPT_SIGINFO Any: {e}"))?,
         "script",
+    )
+}
+
+/// `EsdSip.dll` SIP GUID `{9F3053C5-439D-4BF7-8A77-04F0450A1D9F}` in `SpcSigInfo` octet order.
+const ESD_SIP_GUID: [u8; 16] = [
+    0xc5, 0x53, 0x30, 0x9f, 0x9d, 0x43, 0xf7, 0x4b, 0x8a, 0x77, 0x04, 0xf0, 0x45, 0x0a, 0x1d, 0x9f,
+];
+
+/// `SpcSigInfo ::= SEQUENCE { dwSipVersion INTEGER, gSIPGuid OCTET STRING, five reserved INTEGER 0 }`.
+fn spc_sig_info_value_der(sip_version: u32, sip_guid: &[u8; 16]) -> Vec<u8> {
+    let version = sip_version.to_be_bytes();
+    let skip = version.iter().take_while(|b| **b == 0).count().min(3);
+    let mut version = version[skip..].to_vec();
+    if version[0] & 0x80 != 0 {
+        version.insert(0, 0);
+    }
+    let mut content = der_tlv(0x02, &version);
+    content.extend(der_tlv(0x04, sip_guid));
+    for _ in 0..5 {
+        content.extend(der_tlv(0x02, &[0]));
+    }
+    der_tlv(0x30, &content)
+}
+
+/// Build the Authenticode `SpcIndirectDataContent` for a WSH (`.vbs`/`.js`/`.wsf`) script digest
+/// (`SpcSigInfo` version 1 with the `wshext.dll` SIP GUID of the script language).
+pub fn wsh_spc_indirect_data(
+    kind: crate::wsh_script::WshKind,
+    digest_algorithm: AuthenticodeSigningDigest,
+    script_digest: &[u8],
+) -> Result<SpcIndirectDataContent> {
+    let value = spc_sig_info_value_der(1, &kind.sip_guid());
+    spc_indirect_data(
+        digest_algorithm,
+        script_digest,
+        SPC_MSI_SIGINFO_OBJID,
+        Any::from_der(&value).map_err(|e| anyhow!("WSH SpcSigInfo Any: {e}"))?,
+        "WSH script",
+    )
+}
+
+/// Build the WSH `SpcIndirectDataContent` for a script prepared with
+/// [`crate::wsh_script::prepare_wsh_for_signing`].
+pub fn wsh_authenticode_spc_indirect_data(
+    prepared: &crate::wsh_script::PreparedWshScript,
+    digest_algorithm: AuthenticodeSigningDigest,
+) -> Result<SpcIndirectDataContent> {
+    let digest = digest_algorithm.digest_bytes(&prepared.digest_payload());
+    wsh_spc_indirect_data(prepared.kind(), digest_algorithm, &digest)
+}
+
+/// Build the Authenticode `SpcIndirectDataContent` for a WIM/ESD image digest (`SpcSigInfo`
+/// version `0x10000` with the `EsdSip.dll` SIP GUID).
+pub fn wim_spc_indirect_data(
+    digest_algorithm: AuthenticodeSigningDigest,
+    image_digest: &[u8],
+) -> Result<SpcIndirectDataContent> {
+    let value = spc_sig_info_value_der(0x0001_0000, &ESD_SIP_GUID);
+    spc_indirect_data(
+        digest_algorithm,
+        image_digest,
+        SPC_MSI_SIGINFO_OBJID,
+        Any::from_der(&value).map_err(|e| anyhow!("WIM SpcSigInfo Any: {e}"))?,
+        "WIM/ESD",
     )
 }
 
@@ -318,11 +522,7 @@ pub fn create_cab_authenticode_pkcs7_der_rsa(
     chain_certs: Vec<Certificate>,
     private_key: RsaPrivateKey,
 ) -> Result<Vec<u8>> {
-    let cab_digest = crate::cab_digest::cab_authenticode_digest_for_signing(
-        cab_image,
-        digest_algorithm.pe_hash_kind(),
-    )?;
-    let indirect = cab_spc_indirect_data(digest_algorithm, &cab_digest)?;
+    let indirect = cab_authenticode_spc_indirect_data(cab_image, digest_algorithm)?;
     create_authenticode_pkcs7_der_rsa(
         indirect,
         digest_algorithm,
@@ -533,6 +733,40 @@ pub fn create_authenticode_pkcs7_der_with_rsa_signature(
     chain_certs: Vec<Certificate>,
     encrypted_digest: &[u8],
 ) -> Result<Vec<u8>> {
+    create_authenticode_pkcs7_der_with_signature(
+        indirect,
+        digest_algorithm,
+        signer_cert,
+        chain_certs,
+        encrypted_digest,
+        digest_algorithm.authenticode_rsa_signature_algorithm(),
+    )
+}
+
+/// DER `SignedAttributes` (`SET OF Attribute`) that an Authenticode signer signs for `indirect`.
+///
+/// RSA signers sign a digest of these octets ([`authenticode_remote_rsa_signed_attrs_digest`]);
+/// pure ML-DSA signers (RFC 9882) sign the octets themselves with an empty context string.
+pub fn authenticode_signed_attrs_der(
+    indirect: &SpcIndirectDataContent,
+    digest_algorithm: AuthenticodeSigningDigest,
+) -> Result<Vec<u8>> {
+    let attrs = authenticode_signed_attrs(indirect, digest_algorithm)?;
+    signed_attributes_der(&attrs)
+}
+
+/// Create PKCS#7 `ContentInfo(SignedData)` DER for Authenticode from an externally produced
+/// signature over [`authenticode_signed_attrs_der`] and the matching `SignerInfo.signatureAlgorithm`
+/// (for example [`crate::ml_dsa::MlDsaParameterSet::algorithm_identifier`]).
+pub fn create_authenticode_pkcs7_der_with_signature(
+    indirect: SpcIndirectDataContent,
+    digest_algorithm: AuthenticodeSigningDigest,
+    signer_cert: Certificate,
+    chain_certs: Vec<Certificate>,
+    signature: &[u8],
+    signature_algorithm: AlgorithmIdentifierOwned,
+) -> Result<Vec<u8>> {
+    let encrypted_digest = signature;
     let attrs = authenticode_signed_attrs(&indirect, digest_algorithm)?;
     let signer_id = SignerIdentifier::IssuerAndSerialNumber(IssuerAndSerialNumber {
         issuer: signer_cert.tbs_certificate.issuer.clone(),
@@ -543,7 +777,7 @@ pub fn create_authenticode_pkcs7_der_with_rsa_signature(
         sid: signer_id,
         digest_alg: digest_algorithm.authenticode_digest_algorithm(),
         signed_attrs: Some(attrs),
-        signature_algorithm: digest_algorithm.authenticode_rsa_signature_algorithm(),
+        signature_algorithm,
         signature: SignatureValue::new(encrypted_digest.to_vec())
             .map_err(|e| anyhow!("SignerInfo.signature OCTET STRING: {e}"))?,
         unsigned_attrs: None,
@@ -627,6 +861,11 @@ pub fn pkcs7_signed_attrs_digest(
     Ok(digest_algorithm.digest_bytes(&der))
 }
 
+/// DER `SignedAttributes` (`SET OF Attribute`) — the message a pure ML-DSA signer signs (RFC 9882).
+pub fn pkcs7_signed_attrs_der(attrs: &SignedAttributes) -> Result<Vec<u8>> {
+    signed_attributes_der(attrs)
+}
+
 /// Create generic PKCS#7 `ContentInfo(SignedData)` DER from externally produced RSA signature bytes.
 ///
 /// `econtent_der` must be one complete DER TLV for the value whose digest appears in PKCS#9
@@ -677,6 +916,19 @@ pub struct Pkcs7SignedDataDerInput<'a> {
 pub fn create_pkcs7_signed_data_der_with_signed_attrs_and_rsa_signature(
     input: Pkcs7SignedDataDerInput<'_>,
 ) -> Result<Vec<u8>> {
+    let signature_algorithm = input.digest_algorithm.rsa_digest_signature_algorithm();
+    create_pkcs7_signed_data_der_with_signed_attrs_and_signature(input, signature_algorithm)
+}
+
+/// Create generic PKCS#7 `ContentInfo(SignedData)` DER from an externally produced signature over
+/// the DER `signed_attrs` (see [`pkcs7_signed_attrs`]) and the matching `SignerInfo.signatureAlgorithm`.
+///
+/// For ML-DSA (RFC 9882) `input.encrypted_digest` holds the pure ML-DSA signature of the DER
+/// `SignedAttributes` and `signature_algorithm` is the `id-ml-dsa-*` identifier with absent parameters.
+pub fn create_pkcs7_signed_data_der_with_signed_attrs_and_signature(
+    input: Pkcs7SignedDataDerInput<'_>,
+    signature_algorithm: AlgorithmIdentifierOwned,
+) -> Result<Vec<u8>> {
     let signer_id = SignerIdentifier::IssuerAndSerialNumber(IssuerAndSerialNumber {
         issuer: input.signer_cert.tbs_certificate.issuer.clone(),
         serial_number: input.signer_cert.tbs_certificate.serial_number.clone(),
@@ -686,7 +938,7 @@ pub fn create_pkcs7_signed_data_der_with_signed_attrs_and_rsa_signature(
         sid: signer_id,
         digest_alg: input.digest_algorithm.digest_algorithm(),
         signed_attrs: Some(input.signed_attrs),
-        signature_algorithm: input.digest_algorithm.rsa_digest_signature_algorithm(),
+        signature_algorithm,
         signature: SignatureValue::new(input.encrypted_digest.to_vec())
             .map_err(|e| anyhow!("SignerInfo.signature OCTET STRING: {e}"))?,
         unsigned_attrs: None,
@@ -1339,7 +1591,7 @@ pub fn verify_signed_data_authenticode_indirect_digest_and_rsa_sha256_pkcs1v15_s
     signer_index: usize,
     expected_subject_digest: &[u8],
 ) -> Result<()> {
-    let indirect = signed_data_spc_indirect_message_digest_octets(sd)?;
+    let indirect = signed_data_checked_spc_indirect_message_digest(sd, signer_index)?;
     if indirect.as_slice() != expected_subject_digest {
         return Err(anyhow!(
             "SpcIndirectData messageDigest does not match expected subject digest"
@@ -1376,6 +1628,7 @@ pub fn verify_signed_data_pkcs9_message_digest_and_rsa_sha256_pkcs1v15_signature
                 sd.signer_infos.0.len()
             )
         })?;
+    verify_signer_info_content_type_attribute(sd, si)?;
     let md = signer_info_pkcs9_message_digest_octets(si)?;
     if md.as_slice() != expected_content_digest {
         return Err(anyhow!(
@@ -1433,6 +1686,226 @@ fn verify_signed_data_rsa_sha256_pkcs1v15_signature(
     vk.verify_prehash(&prehash, &sig)
         .map_err(|e| anyhow!("RSA PKCS#1 v1.5 verify over signedAttrs (SHA-256): {e}"))?;
     Ok(())
+}
+
+/// Signature family of a CMS **`SignerInfo`** signer key.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CmsSignerKeyKind {
+    /// RSA (`rsaEncryption`) signer certificate.
+    Rsa,
+    /// Pure ML-DSA signer certificate (RFC 9882).
+    MlDsa(crate::ml_dsa::MlDsaParameterSet),
+    /// Anything else (ECDSA, EdDSA, …) — left to picky.
+    Other,
+}
+
+/// Classify the signer of **`SignerInfo`** at **`signer_index`** by its `signatureAlgorithm` and
+/// certificate public key (an ML-DSA `signatureAlgorithm` alone selects ML-DSA).
+pub fn signed_data_signer_key_kind(
+    sd: &SignedData,
+    signer_index: usize,
+) -> Result<CmsSignerKeyKind> {
+    let si = signer_info_at(sd, signer_index)?;
+    if let Some(set) = crate::ml_dsa::MlDsaParameterSet::from_oid(&si.signature_algorithm.oid) {
+        return Ok(CmsSignerKeyKind::MlDsa(set));
+    }
+    let cert = signed_data_certificate_for_signer_identifier(sd, &si.sid)?;
+    let spki = &cert.tbs_certificate.subject_public_key_info;
+    if let Some(set) = crate::ml_dsa::spki_parameter_set(spki) {
+        return Ok(CmsSignerKeyKind::MlDsa(set));
+    }
+    if spki.algorithm.oid == RSA_ENCRYPTION_OID {
+        return Ok(CmsSignerKeyKind::Rsa);
+    }
+    Ok(CmsSignerKeyKind::Other)
+}
+
+/// Whether the DER PKCS#7 / CMS `ContentInfo(SignedData)` has an ML-DSA primary signer.
+///
+/// Returns `false` (rather than an error) when the blob cannot be decoded with the `cms` crate.
+pub fn pkcs7_der_has_ml_dsa_signer(pkcs7_der: &[u8]) -> bool {
+    parse_pkcs7_signed_data_der(pkcs7_der)
+        .and_then(|sd| signed_data_signer_key_kind(&sd, 0))
+        .map(|kind| matches!(kind, CmsSignerKeyKind::MlDsa(_)))
+        .unwrap_or(false)
+}
+
+fn signer_info_at(sd: &SignedData, signer_index: usize) -> Result<&SignerInfo> {
+    sd.signer_infos
+        .0
+        .as_slice()
+        .get(signer_index)
+        .ok_or_else(|| {
+            anyhow!(
+                "SignerInfo index {signer_index} out of range (len {})",
+                sd.signer_infos.0.len()
+            )
+        })
+}
+
+/// Match **`expected_subject_digest`** against **`SpcIndirectData.messageDigest`**, check PKCS#9
+/// **`messageDigest`** against the encapsulated content hashed with **`SignerInfo.digestAlgorithm`**, then
+/// verify the **`SignerInfo`** signature with the signer certificate key.
+///
+/// RSA signers with SHA-256 keep the rules of
+/// [`verify_signed_data_authenticode_indirect_digest_and_rsa_sha256_pkcs1v15_signature`]; RSA signers
+/// with SHA-384/512 and pure ML-DSA-44/65/87 signers (RFC 9882) hash the encapsulated content with
+/// **`SignerInfo.digestAlgorithm`** (SHA-256/384/512).
+pub fn verify_signed_data_authenticode_indirect_digest_and_signature(
+    sd: &SignedData,
+    signer_index: usize,
+    expected_subject_digest: &[u8],
+) -> Result<()> {
+    let kind = signed_data_signer_key_kind(sd, signer_index)?;
+    if matches!(kind, CmsSignerKeyKind::MlDsa(_))
+        || rsa_signer_uses_sha384_or_sha512(sd, signer_index, kind)?
+    {
+        let indirect = signed_data_checked_spc_indirect_message_digest(sd, signer_index)?;
+        if indirect.as_slice() != expected_subject_digest {
+            return Err(anyhow!(
+                "SpcIndirectData messageDigest does not match expected subject digest"
+            ));
+        }
+        let si = signer_info_at(sd, signer_index)?;
+        let encap_any = sd
+            .encap_content_info
+            .econtent
+            .as_ref()
+            .ok_or_else(|| anyhow!("SignedData missing encapsulated content"))?;
+        let econtent_digest =
+            cms_digest_encapsulated_econtent_bytes(&si.digest_alg.oid, encap_any)?;
+        verify_signed_data_pkcs9_message_digest_and_signature(sd, signer_index, &econtent_digest)
+    } else {
+        verify_signed_data_authenticode_indirect_digest_and_rsa_sha256_pkcs1v15_signature(
+            sd,
+            signer_index,
+            expected_subject_digest,
+        )
+    }
+}
+
+/// Match PKCS#9 **`messageDigest`** against `expected_content_digest`, then verify the **`SignerInfo`**
+/// signature (RSA PKCS#1 v1.5 with SHA-256/384/512, or pure ML-DSA).
+pub fn verify_signed_data_pkcs9_message_digest_and_signature(
+    sd: &SignedData,
+    signer_index: usize,
+    expected_content_digest: &[u8],
+) -> Result<()> {
+    let kind = signed_data_signer_key_kind(sd, signer_index)?;
+    verify_signer_info_content_type_attribute(sd, signer_info_at(sd, signer_index)?)?;
+    match kind {
+        CmsSignerKeyKind::MlDsa(_) => {
+            let si = signer_info_at(sd, signer_index)?;
+            let md = signer_info_pkcs9_message_digest_octets(si)?;
+            if md.as_slice() != expected_content_digest {
+                return Err(anyhow!(
+                    "PKCS#9 messageDigest does not match expected content digest"
+                ));
+            }
+            verify_signed_data_ml_dsa_signature(sd, signer_index)
+        }
+        CmsSignerKeyKind::Rsa if rsa_signer_uses_sha384_or_sha512(sd, signer_index, kind)? => {
+            let si = signer_info_at(sd, signer_index)?;
+            let md = signer_info_pkcs9_message_digest_octets(si)?;
+            if md.as_slice() != expected_content_digest {
+                return Err(anyhow!(
+                    "PKCS#9 messageDigest does not match expected content digest"
+                ));
+            }
+            verify_signed_data_rsa_sha384_or_sha512_pkcs1v15_signature(sd, signer_index)
+        }
+        _ => verify_signed_data_pkcs9_message_digest_and_rsa_sha256_pkcs1v15_signature(
+            sd,
+            signer_index,
+            expected_content_digest,
+        ),
+    }
+}
+
+fn rsa_signer_uses_sha384_or_sha512(
+    sd: &SignedData,
+    signer_index: usize,
+    kind: CmsSignerKeyKind,
+) -> Result<bool> {
+    if kind != CmsSignerKeyKind::Rsa {
+        return Ok(false);
+    }
+    let oid = signer_info_at(sd, signer_index)?.digest_alg.oid;
+    Ok(oid == DIGEST_OID_SHA384 || oid == DIGEST_OID_SHA512)
+}
+
+/// RSA PKCS#1 v1.5 over authenticated **`signedAttrs`** with a SHA-384 or SHA-512
+/// **`SignerInfo.digestAlgorithm`** (what `signtool /fd sha384|sha512` and psign produce).
+fn verify_signed_data_rsa_sha384_or_sha512_pkcs1v15_signature(
+    sd: &SignedData,
+    signer_index: usize,
+) -> Result<()> {
+    use rsa::pkcs1v15::{Signature, VerifyingKey};
+    use rsa::pkcs8::DecodePublicKey;
+    use rsa::signature::hazmat::PrehashVerifier;
+
+    let si = signer_info_at(sd, signer_index)?;
+    let cert = signed_data_certificate_for_signer_identifier(sd, &si.sid)?;
+    let spki_der = cert
+        .tbs_certificate
+        .subject_public_key_info
+        .to_der()
+        .map_err(|e| anyhow!("encode SubjectPublicKeyInfo: {e}"))?;
+    let pk = rsa::RsaPublicKey::from_public_key_der(&spki_der)
+        .map_err(|e| anyhow!("RSA public key from certificate: {e}"))?;
+    let attrs = signer_info_signed_attributes_sequence_der(si)?;
+    let sig = Signature::try_from(si.signature.as_bytes())
+        .map_err(|e| anyhow!("SignerInfo.signature PKCS#1 v1.5 octets: {e}"))?;
+    if si.digest_alg.oid == DIGEST_OID_SHA384 {
+        VerifyingKey::<Sha384>::new(pk)
+            .verify_prehash(&Sha384::digest(&attrs), &sig)
+            .map_err(|e| anyhow!("RSA PKCS#1 v1.5 verify over signedAttrs (SHA-384): {e}"))
+    } else {
+        VerifyingKey::<Sha512>::new(pk)
+            .verify_prehash(&Sha512::digest(&attrs), &sig)
+            .map_err(|e| anyhow!("RSA PKCS#1 v1.5 verify over signedAttrs (SHA-512): {e}"))
+    }
+}
+
+/// Verify a pure ML-DSA **`SignerInfo.signature`** (RFC 9882): the message is the DER
+/// **`SignedAttributes`** when present (always the case for Authenticode), otherwise the encapsulated
+/// content octets. **`SignerInfo.digestAlgorithm`** must be SHA-256, SHA-384, or SHA-512.
+pub fn verify_signed_data_ml_dsa_signature(sd: &SignedData, signer_index: usize) -> Result<()> {
+    let si = signer_info_at(sd, signer_index)?;
+    let digest_oid = si.digest_alg.oid;
+    if digest_oid != DIGEST_OID_SHA256
+        && digest_oid != DIGEST_OID_SHA384
+        && digest_oid != DIGEST_OID_SHA512
+    {
+        return Err(anyhow!(
+            "ML-DSA SignerInfo digestAlgorithm must be SHA-256, SHA-384, or SHA-512 (got {digest_oid})"
+        ));
+    }
+    let cert = signed_data_certificate_for_signer_identifier(sd, &si.sid)?;
+    let message = match &si.signed_attrs {
+        Some(_) => signer_info_signed_attributes_sequence_der(si)?,
+        None if sd.encap_content_info.econtent_type.to_string() != PKCS7_ID_DATA_OID => {
+            return Err(anyhow!(
+                "ML-DSA SignerInfo without signedAttrs is only allowed for id-data content (got {})",
+                sd.encap_content_info.econtent_type
+            ));
+        }
+        None => sd
+            .encap_content_info
+            .econtent
+            .as_ref()
+            .map(|any| any.value().to_vec())
+            .ok_or_else(|| {
+                anyhow!("ML-DSA SignerInfo without signedAttrs requires encapsulated content")
+            })?,
+    };
+    crate::ml_dsa::verify_with_spki(
+        &cert.tbs_certificate.subject_public_key_info,
+        &si.signature_algorithm,
+        &message,
+        si.signature.as_bytes(),
+    )
+    .map_err(|e| anyhow!("ML-DSA verify over signedAttrs: {e}"))
 }
 
 /// Decode **`SpcIndirectDataContent`** from the **`pkcs7_index`**-th embedded **`WIN_CERT_TYPE_PKCS_SIGNED_DATA`** PKCS#7 (**`0`** = first), certificate-table order.
@@ -1547,8 +2020,20 @@ pub fn signer_info_pkcs9_message_digest_octets(si: &SignerInfo) -> Result<Vec<u8
         .signed_attrs
         .as_ref()
         .ok_or_else(|| anyhow!("SignerInfo has no authenticated attributes"))?;
+    let mut found = None;
     for attr in attrs.iter() {
         if attr.oid == PKCS9_MESSAGE_DIGEST_OID {
+            if found.is_some() {
+                return Err(anyhow!(
+                    "SignerInfo has more than one PKCS#9 messageDigest attribute"
+                ));
+            }
+            if attr.values.len() != 1 {
+                return Err(anyhow!(
+                    "PKCS#9 messageDigest attribute must have exactly one value (got {})",
+                    attr.values.len()
+                ));
+            }
             let any = attr
                 .values
                 .get(0)
@@ -1556,10 +2041,84 @@ pub fn signer_info_pkcs9_message_digest_octets(si: &SignerInfo) -> Result<Vec<u8
             let oct = any
                 .decode_as::<OctetString>()
                 .map_err(|e| anyhow!("messageDigest attribute OCTET STRING: {e}"))?;
-            return Ok(oct.as_bytes().to_vec());
+            found = Some(oct.as_bytes().to_vec());
         }
     }
-    Err(anyhow!("PKCS#9 messageDigest attribute not found"))
+    found.ok_or_else(|| anyhow!("PKCS#9 messageDigest attribute not found"))
+}
+
+/// RFC 5652 §11.1: when **`signedAttrs`** are present they must carry exactly one single-valued PKCS#9
+/// **`contentType`** attribute equal to **`encapContentInfo.eContentType`**.
+pub fn verify_signer_info_content_type_attribute(sd: &SignedData, si: &SignerInfo) -> Result<()> {
+    let Some(attrs) = si.signed_attrs.as_ref() else {
+        return Ok(());
+    };
+    let mut content_type = None;
+    for attr in attrs.iter() {
+        if attr.oid == PKCS9_CONTENT_TYPE_OID {
+            if content_type.is_some() {
+                return Err(anyhow!(
+                    "SignerInfo has more than one PKCS#9 contentType attribute"
+                ));
+            }
+            if attr.values.len() != 1 {
+                return Err(anyhow!(
+                    "PKCS#9 contentType attribute must have exactly one value (got {})",
+                    attr.values.len()
+                ));
+            }
+            let any = attr
+                .values
+                .get(0)
+                .ok_or_else(|| anyhow!("contentType attribute has empty SET"))?;
+            content_type = Some(
+                any.decode_as::<ObjectIdentifier>()
+                    .map_err(|e| anyhow!("contentType attribute OBJECT IDENTIFIER: {e}"))?,
+            );
+        }
+    }
+    let content_type =
+        content_type.ok_or_else(|| anyhow!("PKCS#9 contentType attribute not found"))?;
+    if content_type != sd.encap_content_info.econtent_type {
+        return Err(anyhow!(
+            "PKCS#9 contentType {content_type} does not match eContentType {}",
+            sd.encap_content_info.econtent_type
+        ));
+    }
+    Ok(())
+}
+
+/// **`SpcIndirectData.messageDigest.digest`** for **`SignerInfo`** at **`signer_index`**, after checking that
+/// **`eContentType`** is **`SPC_INDIRECT_DATA_OBJID`** and that the indirect digest algorithm matches
+/// **`SignerInfo.digestAlgorithm`**.
+fn signed_data_checked_spc_indirect_message_digest(
+    sd: &SignedData,
+    signer_index: usize,
+) -> Result<Vec<u8>> {
+    if sd.encap_content_info.econtent_type != authenticode::SPC_INDIRECT_DATA_OBJID {
+        return Err(anyhow!(
+            "Authenticode eContentType must be SpcIndirectDataContent {} (got {})",
+            authenticode::SPC_INDIRECT_DATA_OBJID,
+            sd.encap_content_info.econtent_type
+        ));
+    }
+    let encap_any = sd
+        .encap_content_info
+        .econtent
+        .as_ref()
+        .ok_or_else(|| anyhow!("SignedData missing encapsulated content"))?;
+    let indirect = encap_any
+        .decode_as::<SpcIndirectDataContent>()
+        .map_err(|e| anyhow!("SpcIndirectDataContent: {e}"))?;
+    let si = signer_info_at(sd, signer_index)?;
+    if indirect.message_digest.digest_algorithm.oid != si.digest_alg.oid {
+        return Err(anyhow!(
+            "SpcIndirectData digest algorithm {} does not match SignerInfo digestAlgorithm {}",
+            indirect.message_digest.digest_algorithm.oid,
+            si.digest_alg.oid
+        ));
+    }
+    Ok(indirect.message_digest.digest.as_bytes().to_vec())
 }
 
 /// DER **`SET OF Attribute`** for **`SignerInfo.signedAttrs`** (**inner value only** — **no** **`[0]` IMPLICIT** wrapper).
@@ -1976,6 +2535,181 @@ mod tests {
     use authenticode::SpcIndirectDataContent;
     use cms::signed_data::SignedAttributes;
     use der::Decode;
+
+    #[test]
+    fn cab_spc_link_carries_signature_offset_digest() {
+        // Vector from a native signtool /fd sha384 CAB whose signature starts at offset 131.
+        let indirect =
+            cab_spc_indirect_data(AuthenticodeSigningDigest::Sha384, &[0x11; 48], 131).unwrap();
+        let offset_digest = cab_spc_link_signature_offset_digest(&indirect)
+            .unwrap()
+            .expect("CAB SpcLink offset digest");
+        assert_eq!(offset_digest, Sha384::digest(131u32.to_le_bytes()).to_vec());
+        assert_eq!(&offset_digest[..4], &[0xED, 0x29, 0x0F, 0xF7]);
+
+        let pe = pe_spc_indirect_data(AuthenticodeSigningDigest::Sha256, &[0; 32]).unwrap();
+        assert_eq!(cab_spc_link_signature_offset_digest(&pe).unwrap(), None);
+    }
+
+    fn tiny32_signed_data() -> SignedData {
+        let pe_bytes =
+            include_bytes!("../../../tests/fixtures/pe-authenticode-upstream/tiny32.signed.efi");
+        let pkcs7 = crate::verify_pe::pe_nth_pkcs7_signed_data_der(pe_bytes, 0).expect("pkcs7");
+        parse_pkcs7_signed_data_der(&pkcs7).expect("SignedData")
+    }
+
+    /// Replace the only SignerInfo with `edit(signer_info)`.
+    fn with_signer_info(sd: &SignedData, edit: impl FnOnce(&mut SignerInfo)) -> SignedData {
+        let mut si = sd.signer_infos.0.as_slice()[0].clone();
+        edit(&mut si);
+        let mut out = sd.clone();
+        out.signer_infos = SignerInfos(SetOfVec::try_from(vec![si]).unwrap());
+        out
+    }
+
+    /// Replace the signed attributes of the only SignerInfo with `edit(attributes)`.
+    fn with_signed_attrs(sd: &SignedData, edit: impl FnOnce(&mut Vec<Attribute>)) -> SignedData {
+        with_signer_info(sd, |si| {
+            let mut attrs: Vec<Attribute> =
+                si.signed_attrs.as_ref().unwrap().iter().cloned().collect();
+            edit(&mut attrs);
+            si.signed_attrs = Some(SetOfVec::try_from(attrs).unwrap());
+        })
+    }
+
+    fn attr_values(values: Vec<Any>) -> SetOfVec<Any> {
+        SetOfVec::try_from(values).unwrap()
+    }
+
+    fn first_signer(sd: &SignedData) -> &SignerInfo {
+        sd.signer_infos.0.as_slice().first().unwrap()
+    }
+
+    #[test]
+    fn content_type_attribute_must_be_single_and_match_econtent_type() {
+        let sd = tiny32_signed_data();
+        verify_signer_info_content_type_attribute(&sd, first_signer(&sd)).expect("fixture");
+
+        let missing = with_signed_attrs(&sd, |attrs| {
+            attrs.retain(|a| a.oid != PKCS9_CONTENT_TYPE_OID)
+        });
+        let err = verify_signer_info_content_type_attribute(&missing, first_signer(&missing))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("contentType attribute not found"),
+            "{err:#}"
+        );
+
+        let id_data = ObjectIdentifier::new_unwrap(PKCS7_ID_DATA_OID);
+        let wrong = with_signed_attrs(&sd, |attrs| {
+            for a in attrs.iter_mut().filter(|a| a.oid == PKCS9_CONTENT_TYPE_OID) {
+                a.values = attr_values(vec![Any::encode_from(&id_data).unwrap()]);
+            }
+        });
+        let err =
+            verify_signer_info_content_type_attribute(&wrong, first_signer(&wrong)).unwrap_err();
+        assert!(
+            err.to_string().contains("does not match eContentType"),
+            "{err:#}"
+        );
+        // The full Authenticode verifier rejects it before the signature check.
+        let err =
+            verify_signed_data_pkcs9_message_digest_and_signature(&wrong, 0, &[0; 32]).unwrap_err();
+        assert!(
+            err.to_string().contains("does not match eContentType"),
+            "{err:#}"
+        );
+
+        let multi_valued = with_signed_attrs(&sd, |attrs| {
+            for a in attrs.iter_mut().filter(|a| a.oid == PKCS9_CONTENT_TYPE_OID) {
+                a.values = attr_values(vec![
+                    Any::encode_from(&authenticode::SPC_INDIRECT_DATA_OBJID).unwrap(),
+                    Any::encode_from(&id_data).unwrap(),
+                ]);
+            }
+        });
+        let err =
+            verify_signer_info_content_type_attribute(&multi_valued, first_signer(&multi_valued))
+                .unwrap_err();
+        assert!(err.to_string().contains("exactly one value"), "{err:#}");
+
+        let duplicated = with_signed_attrs(&sd, |attrs| {
+            attrs.push(Attribute {
+                oid: PKCS9_CONTENT_TYPE_OID,
+                values: attr_values(vec![Any::encode_from(&id_data).unwrap()]),
+            })
+        });
+        let err = verify_signer_info_content_type_attribute(&duplicated, first_signer(&duplicated))
+            .unwrap_err();
+        assert!(err.to_string().contains("more than one"), "{err:#}");
+    }
+
+    #[test]
+    fn message_digest_attribute_must_be_single_and_single_valued() {
+        let sd = tiny32_signed_data();
+        signer_info_pkcs9_message_digest_octets(first_signer(&sd)).expect("fixture");
+
+        let octets = |b: u8| Any::encode_from(&OctetString::new(vec![b; 32]).unwrap()).unwrap();
+        let multi_valued = with_signed_attrs(&sd, |attrs| {
+            for a in attrs
+                .iter_mut()
+                .filter(|a| a.oid == PKCS9_MESSAGE_DIGEST_OID)
+            {
+                a.values = attr_values(vec![octets(1), octets(2)]);
+            }
+        });
+        let err = signer_info_pkcs9_message_digest_octets(first_signer(&multi_valued)).unwrap_err();
+        assert!(err.to_string().contains("exactly one value"), "{err:#}");
+
+        let duplicated = with_signed_attrs(&sd, |attrs| {
+            attrs.push(Attribute {
+                oid: PKCS9_MESSAGE_DIGEST_OID,
+                values: attr_values(vec![octets(3)]),
+            })
+        });
+        let err = signer_info_pkcs9_message_digest_octets(first_signer(&duplicated)).unwrap_err();
+        assert!(err.to_string().contains("more than one"), "{err:#}");
+    }
+
+    #[test]
+    fn authenticode_indirect_digest_algorithm_and_content_type_are_bound() {
+        let sd = tiny32_signed_data();
+        let digest = signed_data_checked_spc_indirect_message_digest(&sd, 0).expect("fixture");
+        verify_signed_data_authenticode_indirect_digest_and_signature(&sd, 0, &digest)
+            .expect("fixture verifies");
+
+        let mismatched = with_signer_info(&sd, |si| si.digest_alg.oid = DIGEST_OID_SHA384);
+        let err = signed_data_checked_spc_indirect_message_digest(&mismatched, 0).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("does not match SignerInfo digestAlgorithm"),
+            "{err:#}"
+        );
+        assert!(
+            verify_signed_data_authenticode_indirect_digest_and_signature(&mismatched, 0, &digest)
+                .is_err()
+        );
+
+        let mut not_indirect = sd.clone();
+        not_indirect.encap_content_info.econtent_type =
+            ObjectIdentifier::new_unwrap(PKCS7_ID_DATA_OID);
+        let err = signed_data_checked_spc_indirect_message_digest(&not_indirect, 0).unwrap_err();
+        assert!(
+            err.to_string().contains("must be SpcIndirectDataContent"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn signer_without_signed_attrs_is_only_allowed_for_id_data() {
+        let sd = tiny32_signed_data();
+        let no_attrs = with_signer_info(&sd, |si| si.signed_attrs = None);
+        let err = verify_signed_data_ml_dsa_signature(&no_attrs, 0).unwrap_err();
+        assert!(
+            err.to_string().contains("only allowed for id-data content"),
+            "{err:#}"
+        );
+    }
 
     #[test]
     fn signed_data_oid_matches_rfc_display_form() {

@@ -3,13 +3,28 @@ using Devolutions.Psign.Core;
 using Devolutions.Psign.Core.Asn1;
 using Devolutions.Psign.Core.Authenticode;
 using Devolutions.Psign.Core.Cms;
+using Devolutions.Psign.Core.Crypto;
 using Devolutions.Psign.Core.X509;
 
 namespace Devolutions.Psign.Verification;
 
+/// <summary>Signature family of a CMS <c>SignerInfo</c> signer key (Rust <c>pkcs7::CmsSignerKeyKind</c>).</summary>
+internal enum CmsSignerKeyKind
+{
+    /// <summary>RSA (<c>rsaEncryption</c>) signer certificate.</summary>
+    Rsa,
+
+    /// <summary>Pure ML-DSA signer (RFC 9882).</summary>
+    MlDsa,
+
+    /// <summary>Anything else (ECDSA, EdDSA, ...).</summary>
+    Other,
+}
+
 /// <summary>
-/// CMS helpers from Rust <c>psign_sip_digest::pkcs7</c> used by the portable trust fallback paths (RSA / SHA-256
-/// <c>SignerInfo</c> verification over <c>signedAttrs</c>, digest bindings, signer certificate resolution).
+/// CMS helpers from Rust <c>psign_sip_digest::pkcs7</c> used by the portable trust fallback paths (RSA PKCS#1 v1.5 with
+/// SHA-256/384/512 or pure ML-DSA <c>SignerInfo</c> verification over <c>signedAttrs</c>, digest bindings, signer
+/// certificate resolution).
 /// </summary>
 internal static class CmsTrustHelpers
 {
@@ -55,6 +70,7 @@ internal static class CmsTrustHelpers
             throw new PsignException("SignerInfo has no authenticated attributes");
         }
 
+        byte[]? found = null;
         foreach (var attr in si.SignedAttributes)
         {
             if (attr.Oid != Oids.Pkcs9MessageDigest)
@@ -62,29 +78,121 @@ internal static class CmsTrustHelpers
                 continue;
             }
 
-            var values = Der.SortSetOf(attr.Values);
-            if (values.Count == 0)
+            if (found is not null)
             {
-                throw new PsignException("messageDigest attribute has empty SET");
+                throw new PsignException("SignerInfo has more than one PKCS#9 messageDigest attribute");
             }
 
-            var v = values[0];
+            if (attr.Values.Count != 1)
+            {
+                throw new PsignException($"PKCS#9 messageDigest attribute must have exactly one value (got {attr.Values.Count})");
+            }
+
+            var v = attr.Values[0];
             var t = Der.First(v);
             if (t is null || t.Value.Tag != 0x04 || t.Value.End != v.Length)
             {
                 throw new PsignException("messageDigest attribute OCTET STRING: unexpected ASN.1 DER tag");
             }
 
-            return t.Value.Value(v).ToArray();
+            found = t.Value.Value(v).ToArray();
         }
 
-        throw new PsignException("PKCS#9 messageDigest attribute not found");
+        return found ?? throw new PsignException("PKCS#9 messageDigest attribute not found");
+    }
+
+    /// <summary>
+    /// <c>verify_signer_info_content_type_attribute</c> (RFC 5652 section 11.1): when <c>signedAttrs</c> are present they
+    /// must carry exactly one single-valued PKCS#9 <c>contentType</c> attribute equal to <c>encapContentInfo.eContentType</c>.
+    /// </summary>
+    public static void VerifySignerInfoContentTypeAttribute(CmsSignedData sd, CmsSignerInfo si)
+    {
+        if (si.SignedAttributes is null)
+        {
+            return;
+        }
+
+        string? contentType = null;
+        foreach (var attr in si.SignedAttributes)
+        {
+            if (attr.Oid != Oids.Pkcs9ContentType)
+            {
+                continue;
+            }
+
+            if (contentType is not null)
+            {
+                throw new PsignException("SignerInfo has more than one PKCS#9 contentType attribute");
+            }
+
+            if (attr.Values.Count != 1)
+            {
+                throw new PsignException($"PKCS#9 contentType attribute must have exactly one value (got {attr.Values.Count})");
+            }
+
+            var v = attr.Values[0];
+            var t = Der.First(v);
+            if (t is null || t.Value.Tag != 0x06 || t.Value.End != v.Length)
+            {
+                throw new PsignException("contentType attribute OBJECT IDENTIFIER: unexpected ASN.1 DER tag");
+            }
+
+            contentType = Der.DecodeOid(v) ?? throw new PsignException("contentType attribute OBJECT IDENTIFIER: malformed OID");
+        }
+
+        if (contentType is null)
+        {
+            throw new PsignException("PKCS#9 contentType attribute not found");
+        }
+
+        if (contentType != sd.EncapContentType)
+        {
+            throw new PsignException($"PKCS#9 contentType {contentType} does not match eContentType {sd.EncapContentType}");
+        }
+    }
+
+    /// <summary>
+    /// <c>signed_data_checked_spc_indirect_message_digest</c>: <c>SpcIndirectData.messageDigest.digest</c> for the
+    /// <c>SignerInfo</c> at <paramref name="signerIndex"/>, after checking that <c>eContentType</c> is
+    /// <c>SPC_INDIRECT_DATA_OBJID</c> and that the indirect digest algorithm matches <c>SignerInfo.digestAlgorithm</c>.
+    /// </summary>
+    private static byte[] CheckedSpcIndirectMessageDigest(CmsSignedData sd, int signerIndex)
+    {
+        if (sd.EncapContentType != Oids.SpcIndirectData)
+        {
+            throw new PsignException(
+                $"Authenticode eContentType must be SpcIndirectDataContent {Oids.SpcIndirectData} (got {sd.EncapContentType})");
+        }
+
+        if (sd.EncapContent is null)
+        {
+            throw new PsignException("SignedData missing encapsulated content");
+        }
+
+        SpcIndirectDataContent indirect;
+        try
+        {
+            indirect = SpcIndirectDataContent.Parse(sd.EncapContent);
+        }
+        catch (PsignException e)
+        {
+            throw new PsignException($"SpcIndirectDataContent: {e.Message}");
+        }
+
+        var si = SignerInfoAt(sd, signerIndex);
+        if (indirect.DigestAlgorithm.Oid != si.DigestAlgorithm.Oid)
+        {
+            throw new PsignException(
+                $"SpcIndirectData digest algorithm {indirect.DigestAlgorithm.Oid} does not match SignerInfo digestAlgorithm {si.DigestAlgorithm.Oid}");
+        }
+
+        return indirect.Digest;
     }
 
     /// <summary><c>verify_signed_data_authenticode_indirect_digest_and_rsa_sha256_pkcs1v15_signature</c>.</summary>
     public static void VerifyAuthenticodeIndirectDigestAndRsaSha256(CmsSignedData sd, int signerIndex, ReadOnlySpan<byte> expectedSubjectDigest)
     {
-        var indirect = SpcIndirectMessageDigestOctets(sd);
+        var indirect = CheckedSpcIndirectMessageDigest(sd, signerIndex);
         if (!indirect.AsSpan().SequenceEqual(expectedSubjectDigest))
         {
             throw new PsignException("SpcIndirectData messageDigest does not match expected subject digest");
@@ -102,6 +210,7 @@ internal static class CmsTrustHelpers
             throw new PsignException($"SignerInfo index {signerIndex} out of range (len {sd.SignerInfos.Count})");
         }
 
+        VerifySignerInfoContentTypeAttribute(sd, sd.SignerInfos[signerIndex]);
         var md = SignerInfoPkcs9MessageDigestOctets(sd.SignerInfos[signerIndex]);
         if (!md.AsSpan().SequenceEqual(expectedContentDigest))
         {
@@ -160,6 +269,219 @@ internal static class CmsTrustHelpers
         if (!ok)
         {
             throw new PsignException("RSA PKCS#1 v1.5 verify over signedAttrs (SHA-256): signature error");
+        }
+    }
+
+    private static CmsSignerInfo SignerInfoAt(CmsSignedData sd, int signerIndex)
+    {
+        if (signerIndex < 0 || signerIndex >= sd.SignerInfos.Count)
+        {
+            throw new PsignException($"SignerInfo index {signerIndex} out of range (len {sd.SignerInfos.Count})");
+        }
+
+        return sd.SignerInfos[signerIndex];
+    }
+
+    /// <summary>
+    /// <c>signed_data_signer_key_kind</c>: classify the signer of <c>SignerInfo</c> at <paramref name="signerIndex"/> by its
+    /// <c>signatureAlgorithm</c> and certificate public key (an ML-DSA <c>signatureAlgorithm</c> alone selects ML-DSA).
+    /// </summary>
+    public static (CmsSignerKeyKind Kind, MlDsaParameterSet? Set) SignerKeyKind(CmsSignedData sd, int signerIndex)
+    {
+        var si = SignerInfoAt(sd, signerIndex);
+        if (MlDsaX509.FromOid(si.SignatureAlgorithm.Oid) is { } sigSet)
+        {
+            return (CmsSignerKeyKind.MlDsa, sigSet);
+        }
+
+        var cert = CertificateForSigner(sd, si);
+        if (MlDsaX509.SpkiParameterSet(cert.SubjectPublicKeyInfo) is { } keySet)
+        {
+            return (CmsSignerKeyKind.MlDsa, keySet);
+        }
+
+        return cert.PublicKeyAlgorithm.Oid == Oids.RsaEncryption ? (CmsSignerKeyKind.Rsa, null) : (CmsSignerKeyKind.Other, null);
+    }
+
+    /// <summary>
+    /// <c>pkcs7_der_has_ml_dsa_signer</c>: whether the DER PKCS#7 / CMS <c>ContentInfo(SignedData)</c> has an ML-DSA primary
+    /// signer (<c>false</c> rather than an error when the blob cannot be decoded).
+    /// </summary>
+    public static bool Pkcs7DerHasMlDsaSigner(ReadOnlySpan<byte> pkcs7Der)
+    {
+        try
+        {
+            return SignerKeyKind(ParsePkcs7SignedDataDer(pkcs7Der), 0).Kind == CmsSignerKeyKind.MlDsa;
+        }
+        catch (Exception e) when (e is PsignException or System.Formats.Asn1.AsnContentException or FormatException or CryptographicException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary><c>cms_digest_encapsulated_econtent_bytes</c>: hash the <c>eContent</c> value octets with <paramref name="digestOid"/>.</summary>
+    public static byte[] CmsDigestEncapsulatedEcontentBytes(string digestOid, CmsSignedData sd)
+    {
+        var payload = sd.EncapContentDigestInput();
+        return digestOid switch
+        {
+            Oids.Sha256 => SHA256.HashData(payload),
+            Oids.Sha1 => SHA1.HashData(payload),
+            Oids.Sha384 => SHA384.HashData(payload),
+            Oids.Sha512 => SHA512.HashData(payload),
+            _ => throw new PsignException($"unsupported digest OID for CMS encap hash: {digestOid}"),
+        };
+    }
+
+    /// <summary>
+    /// <c>verify_signed_data_authenticode_indirect_digest_and_signature</c>: match <paramref name="expectedSubjectDigest"/>
+    /// against <c>SpcIndirectData.messageDigest</c>, check PKCS#9 <c>messageDigest</c> against the encapsulated content
+    /// hashed with <c>SignerInfo.digestAlgorithm</c>, then verify the signature with the signer certificate key. RSA
+    /// signers with SHA-256 keep the RSA / SHA-256 rules (<see cref="VerifyAuthenticodeIndirectDigestAndRsaSha256"/>); RSA
+    /// signers with SHA-384/512 and pure ML-DSA-44/65/87 signers (RFC 9882) hash the encapsulated content with
+    /// <c>SignerInfo.digestAlgorithm</c>.
+    /// </summary>
+    public static void VerifyAuthenticodeIndirectDigestAndSignature(CmsSignedData sd, int signerIndex, ReadOnlySpan<byte> expectedSubjectDigest)
+    {
+        var kind = SignerKeyKind(sd, signerIndex).Kind;
+        if (kind != CmsSignerKeyKind.MlDsa && !RsaSignerUsesSha384OrSha512(sd, signerIndex, kind))
+        {
+            VerifyAuthenticodeIndirectDigestAndRsaSha256(sd, signerIndex, expectedSubjectDigest);
+            return;
+        }
+
+        var indirect = CheckedSpcIndirectMessageDigest(sd, signerIndex);
+        if (!indirect.AsSpan().SequenceEqual(expectedSubjectDigest))
+        {
+            throw new PsignException("SpcIndirectData messageDigest does not match expected subject digest");
+        }
+
+        var si = SignerInfoAt(sd, signerIndex);
+        var econtentDigest = CmsDigestEncapsulatedEcontentBytes(si.DigestAlgorithm.Oid, sd);
+        VerifyPkcs9MessageDigestAndSignature(sd, signerIndex, econtentDigest);
+    }
+
+    /// <summary>
+    /// <c>verify_signed_data_pkcs9_message_digest_and_signature</c>: match PKCS#9 <c>messageDigest</c> against
+    /// <paramref name="expectedContentDigest"/>, then verify the <c>SignerInfo</c> signature (RSA PKCS#1 v1.5 with
+    /// SHA-256/384/512, or pure ML-DSA).
+    /// </summary>
+    public static void VerifyPkcs9MessageDigestAndSignature(CmsSignedData sd, int signerIndex, ReadOnlySpan<byte> expectedContentDigest)
+    {
+        var kind = SignerKeyKind(sd, signerIndex).Kind;
+        VerifySignerInfoContentTypeAttribute(sd, SignerInfoAt(sd, signerIndex));
+        bool rsaSha384OrSha512 = RsaSignerUsesSha384OrSha512(sd, signerIndex, kind);
+        if (kind != CmsSignerKeyKind.MlDsa && !rsaSha384OrSha512)
+        {
+            VerifyPkcs9MessageDigestAndRsaSha256(sd, signerIndex, expectedContentDigest);
+            return;
+        }
+
+        var md = SignerInfoPkcs9MessageDigestOctets(SignerInfoAt(sd, signerIndex));
+        if (!md.AsSpan().SequenceEqual(expectedContentDigest))
+        {
+            throw new PsignException("PKCS#9 messageDigest does not match expected content digest");
+        }
+
+        if (rsaSha384OrSha512)
+        {
+            VerifyRsaSha384OrSha512Signature(sd, signerIndex);
+        }
+        else
+        {
+            VerifyMlDsaSignature(sd, signerIndex);
+        }
+    }
+
+    /// <summary><c>rsa_signer_uses_sha384_or_sha512</c>: an RSA signer whose <c>SignerInfo.digestAlgorithm</c> is SHA-384 or SHA-512.</summary>
+    private static bool RsaSignerUsesSha384OrSha512(CmsSignedData sd, int signerIndex, CmsSignerKeyKind kind) =>
+        kind == CmsSignerKeyKind.Rsa && SignerInfoAt(sd, signerIndex).DigestAlgorithm.Oid is Oids.Sha384 or Oids.Sha512;
+
+    /// <summary>
+    /// <c>verify_signed_data_rsa_sha384_or_sha512_pkcs1v15_signature</c>: RSA PKCS#1 v1.5 over the DER <c>signedAttrs</c>
+    /// with a SHA-384 or SHA-512 <c>SignerInfo.digestAlgorithm</c> (what <c>signtool /fd sha384|sha512</c> and psign produce).
+    /// </summary>
+    private static void VerifyRsaSha384OrSha512Signature(CmsSignedData sd, int signerIndex)
+    {
+        var si = SignerInfoAt(sd, signerIndex);
+        var cert = CertificateForSigner(sd, si);
+        using var rsa = RSA.Create();
+        try
+        {
+            rsa.ImportSubjectPublicKeyInfo(cert.SubjectPublicKeyInfo, out _);
+        }
+        catch (CryptographicException e)
+        {
+            throw new PsignException($"RSA public key from certificate: {e.Message}");
+        }
+
+        if (si.SignedAttributes is null)
+        {
+            throw new PsignException("SignerInfo has no authenticated attributes");
+        }
+
+        bool sha384 = si.DigestAlgorithm.Oid == Oids.Sha384;
+        var attrs = si.SignedAttributesSetDer();
+        var prehash = sha384 ? SHA384.HashData(attrs) : SHA512.HashData(attrs);
+        bool ok;
+        try
+        {
+            ok = rsa.VerifyHash(prehash, si.Signature, sha384 ? HashAlgorithmName.SHA384 : HashAlgorithmName.SHA512, RSASignaturePadding.Pkcs1);
+        }
+        catch (CryptographicException)
+        {
+            ok = false;
+        }
+
+        if (!ok)
+        {
+            throw new PsignException($"RSA PKCS#1 v1.5 verify over signedAttrs ({(sha384 ? "SHA-384" : "SHA-512")}): signature error");
+        }
+    }
+
+    /// <summary>
+    /// <c>verify_signed_data_ml_dsa_signature</c>: verify a pure ML-DSA <c>SignerInfo.signature</c> (RFC 9882). The message
+    /// is the DER <c>SignedAttributes</c> when present (always for Authenticode), otherwise the encapsulated content
+    /// octets (only for <c>id-data</c> content); <c>SignerInfo.digestAlgorithm</c> must be SHA-256, SHA-384, or SHA-512.
+    /// </summary>
+    public static void VerifyMlDsaSignature(CmsSignedData sd, int signerIndex)
+    {
+        var si = SignerInfoAt(sd, signerIndex);
+        var digestOid = si.DigestAlgorithm.Oid;
+        if (digestOid is not (Oids.Sha256 or Oids.Sha384 or Oids.Sha512))
+        {
+            throw new PsignException($"ML-DSA SignerInfo digestAlgorithm must be SHA-256, SHA-384, or SHA-512 (got {digestOid})");
+        }
+
+        var cert = CertificateForSigner(sd, si);
+        byte[] message;
+        if (si.SignedAttributes is not null)
+        {
+            message = si.SignedAttributesSetDer();
+        }
+        else
+        {
+            if (sd.EncapContentType != Oids.Pkcs7Data)
+            {
+                throw new PsignException(
+                    $"ML-DSA SignerInfo without signedAttrs is only allowed for id-data content (got {sd.EncapContentType})");
+            }
+
+            if (sd.EncapContent is null)
+            {
+                throw new PsignException("ML-DSA SignerInfo without signedAttrs requires encapsulated content");
+            }
+
+            message = sd.EncapContentDigestInput();
+        }
+
+        try
+        {
+            MlDsaX509.VerifyWithSpki(cert.SubjectPublicKeyInfo, si.SignatureAlgorithm, message, si.Signature);
+        }
+        catch (PsignException e)
+        {
+            throw new PsignException($"ML-DSA verify over signedAttrs: {e.Message}");
         }
     }
 

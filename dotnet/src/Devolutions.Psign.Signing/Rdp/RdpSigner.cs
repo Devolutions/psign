@@ -37,7 +37,8 @@ public sealed class RdpSigningIdentity : IDisposable
 
     /// <summary>
     /// Load <c>--cert</c> / <c>--key</c> / <c>--chain-cert</c> files with the Rust error contexts
-    /// (<c>read …</c>, <c>parse signer certificate …</c>, <c>parse RSA private key …</c>, <c>parse chain certificate …</c>).
+    /// (<c>read …</c>, <c>parse signer certificate …</c>, <c>parse private key …</c>, <c>parse chain certificate …</c>); ML-DSA keys
+    /// are rejected (RDP signatures are RSA-only).
     /// </summary>
     public static RdpSigningIdentity FromFiles(string certPath, string keyPath, IEnumerable<string> chainCertPaths)
     {
@@ -53,15 +54,17 @@ public sealed class RdpSigningIdentity : IDisposable
         }
 
         var keyBytes = RdpSigner.ReadFile(keyPath);
-        RSA key;
+        LocalSigningKey localKey;
         try
         {
-            key = PrivateKeyLoader.ParseRsaPrivateKey(keyBytes);
+            localKey = LocalSigningKey.FromPemOrDer(keyBytes, signerCert);
         }
         catch (PsignException e)
         {
-            throw new PsignException($"parse RSA private key {keyPath}", e);
+            throw new PsignException($"parse private key {keyPath}", e);
         }
+
+        var key = localKey.RequireRsa("RDP file");
 
         try
         {

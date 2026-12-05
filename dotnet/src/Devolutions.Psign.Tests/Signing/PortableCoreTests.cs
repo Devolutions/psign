@@ -507,8 +507,7 @@ public sealed class PortableCoreTests
         using var dir = new TempDir();
         foreach (var (name, message) in new[]
         {
-            ("a.vbs", "portable WSH script signing is not supported yet"),
-            ("a.cat", "portable catalog signing requires an explicit subject list and is not available through PortableSignRequest yet"),
+            ("a.wsc", "unsupported portable signing format"),
             ("a.msixupload", "portable signing does not support MSIX/AppX upload bundles"),
             ("a.emsix", "portable signing does not support encrypted MSIX/AppX packages"),
             ("a.bin", "unsupported portable signing format"),

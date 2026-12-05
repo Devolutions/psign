@@ -47,6 +47,15 @@ Signed package outputs may change when regenerated because signing metadata and
 reference-signing tool output can vary; review and commit the refreshed manifest
 with the files.
 
+Pure ML-DSA (FIPS 204) Authenticode fixtures live under `tests/fixtures/ml-dsa-authenticode/`. They hold the
+test-only ML-DSA-44/65/87 code-signing PKI (PFX password `MlDsaCodeSign123!`), psign-signed PE, CAB, MSI,
+PowerShell, ZIP, NuGet, MSIX and catalog vectors, native `signtool.exe` ML-DSA signatures, and
+`ml-dsa-fixtures.json`. See its `README.md`. Regenerate with:
+
+```powershell
+pwsh -NoProfile -File .\scripts\ci\build-ml-dsa-authenticode-fixtures.ps1
+```
+
 MSIX/AppX edge-case fixtures live under `tests/fixtures/msix-edge-cases/`:
 
 - `unsigned/` and `signed/` cover SHA-384 and SHA-512 block maps, `/nc` stored

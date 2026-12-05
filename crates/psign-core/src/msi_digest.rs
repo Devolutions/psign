@@ -314,11 +314,197 @@ pub fn msi_digital_signature_pkcs7_der(data: &[u8]) -> Result<Vec<u8>> {
 
 /// Create or replace the root **`\u{5}DigitalSignature`** stream in an MSI/MSP OLE file.
 pub fn write_msi_digital_signature_pkcs7(path: &Path, pkcs7: &[u8]) -> Result<()> {
-    let mut cfb =
-        cfb::open_rw(path).map_err(|e| anyhow!("open OLE compound file read/write: {e}"))?;
-    let sig_path = root_stream(DIGITAL_SIGNATURE_ENTRY);
-    let mut s = cfb.create_stream(&sig_path)?;
-    s.write_all(pkcs7)?;
+    let data = std::fs::read(path)?;
+    let signed = msi_image_with_digital_signature_pkcs7(&data, pkcs7)?;
+    std::fs::write(path, signed)?;
+    Ok(())
+}
+
+/// Return `data` (an MSI/MSP OLE image) with the root **`\u{5}DigitalSignature`** stream
+/// created or replaced by `pkcs7`.
+///
+/// Replacing a regular-sector signature stream reuses its freed sectors, which the compound
+/// file allocator hands out last-freed first. Windows' MSI SIP reports a hash mismatch when the
+/// signature stream then starts at the last sector of the file, so the stream's sector chain is
+/// rewritten in ascending order afterwards (the logical stream content is unchanged).
+pub fn msi_image_with_digital_signature_pkcs7(data: &[u8], pkcs7: &[u8]) -> Result<Vec<u8>> {
+    let mut cfb = CompoundFile::open(Cursor::new(data.to_vec()))
+        .map_err(|e| anyhow!("open OLE compound file: {e}"))?;
+    {
+        let mut s = cfb.create_stream(root_stream(DIGITAL_SIGNATURE_ENTRY))?;
+        s.write_all(pkcs7)?;
+    }
+    cfb.flush()?;
+    let mut image = cfb.into_inner().into_inner();
+    normalize_root_stream_sector_order(&mut image, DIGITAL_SIGNATURE_ENTRY)?;
+    Ok(image)
+}
+
+const CFB_HEADER_LEN: usize = 512;
+const CFB_MAX_REGULAR_SECTOR: u32 = 0xFFFF_FFFA;
+const CFB_END_OF_CHAIN: u32 = 0xFFFF_FFFE;
+const CFB_NO_STREAM: u32 = 0xFFFF_FFFF;
+const CFB_DIR_ENTRY_LEN: usize = 128;
+
+fn cfb_u32(image: &[u8], offset: usize) -> Result<u32> {
+    image
+        .get(offset..offset + 4)
+        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .ok_or_else(|| anyhow!("compound file truncated at offset {offset}"))
+}
+
+/// Rewrite the sector chain of a root-level regular stream so its sectors appear in ascending
+/// order (sector contents move with the chain; nothing else changes).
+fn normalize_root_stream_sector_order(image: &mut [u8], name: &str) -> Result<()> {
+    if image.len() < CFB_HEADER_LEN {
+        return Err(anyhow!("compound file header is truncated"));
+    }
+    let shift = u16::from_le_bytes([image[0x1E], image[0x1F]]);
+    if !(9..=12).contains(&shift) {
+        return Err(anyhow!("unsupported compound file sector shift {shift}"));
+    }
+    let ss = 1usize << shift;
+    let per_sector = ss / 4;
+    let max_sectors = image.len() / ss;
+    // Byte offset of regular sector `id`, which must be a regular sector number lying in the image.
+    let image_len = image.len();
+    let sector_offset = |id: u32| -> Result<usize> {
+        if id > CFB_MAX_REGULAR_SECTOR {
+            return Err(anyhow!(
+                "compound file sector {id:#x} is not a regular sector"
+            ));
+        }
+        usize::try_from(id)
+            .ok()
+            .and_then(|i| i.checked_mul(ss))
+            .and_then(|o| o.checked_add(ss))
+            .filter(|o| o.checked_add(ss).is_some_and(|end| end <= image_len))
+            .ok_or_else(|| anyhow!("compound file sector {id:#x} is out of bounds"))
+    };
+    let num_fat = cfb_u32(image, 0x2C)? as usize;
+    let mini_cutoff = u64::from(cfb_u32(image, 0x38)?);
+
+    // FAT sector ids from the header DIFAT and any DIFAT chain.
+    let mut fat_sectors = Vec::with_capacity(num_fat.min(max_sectors));
+    for i in 0..num_fat.min(109) {
+        fat_sectors.push(cfb_u32(image, 0x4C + 4 * i)?);
+    }
+    let mut difat = cfb_u32(image, 0x44)?;
+    let mut hops = 0usize;
+    while fat_sectors.len() < num_fat && difat <= CFB_MAX_REGULAR_SECTOR {
+        hops += 1;
+        if hops > max_sectors {
+            return Err(anyhow!("compound file DIFAT chain loops"));
+        }
+        let base = sector_offset(difat)?;
+        for i in 0..per_sector - 1 {
+            if fat_sectors.len() == num_fat {
+                break;
+            }
+            fat_sectors.push(cfb_u32(image, base + 4 * i)?);
+        }
+        difat = cfb_u32(image, base + 4 * (per_sector - 1))?;
+    }
+    if fat_sectors.len() != num_fat {
+        return Err(anyhow!("compound file DIFAT is truncated"));
+    }
+    let fat_entry_offset = |id: u32| -> Result<usize> {
+        let fat_sector = *fat_sectors
+            .get(id as usize / per_sector)
+            .ok_or_else(|| anyhow!("compound file sector {id} is outside the FAT"))?;
+        Ok(sector_offset(fat_sector)? + 4 * (id as usize % per_sector))
+    };
+    let chain = |image: &[u8], start: u32| -> Result<Vec<u32>> {
+        let mut out = Vec::new();
+        let mut id = start;
+        while id <= CFB_MAX_REGULAR_SECTOR {
+            if out.len() > max_sectors {
+                return Err(anyhow!("compound file sector chain loops"));
+            }
+            out.push(id);
+            id = cfb_u32(image, fat_entry_offset(id)?)?;
+        }
+        if id != CFB_END_OF_CHAIN {
+            return Err(anyhow!(
+                "compound file sector chain ends with reserved value {id:#x}"
+            ));
+        }
+        Ok(out)
+    };
+
+    // Find the root-level directory entry named `name` by walking the root's sibling tree.
+    let dir_sectors = chain(image, cfb_u32(image, 0x30)?)?;
+    let per_dir_sector = ss / CFB_DIR_ENTRY_LEN;
+    let entry_offset = |index: u32| -> Result<usize> {
+        let sector = *dir_sectors
+            .get(index as usize / per_dir_sector)
+            .ok_or_else(|| anyhow!("compound file directory entry {index} out of range"))?;
+        let offset = sector_offset(sector)? + CFB_DIR_ENTRY_LEN * (index as usize % per_dir_sector);
+        if offset + CFB_DIR_ENTRY_LEN > image.len() {
+            return Err(anyhow!(
+                "compound file directory entry {index} is truncated"
+            ));
+        }
+        Ok(offset)
+    };
+    let wanted: Vec<u16> = name.encode_utf16().collect();
+    let mut stack = vec![cfb_u32(image, entry_offset(0)? + 76)?];
+    let mut found = None;
+    let mut visited = 0usize;
+    while let Some(index) = stack.pop() {
+        if index == CFB_NO_STREAM {
+            continue;
+        }
+        visited += 1;
+        if visited > dir_sectors.len() * per_dir_sector {
+            return Err(anyhow!("compound file directory tree loops"));
+        }
+        let e = entry_offset(index)?;
+        let name_len = usize::from(u16::from_le_bytes([image[e + 64], image[e + 65]]));
+        let units: Vec<u16> = image[e..e + name_len.saturating_sub(2).min(64)]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect();
+        if image[e + 66] == 2 && units == wanted {
+            found = Some(e);
+            break;
+        }
+        stack.push(cfb_u32(image, e + 68)?);
+        stack.push(cfb_u32(image, e + 72)?);
+    }
+    let Some(entry) = found else {
+        return Ok(());
+    };
+    let size = u64::from_le_bytes(image[entry + 120..entry + 128].try_into()?);
+    if size < mini_cutoff {
+        return Ok(());
+    }
+    let old = chain(image, cfb_u32(image, entry + 116)?)?;
+    let mut sorted = old.clone();
+    sorted.sort_unstable();
+    if sorted == old {
+        return Ok(());
+    }
+    let contents: Vec<Vec<u8>> = old
+        .iter()
+        .map(|&id| {
+            let o = sector_offset(id)?;
+            image
+                .get(o..o + ss)
+                .map(<[u8]>::to_vec)
+                .ok_or_else(|| anyhow!("compound file sector {id} is truncated"))
+        })
+        .collect::<Result<_>>()?;
+    for (k, &id) in sorted.iter().enumerate() {
+        let o = sector_offset(id)?;
+        image[o..o + ss].copy_from_slice(&contents[k]);
+        let next = sorted.get(k + 1).copied().unwrap_or(CFB_END_OF_CHAIN);
+        let f = fat_entry_offset(id)?;
+        image[f..f + 4].copy_from_slice(&next.to_le_bytes());
+    }
+    image[entry + 116..entry + 120].copy_from_slice(&sorted[0].to_le_bytes());
     Ok(())
 }
 
@@ -328,15 +514,10 @@ pub fn msi_embed_authenticode_pkcs7_signature(
     output: &Path,
     pkcs7: &[u8],
 ) -> Result<()> {
-    let same_path = input == output
-        || match (std::fs::canonicalize(input), std::fs::canonicalize(output)) {
-            (Ok(a), Ok(b)) => a == b,
-            _ => false,
-        };
-    if !same_path {
-        std::fs::copy(input, output)?;
-    }
-    write_msi_digital_signature_pkcs7(output, pkcs7)
+    let data = std::fs::read(input)?;
+    let signed = msi_image_with_digital_signature_pkcs7(&data, pkcs7)?;
+    std::fs::write(output, signed)?;
+    Ok(())
 }
 
 /// Write a staged MSI/MSP image and its root **`\u{5}DigitalSignature`** PKCS#7 stream.
@@ -345,8 +526,9 @@ pub fn msi_embed_prepared_authenticode_pkcs7_signature(
     output: &Path,
     pkcs7: &[u8],
 ) -> Result<()> {
-    std::fs::write(output, prepared.image())?;
-    write_msi_digital_signature_pkcs7(output, pkcs7)
+    let signed = msi_image_with_digital_signature_pkcs7(prepared.image(), pkcs7)?;
+    std::fs::write(output, signed)?;
+    Ok(())
 }
 
 /// **RS256** prehash over **`SignerInfo`** authenticated attributes for MSI-embedded PKCS#7 (same as **`pkcs7-signer-rs256-prehash`** on [`msi_digital_signature_pkcs7_der`] output).
@@ -567,5 +749,117 @@ mod msi_pkcs7_tests {
         }
         let tampered = cfb.into_inner().into_inner();
         assert!(compute_prepared_msi_authenticode_digest(&tampered, kind).is_err());
+    }
+
+    fn root_stream_start_sector(image: &[u8], name: &str) -> u32 {
+        let cfb = CompoundFile::open(Cursor::new(image.to_vec())).expect("open image");
+        let entries: Vec<_> = cfb
+            .read_root_storage()
+            .map(|e| e.name().to_owned())
+            .collect();
+        assert!(entries.iter().any(|n| n == name));
+        // Directory sector chain starts at header offset 0x30; walk every entry for the name.
+        let shift = u16::from_le_bytes([image[0x1E], image[0x1F]]);
+        let ss = 1usize << shift;
+        let dir_start = cfb_u32(image, 0x30).unwrap() as usize;
+        let wanted: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let dir = &image[ss + dir_start * ss..ss + dir_start * ss + ss];
+        dir.as_chunks::<CFB_DIR_ENTRY_LEN>()
+            .0
+            .iter()
+            .find(|e| e[66] == 2 && e[..wanted.len()] == wanted[..])
+            .map(|e| cfb_u32(e, 116).unwrap())
+            .expect("directory entry")
+    }
+
+    #[test]
+    fn normalize_rejects_out_of_bounds_and_reserved_sectors() {
+        let mut cfb = CompoundFile::create_with_version(cfb::Version::V3, Cursor::new(Vec::new()))
+            .expect("create compound file");
+        {
+            let mut s = cfb.create_stream("/Payload").expect("payload stream");
+            s.write_all(&[0xA5; 5000]).expect("write payload");
+        }
+        let unsigned = cfb.into_inner().into_inner();
+        let signed =
+            msi_image_with_digital_signature_pkcs7(&unsigned, &[0x11; 5000]).expect("sign");
+
+        let corrupt = |offset: usize, value: u32| {
+            let mut image = signed.clone();
+            image[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+            normalize_root_stream_sector_order(&mut image, DIGITAL_SIGNATURE_ENTRY)
+                .unwrap_err()
+                .to_string()
+        };
+        // Directory start sector (header 0x30) far past the end of the image, at MAXREGSECT, and
+        // at a reserved value (0xFFFFFFFC = DIFSECT) that would otherwise end the chain early.
+        for value in [0x00FF_FFFF, CFB_MAX_REGULAR_SECTOR] {
+            let err = corrupt(0x30, value);
+            assert!(
+                err.contains("outside the FAT") || err.contains("out of bounds"),
+                "{value:#x}: {err}"
+            );
+        }
+        let err = corrupt(0x30, 0xFFFF_FFFC);
+        assert!(err.contains("reserved value"), "{err}");
+        // First FAT sector (header DIFAT 0x4C) set to a reserved value.
+        let err = corrupt(0x4C, 0xFFFF_FFFB);
+        assert!(err.contains("not a regular sector"), "{err}");
+        // A sector offset that would overflow `usize` arithmetic on 32-bit targets stays an error.
+        let err = corrupt(0x4C, 0xFFFF_FFF0);
+        assert!(err.contains("out of bounds"), "{err}");
+    }
+
+    #[test]
+    fn replacing_large_signature_stream_keeps_ascending_sector_chain() {
+        for version in [cfb::Version::V3, cfb::Version::V4] {
+            let mut cfb = CompoundFile::create_with_version(version, Cursor::new(Vec::new()))
+                .expect("create compound file");
+            {
+                let mut s = cfb.create_stream("/Payload").expect("payload stream");
+                s.write_all(&vec![0xA5; 9000]).expect("write payload");
+            }
+            let unsigned = cfb.into_inner().into_inner();
+
+            let first_sig = vec![0x11; 9000];
+            let once =
+                msi_image_with_digital_signature_pkcs7(&unsigned, &first_sig).expect("sign once");
+            let second_sig: Vec<u8> = (0..13_000u32).map(|i| (i % 251) as u8).collect();
+
+            // Plain cfb replacement reuses the freed sectors last-freed first.
+            let mut raw = CompoundFile::open(Cursor::new(once.clone())).expect("open signed");
+            {
+                let mut s = raw
+                    .create_stream(root_stream(DIGITAL_SIGNATURE_ENTRY))
+                    .expect("replace signature");
+                s.write_all(&second_sig).expect("write signature");
+            }
+            raw.flush().expect("flush");
+            let raw = raw.into_inner().into_inner();
+
+            let twice =
+                msi_image_with_digital_signature_pkcs7(&once, &second_sig).expect("sign twice");
+            assert_eq!(twice.len(), raw.len());
+            assert_ne!(twice, raw, "{version:?}: chain should have been reordered");
+            assert!(
+                root_stream_start_sector(&twice, DIGITAL_SIGNATURE_ENTRY)
+                    < root_stream_start_sector(&raw, DIGITAL_SIGNATURE_ENTRY),
+                "{version:?}: re-signed stream must start at its lowest sector"
+            );
+
+            let mut normalized = twice.clone();
+            normalize_root_stream_sector_order(&mut normalized, DIGITAL_SIGNATURE_ENTRY)
+                .expect("normalize");
+            assert_eq!(normalized, twice, "normalization is idempotent");
+            assert_eq!(
+                msi_digital_signature_pkcs7_der(&twice).expect("read signature"),
+                second_sig
+            );
+            let mut cfb = CompoundFile::open(Cursor::new(twice)).expect("open re-signed");
+            assert_eq!(
+                read_stream_all(&mut cfb, Path::new("/Payload")).expect("payload"),
+                vec![0xA5; 9000]
+            );
+        }
     }
 }

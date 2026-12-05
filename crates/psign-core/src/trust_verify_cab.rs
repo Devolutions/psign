@@ -28,6 +28,7 @@ pub fn trust_verify_cab_bytes(
             "CAB Authenticode digest mismatch before trust checks (Rust SIP vs PKCS#7 indirect digest)"
         ));
     }
+    crate::cab_digest::verify_cab_signature_offset_digest(pkcs7, ctx.sigpos, kind)?;
 
     let mut report = TrustVerifyPeReport::new(&anchors);
     verify_pkcs7_entry(

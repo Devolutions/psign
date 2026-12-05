@@ -351,6 +351,20 @@ fn target_should_skip_signed(target: &Path) -> Result<bool> {
         "msix" | "appx" | "msixbundle" | "appxbundle" => {
             Ok(psign_core::msix_digest::verify_msix_digest_consistency(target).is_ok())
         }
+        "vbs" | "vbe" | "js" | "jse" | "wsf" => {
+            let bytes =
+                std::fs::read(target).with_context(|| format!("read '{}'", target.display()))?;
+            Ok(psign_core::wsh_script::verify_wsh_digest_consistency(&bytes, &ext).is_ok())
+        }
+        "wim" | "esd" => {
+            Ok(psign_core::esd_digest::verify_wim_esd_digest_consistency(target).is_ok())
+        }
+        "cat" => {
+            let bytes =
+                std::fs::read(target).with_context(|| format!("read '{}'", target.display()))?;
+            Ok(psign_core::pkcs7::parse_pkcs7_signed_data_der(&bytes)
+                .is_ok_and(|sd| !sd.signer_infos.0.is_empty()))
+        }
         _ => Ok(false),
     }
 }
@@ -637,25 +651,11 @@ fn validate_portable_core_target(
         ));
     }
     let format = psign_signing::infer_format(target);
-    match format {
-        psign_signing::PortableFileFormat::Catalog => {
-            return Err(anyhow!(
-                "portable native-shaped signing does not support catalog targets; use `psign-tool portable sign-catalog` with an explicit subject list"
-            ));
-        }
-        psign_signing::PortableFileFormat::WshScript => {
-            return Err(anyhow!(
-                "portable native-shaped signing does not support WSH script targets (.vbs, .js, .wsf): {}",
-                target.display()
-            ));
-        }
-        psign_signing::PortableFileFormat::Unknown => {
-            return Err(anyhow!(
-                "portable native-shaped signing supports PE/WinMD, CAB, MSI/MSP, MSIX/AppX packages and bundles, NuGet, VSIX, ClickOnce manifests, App Installer, ZIP, and PowerShell scripts; got {}",
-                target.display()
-            ));
-        }
-        _ => {}
+    if format == psign_signing::PortableFileFormat::Unknown {
+        return Err(anyhow!(
+            "portable native-shaped signing supports PE/WinMD, CAB, MSI/MSP, MSIX/AppX packages and bundles, catalogs, WIM/ESD images, NuGet, VSIX, ClickOnce manifests, App Installer, ZIP, PowerShell scripts, and WSH scripts (.vbs, .vbe, .js, .jse, .wsf); got {}",
+            target.display()
+        ));
     }
     if append_signature && format != psign_signing::PortableFileFormat::Pe {
         return Err(anyhow!(
@@ -758,11 +758,13 @@ fn sign_one_target_artifact_signing(target: &Path, args: &SignArgs) -> Result<()
         "appx" | "msix" | "msixbundle" | "appxbundle" => {
             run_portable_sign_msix_artifact_signing(target, &tmp, args)
         }
-        "cat" => Err(anyhow!(
-            "portable Artifact Signing for catalog targets is available through `psign-tool portable sign-catalog ... --artifact-signing-*`; native-shaped in-place .cat signing needs a catalog-authenticode replacement path and is not implemented yet"
-        )),
+        "vbs" | "vbe" | "js" | "jse" | "wsf" => {
+            run_portable_sign_core_artifact_signing(target, &tmp, args, "WSH script")
+        }
+        "wim" | "esd" => run_portable_sign_core_artifact_signing(target, &tmp, args, "WIM/ESD image"),
+        "cat" => run_portable_sign_core_artifact_signing(target, &tmp, args, "catalog"),
         _ => Err(anyhow!(
-            "portable Artifact Signing is currently implemented for PE/WinMD, PowerShell Authenticode scripts (.ps1, .psd1, .psm1, .ps1xml, .psc1, .cdxml, .mof), CAB, MSI/MSP, and MSIX/AppX package or bundle targets; got {}",
+            "portable Artifact Signing is currently implemented for PE/WinMD, PowerShell Authenticode scripts (.ps1, .psd1, .psm1, .ps1xml, .psc1, .cdxml, .mof), WSH scripts (.vbs, .vbe, .js, .jse, .wsf), CAB, MSI/MSP, catalog, WIM/ESD, and MSIX/AppX package or bundle targets; got {}",
             target.display()
         )),
     }
@@ -1016,6 +1018,28 @@ fn run_portable_sign_script_artifact_signing(
     args: &SignArgs,
 ) -> Result<()> {
     run_portable_sign_portable_core_artifact_signing(target, output, args, "PowerShell script")
+}
+
+#[cfg(feature = "artifact-signing-rest")]
+fn run_portable_sign_core_artifact_signing(
+    target: &Path,
+    output: &Path,
+    args: &SignArgs,
+    target_kind: &str,
+) -> Result<()> {
+    run_portable_sign_portable_core_artifact_signing(target, output, args, target_kind)
+}
+
+#[cfg(not(feature = "artifact-signing-rest"))]
+fn run_portable_sign_core_artifact_signing(
+    _target: &Path,
+    _output: &Path,
+    _args: &SignArgs,
+    target_kind: &str,
+) -> Result<()> {
+    Err(anyhow!(
+        "portable {target_kind} Artifact Signing support is not compiled into this build (feature: artifact-signing-rest)"
+    ))
 }
 
 #[cfg(feature = "artifact-signing-rest")]
