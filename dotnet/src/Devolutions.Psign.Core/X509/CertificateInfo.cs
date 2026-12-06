@@ -131,13 +131,41 @@ public sealed class CertificateInfo : IEquatable<CertificateInfo>
         PublicKey = pkBits[1..].ToArray();
 
         var extensions = new List<CertificateExtension>();
+        var seenExtensionOids = new HashSet<string>(StringComparer.Ordinal);
+        bool sawIssuerUniqueId = false;
+        bool sawSubjectUniqueId = false;
+        bool sawExtensions = false;
         for (; i < tbs.Count; i++)
         {
-            if (tbs[i].Tag != 0xA3)
+            byte tag = tbs[i].Tag;
+            if (tag == 0x81)
             {
+                if (Version < 2 || sawIssuerUniqueId || sawSubjectUniqueId || sawExtensions)
+                {
+                    throw new PsignException("certificate: unexpected issuerUniqueID");
+                }
+
+                sawIssuerUniqueId = true;
                 continue;
             }
 
+            if (tag == 0x82)
+            {
+                if (Version < 2 || sawSubjectUniqueId || sawExtensions)
+                {
+                    throw new PsignException("certificate: unexpected subjectUniqueID");
+                }
+
+                sawSubjectUniqueId = true;
+                continue;
+            }
+
+            if (tag != 0xA3 || Version < 3 || sawExtensions)
+            {
+                throw new PsignException($"certificate: unexpected tbsCertificate tag 0x{tag:X2}");
+            }
+
+            sawExtensions = true;
             var extSeq = Der.Children(d, tbs[i]);
             if (extSeq is not { Count: 1 } || extSeq[0].Tag != 0x30)
             {
@@ -159,6 +187,11 @@ public sealed class CertificateInfo : IEquatable<CertificateInfo>
                 }
 
                 string oid = Der.DecodeOid(parts[0].Encoded(d)) ?? throw new PsignException("certificate: bad extension OID");
+                if (!seenExtensionOids.Add(oid))
+                {
+                    throw new PsignException($"certificate: duplicate extension OID {oid}");
+                }
+
                 bool critical = false;
                 int vi = 1;
                 if (parts.Count == 3)
@@ -263,8 +296,20 @@ public sealed class CertificateInfo : IEquatable<CertificateInfo>
 
             try
             {
-                var r = new AsnReader(ext.Value, AsnEncodingRules.BER).ReadSequence();
-                return r.HasData && r.PeekTag().HasSameClassAndValue(Asn1Tag.Boolean) && r.ReadBoolean();
+                var outer = new AsnReader(ext.Value, AsnEncodingRules.BER);
+                var r = outer.ReadSequence();
+                outer.ThrowIfNotEmpty();
+                bool isCa = r.HasData && r.PeekTag().HasSameClassAndValue(Asn1Tag.Boolean) && r.ReadBoolean();
+                if (r.HasData)
+                {
+                    if (!isCa || !r.TryReadInt32(out int len) || len < 0)
+                    {
+                        return false;
+                    }
+                }
+
+                r.ThrowIfNotEmpty();
+                return isCa;
             }
             catch (AsnContentException)
             {
@@ -286,15 +331,22 @@ public sealed class CertificateInfo : IEquatable<CertificateInfo>
 
             try
             {
-                var r = new AsnReader(ext.Value, AsnEncodingRules.BER).ReadSequence();
-                if (r.HasData && r.PeekTag().HasSameClassAndValue(Asn1Tag.Boolean))
+                var outer = new AsnReader(ext.Value, AsnEncodingRules.BER);
+                var r = outer.ReadSequence();
+                outer.ThrowIfNotEmpty();
+                bool isCa = r.HasData && r.PeekTag().HasSameClassAndValue(Asn1Tag.Boolean) && r.ReadBoolean();
+                if (!isCa)
                 {
-                    r.ReadBoolean();
+                    return null;
                 }
 
-                if (r.HasData && r.TryReadInt32(out int len) && len >= 0)
+                if (r.HasData)
                 {
-                    return len;
+                    if (r.TryReadInt32(out int len) && len >= 0)
+                    {
+                        r.ThrowIfNotEmpty();
+                        return len;
+                    }
                 }
             }
             catch (AsnContentException)
@@ -318,7 +370,9 @@ public sealed class CertificateInfo : IEquatable<CertificateInfo>
 
             try
             {
-                var r = new AsnReader(ext.Value, AsnEncodingRules.BER).ReadSequence();
+                var outer = new AsnReader(ext.Value, AsnEncodingRules.BER);
+                var r = outer.ReadSequence();
+                outer.ThrowIfNotEmpty();
                 var list = new List<string>();
                 while (r.HasData)
                 {
@@ -369,7 +423,10 @@ public sealed class CertificateInfo : IEquatable<CertificateInfo>
 
             try
             {
-                return new AsnReader(ext.Value, AsnEncodingRules.BER).ReadOctetString();
+                var outer = new AsnReader(ext.Value, AsnEncodingRules.BER);
+                var ski = outer.ReadOctetString();
+                outer.ThrowIfNotEmpty();
+                return ski;
             }
             catch (AsnContentException)
             {
@@ -391,7 +448,9 @@ public sealed class CertificateInfo : IEquatable<CertificateInfo>
 
             try
             {
-                var r = new AsnReader(ext.Value, AsnEncodingRules.BER).ReadSequence();
+                var outer = new AsnReader(ext.Value, AsnEncodingRules.BER);
+                var r = outer.ReadSequence();
+                outer.ThrowIfNotEmpty();
                 if (r.HasData && r.PeekTag().HasSameClassAndValue(new Asn1Tag(TagClass.ContextSpecific, 0)))
                 {
                     return r.ReadOctetString(new Asn1Tag(TagClass.ContextSpecific, 0));
@@ -437,10 +496,12 @@ public sealed class CertificateInfo : IEquatable<CertificateInfo>
     public bool IsIssuerOf(CertificateInfo other) => Subject.AsSpan().SequenceEqual(other.Issuer);
 
     /// <summary>
-    /// Verify that this certificate was signed by <paramref name="issuer"/>'s public key (RSA PKCS#1 v1.5, RSA-PSS, ECDSA).
+    /// Verify that this certificate was signed by <paramref name="issuer"/>'s public key (RSA PKCS#1 v1.5, RSA-PSS, ECDSA, ML-DSA).
+    /// Also enforces RFC 5280 §4.1.1.2 that <see cref="SignatureAlgorithm"/> matches <see cref="TbsSignatureAlgorithm"/>.
     /// </summary>
     public bool VerifySignatureBy(CertificateInfo issuer) =>
-        SignatureVerifier.Verify(issuer.SubjectPublicKeyInfo, SignatureAlgorithm, TbsCertificate, Signature);
+        SignatureAlgorithm.Equals(TbsSignatureAlgorithm)
+        && SignatureVerifier.Verify(issuer.SubjectPublicKeyInfo, SignatureAlgorithm, TbsCertificate, Signature);
 
     public bool Equals(CertificateInfo? other) => other is not null && RawData.AsSpan().SequenceEqual(other.RawData);
 

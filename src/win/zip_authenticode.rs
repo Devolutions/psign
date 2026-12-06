@@ -80,6 +80,15 @@ fn zip_digest_algorithm(args: &SignArgs) -> Result<pkcs7::AuthenticodeSigningDig
 
 fn can_sign_zip_directly_from_pfx(args: &SignArgs) -> bool {
     args.pfx.is_some()
+        && args.cert_sha1.is_none()
+        && args.subject_name.is_none()
+        && args.issuer_name.is_none()
+        && args.eku_oid.is_none()
+        && !args.eku_windows_system_component
+        && args.root_subject_name.is_none()
+        && args.signing_cert_eku_oid_prefix.is_none()
+        && args.description.is_none()
+        && args.description_url.is_none()
         && args.timestamp_url.is_none()
         && args.legacy_timestamp_url.is_none()
         && args.seal_timestamp_url.is_none()

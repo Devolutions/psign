@@ -62,12 +62,12 @@ internal static class NuGetCommands
             };
         });
 
-        portable.Sub("nupkg-signature-pkcs7", "Create local RSA/SHA-2 CMS for NuGet signature content bytes.", c =>
+        portable.Sub("nupkg-signature-pkcs7", "Create local RSA or ML-DSA CMS for NuGet signature content bytes.", c =>
         {
             c.Positional("path", valueName: "PATH");
             c.Choice("algorithm", Sha2Values, "sha256", "Package hash and CMS signer digest algorithm.");
             c.Value("cert", "PATH", "Signer certificate as DER or PEM.").Req();
-            c.Value("key", "PATH", "RSA private key as PKCS#8 or PKCS#1, DER or unencrypted PEM.").Req();
+            c.Value("key", "PATH", "RSA (PKCS#8 or PKCS#1) or ML-DSA (PKCS#8) private key, DER or unencrypted PEM.").Req();
             ChainCert(c);
             TimestampOptions(c, "to timestamp the NuGet CMS signature after signing");
             c.Value("output", "PATH").Req();
@@ -102,6 +102,12 @@ internal static class NuGetCommands
                 var content = Wrap($"nupkg-signature-pkcs7-prehash {path}", () => NuGetPackage.UnsignedPackageSignatureContentPath(path, alg));
                 var cert = p.Required("cert");
                 var signerCert = LoadCertificate(cert, $"parse signer certificate {cert}");
+                if (Core.Crypto.MlDsaX509.SpkiParameterSet(signerCert.SubjectPublicKeyInfo) is { } mlDsaSet)
+                {
+                    throw new PsignException(
+                        $"{Core.Crypto.MlDsaX509.Name(mlDsaSet)} keys sign the full DER signed attributes (pure ML-DSA); prehash signing is not supported for ML-DSA certificates");
+                }
+
                 var prehash = Pkcs7IdData.RemotePrehash(content, alg.ToHashKind(), Pkcs7SignedAttributeProfile.NuGetAuthorWithoutSigningTime, signerCert);
                 Output.Digest(p.Required("encoding"), prehash, p.Value("output"));
                 return 0;
@@ -135,12 +141,12 @@ internal static class NuGetCommands
             };
         });
 
-        portable.Sub("nupkg-sign", "Create and embed a local RSA/SHA-2 NuGet .signature.p7s signature.", c =>
+        portable.Sub("nupkg-sign", "Create and embed a local RSA or ML-DSA NuGet .signature.p7s signature.", c =>
         {
             c.Positional("path", valueName: "PATH");
             c.Choice("algorithm", Sha2Values, "sha256", "Package hash and CMS signer digest algorithm.");
             c.Value("cert", "PATH", "Signer certificate as DER or PEM.").Req();
-            c.Value("key", "PATH", "RSA private key as PKCS#8 or PKCS#1, DER or unencrypted PEM.").Req();
+            c.Value("key", "PATH", "RSA (PKCS#8 or PKCS#1) or ML-DSA (PKCS#8) private key, DER or unencrypted PEM.").Req();
             ChainCert(c);
             TimestampOptions(c, "to timestamp the NuGet CMS signature after signing");
             c.Value("output", "PATH").Req();

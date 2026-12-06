@@ -106,12 +106,19 @@ internal static class Pkcs12Reader
         var expected = digestInfo.ReadOctetString();
         var salt = macData.ReadOctetString();
         var iterations = macData.HasData ? (int)Pkcs12Crypto.ReadSmallInteger(macData) : 1;
-        if (iterations <= 0)
+        Pkcs12Crypto.ValidateIterations(iterations, "PKCS#12 MAC");
+
+        var bmpPwd = Pkcs12Crypto.BmpPassword(password);
+        byte[] mac;
+        try
         {
-            throw new PsignException("PKCS#12 MAC iteration count must be positive");
+            mac = Pkcs12Crypto.ComputeMac(hash, bmpPwd, salt, iterations, authSafeContent);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(bmpPwd);
         }
 
-        var mac = Pkcs12Crypto.ComputeMac(hash, Pkcs12Crypto.BmpPassword(password), salt, iterations, authSafeContent);
         if (CryptographicOperations.FixedTimeEquals(mac, expected))
         {
             return;
@@ -175,8 +182,17 @@ internal static class Pkcs12Reader
                     var epki = value.ReadSequence();
                     var algId = epki.ReadEncodedValue();
                     var encrypted = epki.ReadOctetString();
+                    epki.ThrowIfNotEmpty();
                     var plain = Pkcs12Crypto.Decrypt(algId, password, encrypted);
-                    keys.Add(new Pkcs12KeyEntry(PrivateKeyMaterial.FromPkcs8Der(plain), localKeyId));
+                    try
+                    {
+                        keys.Add(new Pkcs12KeyEntry(PrivateKeyMaterial.FromPkcs8Der(plain), localKeyId));
+                    }
+                    finally
+                    {
+                        CryptographicOperations.ZeroMemory(plain);
+                    }
+
                     break;
                 }
 

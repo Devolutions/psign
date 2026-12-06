@@ -34,14 +34,37 @@ pub fn nuget_verified_signature_content(
     signature: &[u8],
 ) -> Result<(Vec<u8>, Vec<u8>)> {
     let sd = parse_pkcs7_signed_data_der(signature).context("NuGet .signature.p7s CMS")?;
+    if sd.encap_content_info.econtent_type.to_string() != crate::pkcs7::PKCS7_ID_DATA_OID {
+        return Err(anyhow!(
+            "NuGet signature eContentType must be id-data (got {})",
+            sd.encap_content_info.econtent_type
+        ));
+    }
     let signer = sd
         .signer_infos
         .0
         .as_slice()
         .first()
         .ok_or_else(|| anyhow!("NuGet signature has no SignerInfo"))?;
+    let expected_len = match signer.digest_alg.oid.to_string().as_str() {
+        "2.16.840.1.101.3.4.2.1" => 32usize,
+        "2.16.840.1.101.3.4.2.2" => 48usize,
+        "2.16.840.1.101.3.4.2.3" => 64usize,
+        other => {
+            return Err(anyhow!(
+                "unsupported NuGet signature digest algorithm OID {other}"
+            ));
+        }
+    };
     let message_digest = signer_info_pkcs9_message_digest_octets(signer)
         .map_err(|e| anyhow!("NuGet signature messageDigest: {e}"))?;
+    if message_digest.len() != expected_len {
+        return Err(anyhow!(
+            "NuGet signature messageDigest length {} does not match SignerInfo digestAlgorithm {} ({expected_len} bytes)",
+            message_digest.len(),
+            signer.digest_alg.oid
+        ));
+    }
     let unsigned = nuget::signed_package_unsigned_bytes(package)?;
 
     let content = match sd.encap_content_info.econtent.as_ref() {

@@ -180,6 +180,7 @@ internal static class CmsTrustHelpers
         }
 
         var si = SignerInfoAt(sd, signerIndex);
+        EnsureDigestAlgorithmParamsAbsentOrNull(indirect.DigestAlgorithm);
         if (indirect.DigestAlgorithm.Oid != si.DigestAlgorithm.Oid)
         {
             throw new PsignException(
@@ -220,6 +221,38 @@ internal static class CmsTrustHelpers
         VerifyRsaSha256Signature(sd, signerIndex);
     }
 
+    private static void EnsureDigestAlgorithmListed(CmsSignedData sd, CmsSignerInfo si)
+    {
+        if (!sd.DigestAlgorithms.Any(a => a.Oid == si.DigestAlgorithm.Oid))
+        {
+            throw new PsignException($"SignedData digestAlgorithms does not contain SignerInfo digestAlgorithm {si.DigestAlgorithm.Oid}");
+        }
+    }
+
+    private static void EnsureDigestAlgorithmParamsAbsentOrNull(AlgorithmIdentifier alg)
+    {
+        if (alg.Parameters is not null && !alg.HasNullParameters)
+        {
+            throw new PsignException($"digestAlgorithm {alg.Oid} parameters must be NULL or absent");
+        }
+    }
+
+    private static void EnsureRsaSignatureAlgorithmMatchesDigest(CmsSignerInfo si)
+    {
+        var allowed = si.DigestAlgorithm.Oid switch
+        {
+            Oids.Sha256 => Oids.Sha256WithRsa,
+            Oids.Sha384 => Oids.Sha384WithRsa,
+            Oids.Sha512 => Oids.Sha512WithRsa,
+            var other => throw new PsignException($"unsupported RSA SignerInfo digestAlgorithm {other}"),
+        };
+        if (si.SignatureAlgorithm.Oid != Oids.RsaEncryption && si.SignatureAlgorithm.Oid != allowed)
+        {
+            throw new PsignException(
+                $"RSA SignerInfo signatureAlgorithm {si.SignatureAlgorithm.Oid} does not match digestAlgorithm {si.DigestAlgorithm.Oid}");
+        }
+    }
+
     private static void VerifyRsaSha256Signature(CmsSignedData sd, int signerIndex)
     {
         if (signerIndex >= sd.SignerInfos.Count)
@@ -233,6 +266,9 @@ internal static class CmsTrustHelpers
             throw new PsignException($"CMS fallback trust requires SignerInfo digestAlgorithm SHA-256 (got {si.DigestAlgorithm.Oid})");
         }
 
+        EnsureDigestAlgorithmParamsAbsentOrNull(si.DigestAlgorithm);
+        EnsureDigestAlgorithmListed(sd, si);
+        EnsureRsaSignatureAlgorithmMatchesDigest(si);
         var cert = CertificateForSigner(sd, si);
         string spkiAlg = cert.PublicKeyAlgorithm.Oid;
         if (spkiAlg != Oids.RsaEncryption)
@@ -404,6 +440,9 @@ internal static class CmsTrustHelpers
     private static void VerifyRsaSha384OrSha512Signature(CmsSignedData sd, int signerIndex)
     {
         var si = SignerInfoAt(sd, signerIndex);
+        EnsureDigestAlgorithmParamsAbsentOrNull(si.DigestAlgorithm);
+        EnsureDigestAlgorithmListed(sd, si);
+        EnsureRsaSignatureAlgorithmMatchesDigest(si);
         var cert = CertificateForSigner(sd, si);
         using var rsa = RSA.Create();
         try
@@ -447,16 +486,35 @@ internal static class CmsTrustHelpers
     public static void VerifyMlDsaSignature(CmsSignedData sd, int signerIndex)
     {
         var si = SignerInfoAt(sd, signerIndex);
-        var digestOid = si.DigestAlgorithm.Oid;
-        if (digestOid is not (Oids.Sha256 or Oids.Sha384 or Oids.Sha512))
+        int expectedVersion = si.SidIsIssuerAndSerialNumber ? 1 : 3;
+        if (si.Version != expectedVersion)
         {
-            throw new PsignException($"ML-DSA SignerInfo digestAlgorithm must be SHA-256, SHA-384, or SHA-512 (got {digestOid})");
+            throw new PsignException($"ML-DSA SignerInfo version {si.Version} does not match SignerIdentifier (expected {expectedVersion})");
         }
 
+        var digestOid = si.DigestAlgorithm.Oid;
+        int expectedDigestLen = digestOid switch
+        {
+            Oids.Sha256 => 32,
+            Oids.Sha384 => 48,
+            Oids.Sha512 => 64,
+            _ => throw new PsignException($"ML-DSA SignerInfo digestAlgorithm must be SHA-256, SHA-384, or SHA-512 (got {digestOid})"),
+        };
+
+        EnsureDigestAlgorithmParamsAbsentOrNull(si.DigestAlgorithm);
+        EnsureDigestAlgorithmListed(sd, si);
+        VerifySignerInfoContentTypeAttribute(sd, si);
         var cert = CertificateForSigner(sd, si);
         byte[] message;
         if (si.SignedAttributes is not null)
         {
+            var md = SignerInfoPkcs9MessageDigestOctets(si);
+            if (md.Length != expectedDigestLen)
+            {
+                throw new PsignException(
+                    $"ML-DSA SignerInfo messageDigest length {md.Length} does not match digestAlgorithm {digestOid} ({expectedDigestLen} bytes)");
+            }
+
             message = si.SignedAttributesSetDer();
         }
         else
@@ -470,6 +528,11 @@ internal static class CmsTrustHelpers
             if (sd.EncapContent is null)
             {
                 throw new PsignException("ML-DSA SignerInfo without signedAttrs requires encapsulated content");
+            }
+
+            if (sd.EncapContent.Length == 0 || sd.EncapContent[0] != 0x04)
+            {
+                throw new PsignException("ML-DSA SignerInfo without signedAttrs requires OCTET STRING id-data eContent");
             }
 
             message = sd.EncapContentDigestInput();
@@ -555,6 +618,10 @@ internal static class CmsTrustHelpers
         var t = Der.First(tlv)!.Value;
         return t.Value(tlv).ToArray();
     }
+
+    /// <summary>Whether <paramref name="cert"/> carries any ExtendedKeyUsage extension.</summary>
+    public static bool HasEkuExtension(CertificateInfo cert) =>
+        cert.Extensions.Any(e => e.Oid == Oids.ExtendedKeyUsage);
 
     /// <summary><c>x509_cert_has_code_signing_eku</c>.</summary>
     public static bool HasCodeSigningEku(CertificateInfo cert)

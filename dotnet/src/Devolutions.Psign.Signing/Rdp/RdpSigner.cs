@@ -63,8 +63,20 @@ public sealed class RdpSigningIdentity : IDisposable
         {
             throw new PsignException($"parse private key {keyPath}", e);
         }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(keyBytes);
+        }
 
-        var key = localKey.RequireRsa("RDP file");
+        RSA key;
+        try
+        {
+            key = localKey.RequireRsa("RDP file");
+        }
+        finally
+        {
+            localKey.Material.ClearSecrets();
+        }
 
         try
         {

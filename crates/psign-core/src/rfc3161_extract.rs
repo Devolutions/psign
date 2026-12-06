@@ -24,7 +24,6 @@ use picky::x509::certificate::Cert;
 use picky::x509::date::UtcDate;
 use sha2::Digest as _;
 use x509_cert::attr::Attribute;
-use x509_cert::ext::pkix::ExtendedKeyUsage;
 use x509_cert::time::Time;
 
 const ID_SIGNED_DATA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.7.2");
@@ -224,7 +223,8 @@ fn verify_timestamp_token(
 }
 
 fn signed_data_from_pkcs7(pkcs7_der: &[u8]) -> Option<SignedData> {
-    let mut r = SliceReader::new(pkcs7_der).ok()?;
+    let trimmed = crate::pkcs7_wire::pkcs7_outer_sequence_prefix(pkcs7_der).unwrap_or(pkcs7_der);
+    let mut r = SliceReader::new(trimmed).ok()?;
     let ci = ContentInfo::decode(&mut r).ok()?;
     signed_data_from_content_info(&ci)
 }
@@ -236,7 +236,7 @@ fn signed_data_from_pkcs7(pkcs7_der: &[u8]) -> Option<SignedData> {
 /// `other [3]`, so a strict decode fails even though the X.509 TSA certs and TSTInfo are fine.
 /// Portable timestamp trust only needs X.509 certificates, so unsupported choices (and optional
 /// CRLs) are stripped before a second decode attempt.
-fn signed_data_from_content_info(ci: &ContentInfo) -> Option<SignedData> {
+pub(crate) fn signed_data_from_content_info(ci: &ContentInfo) -> Option<SignedData> {
     if ci.content_type != ID_SIGNED_DATA {
         return None;
     }
@@ -364,11 +364,15 @@ fn encode_der_length(len: usize, out: &mut Vec<u8>) {
         out.push(0x82);
         out.push((len >> 8) as u8);
         out.push((len & 0xff) as u8);
-    } else {
+    } else if len <= 0x00ff_ffff {
         out.push(0x83);
         out.push((len >> 16) as u8);
         out.push(((len >> 8) & 0xff) as u8);
         out.push((len & 0xff) as u8);
+    } else {
+        let len32 = u32::try_from(len).expect("DER length exceeds 32-bit range");
+        out.push(0x84);
+        out.extend_from_slice(&len32.to_be_bytes());
     }
 }
 
@@ -464,9 +468,12 @@ fn x509_cert_has_time_stamping_eku(cert: &x509_cert::Certificate) -> Result<bool
         return Ok(false);
     };
     for ext in exts.iter().filter(|e| e.extn_id == EKU_EXTENSION_OID) {
-        let eku = ExtendedKeyUsage::from_der(ext.extn_value.as_bytes())
-            .map_err(|e| anyhow!("timestamp ExtendedKeyUsage extension: {e}"))?;
-        if eku.0.contains(&TIME_STAMPING_EKU_OID) {
+        if crate::trust_pkcs7::extended_key_usage_contains(
+            ext.extn_value.as_bytes(),
+            TIME_STAMPING_EKU_OID,
+        )
+        .map_err(|e| anyhow!("timestamp ExtendedKeyUsage extension: {e}"))?
+        {
             return Ok(true);
         }
     }

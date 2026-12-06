@@ -11,7 +11,7 @@ use rsa::pkcs8::DecodePublicKey;
 use rsa::signature::Verifier;
 use sha2::{Sha256, Sha384, Sha512};
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use x509_cert::Certificate;
 use x509_cert::time::Time;
 
@@ -122,13 +122,7 @@ pub fn aia_ca_issuers_urls(cert: &Cert) -> Result<Vec<String>> {
 }
 
 fn parse_cert_bytes(raw: &[u8]) -> Result<Cert> {
-    let trimmed = raw.trim_ascii_start();
-    if trimmed.starts_with(b"-----BEGIN ") {
-        let s = std::str::from_utf8(trimmed).map_err(|e| anyhow!("PEM is not UTF-8: {e}"))?;
-        Cert::from_pem_str(s).map_err(|e| anyhow!("PEM parse failed: {e}"))
-    } else {
-        Cert::from_der(trimmed).map_err(|e| anyhow!("DER parse failed: {e}"))
-    }
+    crate::anchor::parse_cert_bytes(raw)
 }
 
 pub fn check_revocation_chain(
@@ -226,11 +220,42 @@ fn ocsp_response_for_cert_id<'a>(
     parsed: &'a ParsedOcspResponse,
     cert_id_tlv: &[u8],
 ) -> Result<&'a ParsedOcspSingleResponse> {
-    parsed
-        .responses
-        .iter()
-        .find(|entry| entry.cert_id_tlv == cert_id_tlv)
-        .ok_or_else(|| anyhow!("OCSP response does not contain the requested certificate ID"))
+    let mut matched: Option<&'a ParsedOcspSingleResponse> = None;
+    for entry in &parsed.responses {
+        if entry.cert_id_tlv == cert_id_tlv {
+            if matched.is_some() {
+                return Err(anyhow!(
+                    "OCSP response contains duplicate entries for the requested certificate ID"
+                ));
+            }
+            matched = Some(entry);
+        }
+    }
+    matched.ok_or_else(|| anyhow!("OCSP response does not contain the requested certificate ID"))
+}
+
+fn check_crl_issuer_key_usage(issuer: &Cert) -> Result<()> {
+    const KEY_USAGE_OID: der::asn1::ObjectIdentifier =
+        der::asn1::ObjectIdentifier::new_unwrap("2.5.29.15");
+    let der = issuer
+        .to_der()
+        .map_err(|e| anyhow!("CRL issuer certificate DER encode failed: {e}"))?;
+    let x509 = Certificate::from_der(&der)
+        .map_err(|e| anyhow!("CRL issuer certificate DER parse failed: {e}"))?;
+    let Some(exts) = &x509.tbs_certificate.extensions else {
+        return Ok(());
+    };
+    for ext in exts.iter().filter(|e| e.extn_id == KEY_USAGE_OID) {
+        let ku = x509_cert::ext::pkix::KeyUsage::from_der(ext.extn_value.as_bytes())
+            .map_err(|e| anyhow!("CRL issuer keyUsage extension: {e}"))?;
+        if !ku.0.contains(x509_cert::ext::pkix::KeyUsages::CRLSign) {
+            return Err(anyhow!(
+                "CRL issuer {} keyUsage does not assert cRLSign",
+                issuer.subject_name()
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn check_one_cert_crl(cert: &Cert, issuer: &Cert, options: &OnlineTrustOptions) -> Result<()> {
@@ -243,13 +268,57 @@ fn check_one_cert_crl(cert: &Cert, issuer: &Cert, options: &OnlineTrustOptions) 
         http_get_limited(&url, options).with_context(|| format!("fetch CRL from {url}"))?;
     let crl =
         parse_certificate_list_der(&crl_bytes).with_context(|| format!("parse CRL from {url}"))?;
+    let issuer_subject = cert_subject_tlv(issuer)?;
+    if crl.issuer_tlv != issuer_subject {
+        return Err(anyhow!(
+            "CRL issuer does not match certificate issuer for {url}"
+        ));
+    }
+    check_crl_issuer_key_usage(issuer)?;
     verify_crl_signature(&crl, issuer)?;
     ensure_time_window_fresh("CRL", &crl.this_update, Some(&crl.next_update))?;
     let cert_serial = cert_serial_tlv(cert)?;
-    if crl.revoked_serial_tlvs.iter().any(|s| s == &cert_serial) {
+    if crl
+        .revoked_serial_tlvs
+        .iter()
+        .any(|s| serial_tlv_matches(s, &cert_serial))
+    {
         return Err(anyhow!("certificate is revoked by CRL {url}"));
     }
     Ok(())
+}
+
+fn cert_subject_tlv(cert: &Cert) -> Result<Vec<u8>> {
+    let der = cert
+        .to_der()
+        .map_err(|e| anyhow!("certificate DER encode failed: {e}"))?;
+    let cert =
+        Certificate::from_der(&der).map_err(|e| anyhow!("certificate DER parse failed: {e}"))?;
+    cert.tbs_certificate
+        .subject
+        .to_der()
+        .map_err(|e| anyhow!("certificate subject DER encode failed: {e}"))
+}
+
+fn serial_tlv_matches(a: &[u8], b: &[u8]) -> bool {
+    if a == b {
+        return true;
+    }
+    let (Ok(va), Ok(vb)) = (expect_tlv(a, 0x02), expect_tlv(b, 0x02)) else {
+        return false;
+    };
+    fn strip(v: &[u8]) -> &[u8] {
+        if v.first().copied().is_some_and(|b| b & 0x80 != 0) {
+            // Negative integer: do not strip leading bytes.
+            return v;
+        }
+        let mut s = v;
+        while s.len() > 1 && s[0] == 0 {
+            s = &s[1..];
+        }
+        s
+    }
+    strip(va) == strip(vb)
 }
 
 pub fn crl_distribution_point_urls(cert: &Cert) -> Result<Vec<String>> {
@@ -311,6 +380,9 @@ fn parse_ocsp_response_der(input: &[u8]) -> Result<ParsedOcspResponse> {
         return Err(anyhow!("OCSP responder returned non-success status"));
     }
     let response_bytes = expect_tlv(read_tlv(outer, &mut pos)?, 0xa0).context("responseBytes")?;
+    if pos != outer.len() {
+        return Err(anyhow!("OCSPResponse has trailing fields"));
+    }
     let rb = expect_tlv(response_bytes, 0x30).context("ResponseBytes")?;
     let mut rb_pos = 0usize;
     let response_type = read_tlv(rb, &mut rb_pos).context("ResponseBytes.responseType")?;
@@ -322,6 +394,9 @@ fn parse_ocsp_response_der(input: &[u8]) -> Result<ParsedOcspResponse> {
         0x04,
     )
     .context("ResponseBytes.response OCTET STRING")?;
+    if rb_pos != rb.len() {
+        return Err(anyhow!("ResponseBytes has trailing fields"));
+    }
     parse_basic_ocsp_response_der(basic_octets)
 }
 
@@ -342,16 +417,39 @@ fn parse_basic_ocsp_response_der(input: &[u8]) -> Result<ParsedOcspResponse> {
     if signature_body.first().copied() != Some(0) {
         return Err(anyhow!("OCSP signature BIT STRING has unused bits"));
     }
+    if pos < outer.len() {
+        let certs_tag = read_tlv(outer, &mut pos).context("BasicOCSPResponse.certs")?;
+        let certs_inner = expect_tlv(certs_tag, 0xa0).context("BasicOCSPResponse.certs")?;
+        expect_tlv(certs_inner, 0x30).context("BasicOCSPResponse.certs SEQUENCE")?;
+        if pos != outer.len() {
+            return Err(anyhow!("BasicOCSPResponse has trailing fields"));
+        }
+    }
 
     let tbs = expect_tlv(&tbs_response_data_tlv, 0x30).context("ResponseData")?;
     let mut tbs_pos = 0usize;
     if tbs.get(tbs_pos).copied() == Some(0xa0) {
         read_tlv(tbs, &mut tbs_pos).context("ResponseData.version")?;
     }
-    read_tlv(tbs, &mut tbs_pos).context("ResponseData.responderID")?;
-    read_tlv(tbs, &mut tbs_pos).context("ResponseData.producedAt")?;
+    let responder_id = read_tlv(tbs, &mut tbs_pos).context("ResponseData.responderID")?;
+    if !matches!(responder_id.first().copied(), Some(0xa1 | 0xa2)) {
+        return Err(anyhow!(
+            "ResponseData.responderID must be byName [1] or byKey [2]"
+        ));
+    }
+    let produced_at = read_tlv(tbs, &mut tbs_pos).context("ResponseData.producedAt")?;
+    if produced_at.first().copied() != Some(0x18) {
+        return Err(anyhow!("ResponseData.producedAt must be GeneralizedTime"));
+    }
     let responses =
         expect_tlv(read_tlv(tbs, &mut tbs_pos)?, 0x30).context("ResponseData.responses")?;
+    if tbs_pos < tbs.len() {
+        let ext_tlv = read_tlv(tbs, &mut tbs_pos).context("ResponseData.responseExtensions")?;
+        expect_tlv(ext_tlv, 0xa1).context("ResponseData.responseExtensions")?;
+        if tbs_pos != tbs.len() {
+            return Err(anyhow!("ResponseData has trailing fields"));
+        }
+    }
     let mut responses_pos = 0usize;
     let mut parsed_responses = Vec::new();
     while responses_pos < responses.len() {
@@ -389,6 +487,14 @@ fn parse_basic_ocsp_response_der(input: &[u8]) -> Result<ParsedOcspResponse> {
         if next_pos != next_update_inner.len() {
             return Err(anyhow!("SingleResponse.nextUpdate has trailing fields"));
         }
+        if single_pos < single.len() {
+            let ext_tlv =
+                read_tlv(single, &mut single_pos).context("SingleResponse.singleExtensions")?;
+            expect_tlv(ext_tlv, 0xa1).context("SingleResponse.singleExtensions")?;
+            if single_pos != single.len() {
+                return Err(anyhow!("SingleResponse has trailing fields"));
+            }
+        }
         parsed_responses.push(ParsedOcspSingleResponse {
             cert_id_tlv,
             status,
@@ -407,6 +513,7 @@ fn parse_basic_ocsp_response_der(input: &[u8]) -> Result<ParsedOcspResponse> {
 
 struct ParsedCrl {
     tbs_tlv: Vec<u8>,
+    issuer_tlv: Vec<u8>,
     signature_hash: OnlineSignatureAlgorithm,
     signature: Vec<u8>,
     this_update: UtcDate,
@@ -447,7 +554,9 @@ fn parse_certificate_list_der(input: &[u8]) -> Result<ParsedCrl> {
             "CRL signatureAlgorithm does not match TBSCertList.signature"
         ));
     }
-    read_tlv(tbs, &mut tbs_pos).context("TBSCertList.issuer")?;
+    let issuer_tlv = read_tlv(tbs, &mut tbs_pos)
+        .context("TBSCertList.issuer")?
+        .to_vec();
     let this_update =
         parse_der_time_tlv(read_tlv(tbs, &mut tbs_pos).context("TBSCertList.thisUpdate")?)
             .context("TBSCertList.thisUpdate")?;
@@ -469,16 +578,38 @@ fn parse_certificate_list_der(input: &[u8]) -> Result<ParsedCrl> {
             let entry =
                 expect_tlv(read_tlv(revoked, &mut rpos)?, 0x30).context("RevokedCertificate")?;
             let mut epos = 0usize;
-            revoked_serial_tlvs.push(
-                read_tlv(entry, &mut epos)
-                    .context("RevokedCertificate.userCertificate")?
-                    .to_vec(),
-            );
+            let serial_tlv =
+                read_tlv(entry, &mut epos).context("RevokedCertificate.userCertificate")?;
+            expect_tlv(serial_tlv, 0x02).context("RevokedCertificate.userCertificate INTEGER")?;
+            let revocation_date =
+                read_tlv(entry, &mut epos).context("RevokedCertificate.revocationDate")?;
+            if !matches!(revocation_date.first().copied(), Some(0x17 | 0x18)) {
+                return Err(anyhow!(
+                    "RevokedCertificate.revocationDate must be UTCTime or GeneralizedTime"
+                ));
+            }
+            if epos < entry.len() {
+                let ext =
+                    read_tlv(entry, &mut epos).context("RevokedCertificate.crlEntryExtensions")?;
+                expect_tlv(ext, 0x30).context("RevokedCertificate.crlEntryExtensions")?;
+                if epos != entry.len() {
+                    return Err(anyhow!("RevokedCertificate has trailing fields"));
+                }
+            }
+            revoked_serial_tlvs.push(serial_tlv.to_vec());
+        }
+    }
+    if tbs_pos < tbs.len() {
+        let crl_exts = read_tlv(tbs, &mut tbs_pos).context("TBSCertList.crlExtensions")?;
+        expect_tlv(crl_exts, 0xa0).context("TBSCertList.crlExtensions")?;
+        if tbs_pos != tbs.len() {
+            return Err(anyhow!("TBSCertList has trailing fields"));
         }
     }
 
     Ok(ParsedCrl {
         tbs_tlv,
+        issuer_tlv,
         signature_hash,
         signature: signature_body[1..].to_vec(),
         this_update,
@@ -586,8 +717,15 @@ fn ensure_time_window_fresh(
     Ok(())
 }
 
-fn utc_date_key(d: &UtcDate) -> (u16, u8, u8) {
-    (d.year(), d.month(), d.day())
+fn utc_date_key(d: &UtcDate) -> (u16, u8, u8, u8, u8, u8) {
+    (
+        d.year(),
+        d.month(),
+        d.day(),
+        d.hour(),
+        d.minute(),
+        d.second(),
+    )
 }
 
 fn parse_aia_ca_issuers(input: &[u8]) -> Result<Vec<String>> {
@@ -604,11 +742,11 @@ fn parse_aia_ca_issuers(input: &[u8]) -> Result<Vec<String>> {
         }
         if method == CA_ISSUERS_OID_DER && location.first().copied() == Some(0x86) {
             let body = expect_tlv(location, 0x86).context("uniformResourceIdentifier")?;
-            urls.push(
-                std::str::from_utf8(body)
-                    .map_err(|e| anyhow!("AIA URL is not UTF-8: {e}"))?
-                    .to_string(),
-            );
+            let uri =
+                std::str::from_utf8(body).map_err(|e| anyhow!("AIA URL is not UTF-8: {e}"))?;
+            if uri.starts_with("http://") {
+                urls.push(uri.to_string());
+            }
         }
     }
     Ok(urls)
@@ -775,9 +913,38 @@ fn http_request_limited(
     if host.is_empty() {
         return Err(anyhow!("{context} URL host is empty"));
     }
+    if authority
+        .bytes()
+        .chain(path.bytes())
+        .any(|b| b <= 0x20 || b == 0x7f)
+    {
+        return Err(anyhow!(
+            "{context} URL contains forbidden control or whitespace characters"
+        ));
+    }
 
-    let mut stream =
-        TcpStream::connect((host, port)).with_context(|| format!("connect {host}:{port}"))?;
+    let addrs: Vec<_> = (host, port)
+        .to_socket_addrs()
+        .with_context(|| format!("resolve {host}:{port}"))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(anyhow!("resolve {host}:{port}: no addresses returned"));
+    }
+    let mut last_err = None;
+    let mut stream = None;
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, options.timeout) {
+            Ok(s) => {
+                stream = Some(s);
+                break;
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    let mut stream = stream.ok_or_else(|| {
+        let e = last_err.expect("at least one connect error");
+        anyhow!("connect {host}:{port}: {e}")
+    })?;
     stream
         .set_read_timeout(Some(options.timeout))
         .with_context(|| format!("set {context} read timeout"))?;
@@ -835,12 +1002,57 @@ fn http_request_limited(
     if status != 200 {
         return Err(anyhow!("{context} HTTP GET returned status {status}"));
     }
+    let is_chunked = headers.lines().skip(1).any(|line| {
+        line.split_once(':').is_some_and(|(name, value)| {
+            name.trim().eq_ignore_ascii_case("transfer-encoding")
+                && value
+                    .split(',')
+                    .any(|token| token.trim().eq_ignore_ascii_case("chunked"))
+        })
+    });
     let body_start = header_end + 4;
-    let body = response[body_start..].to_vec();
+    let body = if is_chunked {
+        decode_chunked_http_body(&response[body_start..], options.max_download_bytes)
+            .with_context(|| format!("{context} chunked HTTP body"))?
+    } else {
+        response[body_start..].to_vec()
+    };
     if body.len() > options.max_download_bytes {
         return Err(anyhow!("{context} download exceeds configured size limit"));
     }
     Ok(body)
+}
+
+fn decode_chunked_http_body(raw: &[u8], max_bytes: usize) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    loop {
+        let crlf = raw[pos..]
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .ok_or_else(|| anyhow!("missing chunk-size CRLF"))?;
+        let line = std::str::from_utf8(&raw[pos..pos + crlf])
+            .map_err(|e| anyhow!("chunk size is not UTF-8: {e}"))?;
+        let size_hex = line.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(size_hex, 16)
+            .map_err(|e| anyhow!("invalid chunk size {size_hex:?}: {e}"))?;
+        pos += crlf + 2;
+        if size == 0 {
+            break;
+        }
+        if out.len().saturating_add(size) > max_bytes {
+            return Err(anyhow!("chunked download exceeds configured size limit"));
+        }
+        let end = pos
+            .checked_add(size)
+            .ok_or_else(|| anyhow!("chunk size overflow"))?;
+        if end + 2 > raw.len() || &raw[end..end + 2] != b"\r\n" {
+            return Err(anyhow!("truncated chunk data or missing trailing CRLF"));
+        }
+        out.extend_from_slice(&raw[pos..end]);
+        pos = end + 2;
+    }
+    Ok(out)
 }
 
 fn push_der_len(out: &mut Vec<u8>, len: usize) {
@@ -848,8 +1060,14 @@ fn push_der_len(out: &mut Vec<u8>, len: usize) {
         out.push(len as u8);
     } else if len <= 0xff {
         out.extend_from_slice(&[0x81, len as u8]);
-    } else {
+    } else if len <= 0xffff {
         out.extend_from_slice(&[0x82, (len >> 8) as u8, len as u8]);
+    } else if len <= 0x00ff_ffff {
+        out.extend_from_slice(&[0x83, (len >> 16) as u8, (len >> 8) as u8, len as u8]);
+    } else {
+        let len32 = u32::try_from(len).expect("DER length exceeds 32-bit range");
+        out.push(0x84);
+        out.extend_from_slice(&len32.to_be_bytes());
     }
 }
 

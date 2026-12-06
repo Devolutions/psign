@@ -1,5 +1,7 @@
 using System.Buffers.Binary;
 using System.Numerics;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 
 namespace Devolutions.Psign.Core.Crypto;
 
@@ -44,11 +46,11 @@ internal sealed class Shake
     /// <summary>Creates a new SHAKE256 instance.</summary>
     public static Shake Create256() => new(Rate256);
 
-    /// <summary>Resets the sponge to its initial state (same rate).</summary>
+    /// <summary>Resets the sponge to its initial state (same rate), wiping any absorbed material.</summary>
     public void Reset()
     {
-        Array.Clear(_state);
-        Array.Clear(_buffer);
+        CryptographicOperations.ZeroMemory(MemoryMarshal.AsBytes(_state.AsSpan()));
+        CryptographicOperations.ZeroMemory(_buffer);
         _position = 0;
         _squeezing = false;
     }
@@ -117,10 +119,17 @@ internal sealed class Shake
     public static void Shake256(Span<byte> output, ReadOnlySpan<byte> a, ReadOnlySpan<byte> b = default, ReadOnlySpan<byte> c = default)
     {
         var s = Create256();
-        s.Absorb(a);
-        s.Absorb(b);
-        s.Absorb(c);
-        s.Squeeze(output);
+        try
+        {
+            s.Absorb(a);
+            s.Absorb(b);
+            s.Absorb(c);
+            s.Squeeze(output);
+        }
+        finally
+        {
+            s.Reset();
+        }
     }
 
     private void AbsorbBlock()

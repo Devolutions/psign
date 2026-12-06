@@ -13,7 +13,7 @@ use anyhow::{Context, Result, anyhow};
 use authenticode::{DigestInfo, SpcAttributeTypeAndOptionalValue, SpcIndirectDataContent};
 use cms::signed_data::SignedData;
 use der::asn1::{Any, ObjectIdentifier, OctetString};
-use der::{Decode, Encode, SliceReader, Tag};
+use der::{Decode, Encode, Reader as _, SliceReader, Tag};
 use digest::Digest;
 use rsa::RsaPrivateKey;
 use std::collections::HashSet;
@@ -616,28 +616,48 @@ fn pkcs9_message_digest_matches(
     attrs: &cms::signed_data::SignedAttributes,
     computed: &[u8],
 ) -> Result<()> {
+    let mut found_attr = false;
+    let mut matched = false;
     for attr in attrs.iter() {
         if attr.oid != ID_MESSAGE_DIGEST {
             continue;
         }
-        for val in attr.values.iter() {
-            let payload = val.value();
-            if let Ok(oct) = val.decode_as::<der::asn1::OctetString>()
-                && oct.as_bytes() == computed
-            {
-                return Ok(());
-            }
-            if blob_contains_octet_string_digest(payload, computed) {
-                return Ok(());
-            }
+        if found_attr {
+            return Err(anyhow!(
+                "catalog SignerInfo has more than one PKCS#9 messageDigest attribute"
+            ));
         }
+        found_attr = true;
+        if attr.values.len() != 1 {
+            return Err(anyhow!(
+                "catalog PKCS#9 messageDigest attribute must have exactly one value (got {})",
+                attr.values.len()
+            ));
+        }
+        let val = attr
+            .values
+            .get(0)
+            .ok_or_else(|| anyhow!("messageDigest attribute has empty SET"))?;
+        let payload = val.value();
+        if let Ok(oct) = val.decode_as::<der::asn1::OctetString>()
+            && oct.as_bytes() == computed
+        {
+            matched = true;
+        } else if blob_contains_octet_string_digest(payload, computed) {
+            matched = true;
+        }
+    }
+    if !found_attr {
+        return Err(anyhow!(
+            "catalog SignerInfo is missing PKCS#9 messageDigest authenticated attribute"
+        ));
+    }
+    if !matched {
         return Err(anyhow!(
             "PKCS#9 messageDigest signed attribute present but no OCTET STRING matched eContent hash"
         ));
     }
-    Err(anyhow!(
-        "catalog SignerInfo is missing PKCS#9 messageDigest authenticated attribute"
-    ))
+    Ok(())
 }
 
 /// **RS256** prehash (**SHA-256** over authenticated **`signedAttrs`**) for a **`.cat`**-style file whose body is PKCS#7 **`SignedData`** (same wire as **`pkcs7-signer-rs256-prehash`** after [`crate::pkcs7_wire::normalize_pkcs7_der_for_authenticode`]).
@@ -656,6 +676,8 @@ fn catalog_signed_data(data: &[u8]) -> Result<SignedData> {
     let mut r = SliceReader::new(data).map_err(|_| anyhow!("empty catalog file"))?;
     let ci = cms::content_info::ContentInfo::decode(&mut r)
         .map_err(|e| anyhow!("catalog PKCS#7 ContentInfo: {e}"))?;
+    r.finish(())
+        .map_err(|e| anyhow!("catalog PKCS#7 ContentInfo trailing data: {e}"))?;
     if ci.content_type != ID_SIGNED_DATA {
         return Err(anyhow!(
             "catalog root content type is not SignedData (got {})",
@@ -701,8 +723,8 @@ pub fn catalog_econtent_digest(data: &[u8]) -> Result<Vec<u8>> {
         .encap_content_info
         .econtent
         .as_ref()
-        .map(|a| a.value())
-        .unwrap_or_default();
+        .ok_or_else(|| anyhow!("catalog SignedData has no encapsulated CTL content"))?
+        .value();
     Ok(hash_econtent(kind, econtent))
 }
 

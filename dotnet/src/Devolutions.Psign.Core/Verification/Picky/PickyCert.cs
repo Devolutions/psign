@@ -65,7 +65,9 @@ internal static class PickyCert
 
         try
         {
-            var r = new AsnReader(ext.Value, AsnEncodingRules.BER).ReadSequence();
+            var outer = new AsnReader(ext.Value, AsnEncodingRules.BER);
+            var r = outer.ReadSequence();
+            outer.ThrowIfNotEmpty();
             bool? ca = null;
             int? pathLen = null;
             if (r.HasData && r.PeekTag().HasSameClassAndValue(Asn1Tag.Boolean))
@@ -78,6 +80,7 @@ internal static class PickyCert
                 pathLen = len;
             }
 
+            r.ThrowIfNotEmpty();
             return (true, ca, pathLen);
         }
         catch (AsnContentException)
@@ -189,6 +192,10 @@ internal static class PickyCert
 
             VerifyValidity(parent, o);
             IsParentOf(parent, current);
+            if (!current.SignatureAlgorithm.Equals(current.TbsSignatureAlgorithm))
+            {
+                throw new PickyException($"certificate {SubjectDisplay(current)} signatureAlgorithm does not match tbsCertificate.signature");
+            }
 
             var err = PickySignature.Verify(current.SignatureAlgorithm.Oid, parent.SubjectPublicKeyInfo, current.TbsCertificate, current.Signature);
             if (err is not null)

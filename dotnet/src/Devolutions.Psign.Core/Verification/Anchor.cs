@@ -79,7 +79,7 @@ public sealed class AnchorStore
 
             try
             {
-                certs.Add(Anchors.ParseCertBytes(raw));
+                certs.AddRange(Anchors.ParseCertBundleBytes(raw));
             }
             catch (PsignException e)
             {
@@ -115,7 +115,7 @@ public sealed class AnchorStore
 
             try
             {
-                certs.Add(Anchors.ParseCertBytes(raw));
+                certs.AddRange(Anchors.ParseCertBundleBytes(raw));
             }
             catch (PsignException e)
             {
@@ -188,6 +188,74 @@ public static class Anchors
         }
 
         return ParseDerCertificate(trimmed, "DER parse failed: ");
+    }
+
+    /// <summary>Parse one DER certificate or one-or-more PEM certificate blocks (Rust <c>anchor::parse_cert_bundle_bytes</c>).</summary>
+    public static List<CertificateInfo> ParseCertBundleBytes(ReadOnlySpan<byte> raw)
+    {
+        int start = 0;
+        if (raw.Length >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF)
+        {
+            start = 3;
+        }
+
+        while (start < raw.Length && raw[start] is (byte)' ' or (byte)'\t' or (byte)'\n' or (byte)'\r' or 0x0C)
+        {
+            start++;
+        }
+
+        var trimmed = raw[start..];
+        if (!trimmed.StartsWith("-----BEGIN "u8))
+        {
+            return [ParseDerCertificate(trimmed, "DER parse failed: ")];
+        }
+
+        string text;
+        try
+        {
+            text = new UTF8Encoding(false, true).GetString(trimmed);
+        }
+        catch (DecoderFallbackException e)
+        {
+            throw new PsignException($"anchor PEM is not UTF-8: {e.Message}");
+        }
+
+        var certs = new List<CertificateInfo>();
+        const string begin = "-----BEGIN ";
+        int pos = 0;
+        while (pos < text.Length)
+        {
+            int b = text.IndexOf(begin, pos, StringComparison.Ordinal);
+            if (b < 0)
+            {
+                break;
+            }
+
+            int labelEnd = text.IndexOf("-----", b + begin.Length, StringComparison.Ordinal);
+            if (labelEnd < 0)
+            {
+                throw new PsignException("PEM parse failed: invalid PEM provided: pem header not found");
+            }
+
+            string label = text[(b + begin.Length)..labelEnd];
+            string endMarker = "-----END " + label + "-----";
+            int e = text.IndexOf(endMarker, labelEnd + 5, StringComparison.Ordinal);
+            if (e < 0)
+            {
+                throw new PsignException("PEM parse failed: invalid PEM provided: pem footer not found");
+            }
+
+            int blockEnd = e + endMarker.Length;
+            certs.Add(ParsePemCertificate(text[b..blockEnd], "PEM parse failed: "));
+            pos = blockEnd;
+        }
+
+        if (certs.Count == 0)
+        {
+            throw new PsignException("PEM parse failed: invalid PEM provided: pem header not found");
+        }
+
+        return certs;
     }
 
     internal static CertificateInfo ParseDerCertificate(ReadOnlySpan<byte> der, string errorPrefix)

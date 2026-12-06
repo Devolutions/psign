@@ -13,6 +13,53 @@ public static class TrustChain
     private static PsignException Unresolved(byte[] issuerDn) =>
         new($"could not resolve issuer certificate for subject {PickyFormat.NameDebug(issuerDn)}");
 
+    private static CertificateInfo? SelectIssuerCandidate(CertificateInfo current, IReadOnlyList<CertificateInfo> pool)
+    {
+        byte[] issuerDn = current.Issuer;
+        string currentThumb = Anchors.CertSha1ThumbprintHex(current);
+        var candidates = pool
+            .Where(c => SubjectEquals(c, issuerDn) && Anchors.CertSha1ThumbprintHex(c) != currentThumb)
+            .ToList();
+        if (candidates.Count <= 1)
+        {
+            return candidates.Count == 1 ? candidates[0] : null;
+        }
+
+        // Prefer a candidate whose SubjectKeyIdentifier matches current's AuthorityKeyIdentifier.
+        var akiMatched = candidates.Where(c =>
+        {
+            try
+            {
+                PickyCert.IsParentOf(c, current);
+                return true;
+            }
+            catch (PickyException)
+            {
+                return false;
+            }
+        }).ToList();
+        var shortlist = akiMatched.Count > 0 ? akiMatched : candidates;
+        if (shortlist.Count == 1)
+        {
+            return shortlist[0];
+        }
+
+        // Disambiguate same-DN CAs (e.g., RSA + ML-DSA CA rotation) by verifying the signature.
+        foreach (var candidate in shortlist)
+        {
+            try
+            {
+                VerifyCertSignature(current, candidate);
+                return candidate;
+            }
+            catch (PsignException)
+            {
+            }
+        }
+
+        return shortlist[0];
+    }
+
     /// <summary>
     /// Follow <c>leaf.issuer</c> through <paramref name="pool"/> until a self-signed certificate is reached. Returns the
     /// certificates from the leaf's immediate issuer toward the terminal root. When <paramref name="anchors"/> is given and
@@ -26,11 +73,13 @@ public static class TrustChain
             return output;
         }
 
-        byte[] issuerDn = leaf.Issuer;
+        var visited = new HashSet<string>(StringComparer.Ordinal) { Anchors.CertSha1ThumbprintHex(leaf) };
+        var current = leaf;
         int steps = 0;
         while (true)
         {
-            var parent = pool.FirstOrDefault(c => SubjectEquals(c, issuerDn));
+            byte[] issuerDn = current.Issuer;
+            var parent = SelectIssuerCandidate(current, pool);
             if (parent is null)
             {
                 if (anchors is not null && output.Count > 0 && anchors.Contains(output[^1]))
@@ -39,6 +88,11 @@ public static class TrustChain
                 }
 
                 throw Unresolved(issuerDn);
+            }
+
+            if (!visited.Add(Anchors.CertSha1ThumbprintHex(parent)))
+            {
+                throw new PsignException("certificate chain too long (possible loop)");
             }
 
             output.Add(parent);
@@ -58,7 +112,7 @@ public static class TrustChain
                 break;
             }
 
-            issuerDn = parent.Issuer;
+            current = parent;
         }
 
         return output;
@@ -76,14 +130,21 @@ public static class TrustChain
             return output;
         }
 
+        var visited = new HashSet<string>(StringComparer.Ordinal) { Anchors.CertSha1ThumbprintHex(leaf) };
+        var poolThumbs = new HashSet<string>(pool.Select(Anchors.CertSha1ThumbprintHex), StringComparer.Ordinal);
         var current = leaf;
         int steps = 0;
         while (true)
         {
             byte[] issuerDn = current.Issuer;
-            var parent = pool.FirstOrDefault(c => SubjectEquals(c, issuerDn));
+            var parent = SelectIssuerCandidate(current, pool);
             if (parent is not null)
             {
+                if (!visited.Add(Anchors.CertSha1ThumbprintHex(parent)))
+                {
+                    throw new PsignException("certificate chain too long (possible loop)");
+                }
+
                 steps++;
                 if (steps > 32)
                 {
@@ -107,8 +168,21 @@ public static class TrustChain
             }
 
             var fetched = OnlineTrust.IssuerCandidatesFromAia(current, online);
-            var matched = fetched.Any(c => SubjectEquals(c, issuerDn));
-            if (fetched.Count == 0 || !matched)
+            bool addedMatching = false;
+            foreach (var cert in fetched)
+            {
+                if (poolThumbs.Add(Anchors.CertSha1ThumbprintHex(cert)))
+                {
+                    if (SubjectEquals(cert, issuerDn))
+                    {
+                        addedMatching = true;
+                    }
+
+                    pool.Add(cert);
+                }
+            }
+
+            if (!addedMatching)
             {
                 if (anchors is not null && output.Count > 0 && anchors.Contains(output[^1]))
                 {
@@ -117,8 +191,6 @@ public static class TrustChain
 
                 throw Unresolved(issuerDn);
             }
-
-            pool.AddRange(fetched);
         }
 
         return output;
@@ -162,6 +234,15 @@ public static class TrustChain
         OnlineTrust.CheckRevocationChain(leaf, chain, online);
         if (PickyCert.IsSelfIssued(leaf) && chain.Count == 0)
         {
+            try
+            {
+                VerifySelfIssuedAnchorAt(leaf, instant);
+            }
+            catch (PsignException e)
+            {
+                throw new PsignException($"certificate chain verification: {e.Message}");
+            }
+
             return root;
         }
 
@@ -201,12 +282,20 @@ public static class TrustChain
 
         var now = PickyFormat.Truncate(instant);
         CheckCertValidityAt(leaf, now);
-        if (chain.Count == 0 && PickyCert.IsSelfIssued(leaf))
+        if (chain.Count == 0)
         {
-            VerifyCertSignature(leaf, leaf);
+            if (PickyCert.IsSelfIssued(leaf))
+            {
+                VerifyCertSignature(leaf, leaf);
+                return;
+            }
+
+            throw new PsignException($"certificate chain is empty for non-self-issued certificate {PickyCert.SubjectDisplay(leaf)}");
         }
 
         var current = leaf;
+        // RFC 5280 §6.1.4(l): only non-self-issued intermediate CAs count toward pathLenConstraint.
+        int nonSelfIssuedIntermediates = 0;
         for (int depth = 0; depth < chain.Count; depth++)
         {
             var parent = chain[depth];
@@ -216,15 +305,47 @@ public static class TrustChain
                 throw new PsignException($"issuer {PickyCert.SubjectDisplay(parent)} is not a CA (basicConstraints cA not asserted)");
             }
 
-            if (pathLen is { } pl && pl < depth)
+            if (pathLen is { } pl && pl < nonSelfIssuedIntermediates)
             {
                 throw new PsignException($"certificate chain exceeds path length constraint {pl} of {PickyCert.SubjectDisplay(parent)}");
             }
 
+            CheckCaKeyCertSign(parent);
             CheckCertValidityAt(parent, now);
             PickyCert.IsParentOf(parent, current);
             VerifyCertSignature(current, parent);
+            if (!PickyCert.IsSelfIssued(parent))
+            {
+                nonSelfIssuedIntermediates++;
+            }
+
             current = parent;
+        }
+    }
+
+    private static void CheckCaKeyCertSign(CertificateInfo parent)
+    {
+        foreach (var ext in parent.Extensions.Where(e => e.Oid == Oids.KeyUsage))
+        {
+            byte[] bits;
+            int unusedBits;
+            try
+            {
+                var r = new System.Formats.Asn1.AsnReader(ext.Value, System.Formats.Asn1.AsnEncodingRules.DER);
+                bits = r.ReadBitString(out unusedBits);
+                r.ThrowIfNotEmpty();
+            }
+            catch (System.Formats.Asn1.AsnContentException e)
+            {
+                throw new PsignException($"CA {PickyCert.SubjectDisplay(parent)} keyUsage extension: {e.Message}");
+            }
+
+            // RFC 5280 §4.2.1.3: keyCertSign is bit 5 (MSB-first => 0x04 in byte 0).
+            bool hasKeyCertSign = bits.Length > 0 && (bits.Length * 8 - unusedBits) > 5 && (bits[0] & 0x04) != 0;
+            if (!hasKeyCertSign)
+            {
+                throw new PsignException($"issuer {PickyCert.SubjectDisplay(parent)} keyUsage does not assert keyCertSign");
+            }
         }
     }
 
@@ -263,6 +384,11 @@ public static class TrustChain
     public static void VerifyCertSignature(CertificateInfo cert, CertificateInfo issuer)
     {
         string subject = PickyCert.SubjectDisplay(cert);
+        if (!cert.SignatureAlgorithm.Equals(cert.TbsSignatureAlgorithm))
+        {
+            throw new PsignException($"certificate {subject} signatureAlgorithm does not match tbsCertificate.signature");
+        }
+
         if (MlDsaX509.IsMlDsaOid(cert.SignatureAlgorithm.Oid))
         {
             try

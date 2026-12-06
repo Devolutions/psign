@@ -409,7 +409,8 @@ public static class ArtifactSigning
 
     private static (CertificateInfo Cert, ArtifactSigningIdentity? Identity) Pkcs7SignerIdentity(ReadOnlySpan<byte> pkcs7Der)
     {
-        var sd = CmsTrustHelpers.ParsePkcs7SignedDataDer(pkcs7Der);
+        var normalized = Pkcs7Wire.NormalizeForAuthenticode(pkcs7Der);
+        var sd = CmsTrustHelpers.ParsePkcs7SignedDataDer(normalized);
         if (sd.SignerInfos.Count == 0)
         {
             throw new PsignException("SignedData has no SignerInfo");
@@ -545,7 +546,12 @@ public static class ArtifactSigning
         }
 
         var usable = certs
-            .Where(c => !PublicTrustRoots.Any(r => r.Sha1.AsSpan().SequenceEqual(Anchors.CertSha1Thumbprint(c))))
+            .Where(c =>
+            {
+                var sha1 = Anchors.CertSha1Thumbprint(c);
+                var sha256 = SHA256.HashData(c.RawData);
+                return !PublicTrustRoots.Any(r => r.Sha1.AsSpan().SequenceEqual(sha1) || r.Sha256.AsSpan().SequenceEqual(sha256));
+            })
             .ToList();
         if (usable.Count == 0)
         {

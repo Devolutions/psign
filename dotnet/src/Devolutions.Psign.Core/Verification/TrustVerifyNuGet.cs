@@ -42,6 +42,11 @@ public static class TrustVerifyNuGet
             throw PsignException.Context("NuGet .signature.p7s CMS", e);
         }
 
+        if (sd.EncapContentType != "1.2.840.113549.1.7.1")
+        {
+            throw new PsignException($"NuGet signature eContentType must be id-data (got {sd.EncapContentType})");
+        }
+
         if (sd.SignerInfos.Count == 0)
         {
             throw new PsignException("NuGet signature has no SignerInfo");

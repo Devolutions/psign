@@ -164,7 +164,14 @@ public sealed class PortableSignature
             return null;
         }
 
-        return new X509Certificate2(Convert.FromBase64String(derBase64));
+        try
+        {
+            return new X509Certificate2(Convert.FromBase64String(derBase64));
+        }
+        catch (Exception ex) when (ex is System.Security.Cryptography.CryptographicException or FormatException)
+        {
+            return null;
+        }
     }
 
     private static SignedCms? DecodeSignedCms(string? derBase64)
@@ -174,9 +181,16 @@ public sealed class PortableSignature
             return null;
         }
 
-        SignedCms cms = new();
-        cms.Decode(Convert.FromBase64String(derBase64));
-        return cms;
+        try
+        {
+            SignedCms cms = new();
+            cms.Decode(Convert.FromBase64String(derBase64));
+            return cms;
+        }
+        catch (Exception ex) when (ex is System.Security.Cryptography.CryptographicException or FormatException)
+        {
+            return null;
+        }
     }
 
     private static string[]? ExtractSubjectAlternativeName(X509Certificate2? certificate)

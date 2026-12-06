@@ -369,6 +369,128 @@ fn native_signtool_ml_dsa_signature_verifies_with_portable_trust() {
     verify_portable(&pki.root_cer, &pe).success();
 }
 
+#[test]
+fn ml_dsa_terminal_root_and_inspect_work_on_signed_pe() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let dir = temp.path();
+    let pki = generate_pki(dir, "ml-dsa-65");
+    let pe = dir.join("signed.exe");
+    std::fs::copy(fixture("generated-unsigned/pe/tiny32-pe-alias.exe"), &pe).expect("copy PE");
+    sign_portable(&pki, "sha256", &pe);
+
+    let pe_bytes = std::fs::read(&pe).expect("read signed PE");
+    let root = psign_core::trust_verify_pe::pe_first_pkcs7_terminal_root(&pe_bytes)
+        .expect("extract ML-DSA terminal root from PE");
+    let expected_root_der = std::fs::read(&pki.root_cer).expect("read root cer");
+    assert_eq!(root.to_der().expect("root der"), expected_root_der);
+
+    let inspect = psign_core::inspect::inspect_pe_authenticode(&pe_bytes).expect("inspect PE");
+    assert_eq!(inspect.entries.len(), 1);
+    let digest = inspect.entries[0]
+        .pkcs7
+        .authenticode_digest
+        .as_ref()
+        .expect("authenticode digest");
+    assert_eq!(digest.digest_algorithm_oid, "2.16.840.1.101.3.4.2.1");
+}
+
+#[test]
+fn same_dn_rsa_and_ml_dsa_ca_rotation_and_bom_pem_bundle_verify() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let dir = temp.path();
+
+    // Generate both an RSA root and an ML-DSA-65 root sharing the EXACT same Subject DN.
+    let shared_subject = "CN=psign Shared Rotation Root CA, C=CA";
+    let rsa_root_pem = dir.join("01-rsa-root.pem");
+    let rsa_root_pfx = dir.join("01-rsa-root.pfx");
+    psign_tool()
+        .args([
+            "portable",
+            "generate-root-ca",
+            "--key-algorithm",
+            "rsa",
+            "--subject",
+            shared_subject,
+            "--cert-out",
+        ])
+        .arg(&rsa_root_pem)
+        .arg("--pfx-out")
+        .arg(&rsa_root_pfx)
+        .args(["--password", PASSWORD])
+        .assert()
+        .success();
+
+    let mldsa_root_pem = dir.join("02-mldsa-root.pem");
+    let mldsa_root_pfx = dir.join("02-mldsa-root.pfx");
+    psign_tool()
+        .args([
+            "portable",
+            "generate-root-ca",
+            "--key-algorithm",
+            "ml-dsa-65",
+            "--subject",
+            shared_subject,
+            "--cert-out",
+        ])
+        .arg(&mldsa_root_pem)
+        .arg("--pfx-out")
+        .arg(&mldsa_root_pfx)
+        .args(["--password", PASSWORD])
+        .assert()
+        .success();
+
+    let leaf_pfx = dir.join("mldsa-leaf.pfx");
+    psign_tool()
+        .args(["portable", "issue-code-signing-cert", "--ca-pfx"])
+        .arg(&mldsa_root_pfx)
+        .args([
+            "--ca-password",
+            PASSWORD,
+            "--key-algorithm",
+            "ml-dsa-65",
+            "--subject",
+            "CN=psign Rotation Leaf, C=CA",
+            "--pfx-out",
+        ])
+        .arg(&leaf_pfx)
+        .args(["--password", PASSWORD])
+        .assert()
+        .success();
+
+    // Combine both roots into a single UTF-8 BOM-prefixed PEM bundle (RSA first, ML-DSA second).
+    use base64::Engine as _;
+    let to_pem = |der: &[u8]| {
+        let b64 = base64::engine::general_purpose::STANDARD.encode(der);
+        let mut s = String::from("-----BEGIN CERTIFICATE-----\n");
+        for chunk in b64.as_bytes().chunks(64) {
+            s.push_str(std::str::from_utf8(chunk).expect("ascii"));
+            s.push('\n');
+        }
+        s.push_str("-----END CERTIFICATE-----\n");
+        s
+    };
+    let mut bundle = vec![0xEF, 0xBB, 0xBF];
+    bundle
+        .extend_from_slice(to_pem(&std::fs::read(&rsa_root_pem).expect("read rsa der")).as_bytes());
+    bundle.extend_from_slice(
+        to_pem(&std::fs::read(&mldsa_root_pem).expect("read mldsa der")).as_bytes(),
+    );
+    let bundle_path = dir.join("roots-bom-bundle.pem");
+    std::fs::write(&bundle_path, bundle).expect("write bom bundle");
+
+    let pe = dir.join("rotated.exe");
+    std::fs::copy(fixture("generated-unsigned/pe/tiny32-pe-alias.exe"), &pe).expect("copy PE");
+    psign_tool()
+        .args(["--mode", "portable", "sign", "--pfx"])
+        .arg(&leaf_pfx)
+        .args(["--password", PASSWORD, "--digest", "sha256"])
+        .arg(&pe)
+        .assert()
+        .success();
+
+    verify_portable(&bundle_path, &pe).success();
+}
+
 #[cfg(windows)]
 fn native_signtool() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("PSIGN_NATIVE_SIGNTOOL").map(PathBuf::from) {

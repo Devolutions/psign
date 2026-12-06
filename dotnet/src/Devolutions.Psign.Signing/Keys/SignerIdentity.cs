@@ -33,7 +33,15 @@ public sealed class SignerIdentity : IDisposable
     public static SignerIdentity FromPfx(byte[] pfx, string password)
     {
         var parsed = Pkcs12Identity.Parse(pfx, password);
-        return FromKey(parsed.SignerCertificate, parsed.ChainCertificates, parsed.PrivateKey);
+        try
+        {
+            return FromOwnedKey(parsed.SignerCertificate, parsed.ChainCertificates, parsed.PrivateKey);
+        }
+        catch
+        {
+            parsed.PrivateKey.ClearSecrets();
+            throw;
+        }
     }
 
     /// <summary>
@@ -45,16 +53,42 @@ public sealed class SignerIdentity : IDisposable
     {
         var certs = CertificateLoader.ParseCertificates(certificateBytes);
         var key = LocalSigningKey.FromPemOrDer(keyBytes, certs[0]).Material;
-        var chain = certs.Skip(1).ToList();
-        if (chainCertificateBytes is not null)
+        try
         {
-            foreach (var extra in chainCertificateBytes)
+            var chain = certs.Skip(1).ToList();
+            if (chainCertificateBytes is not null)
             {
-                chain.AddRange(CertificateLoader.ParseCertificates(extra));
+                foreach (var extra in chainCertificateBytes)
+                {
+                    chain.AddRange(CertificateLoader.ParseCertificates(extra));
+                }
             }
+
+            return FromOwnedKey(certs[0], chain, key);
+        }
+        catch
+        {
+            key.ClearSecrets();
+            throw;
+        }
+    }
+
+    private static SignerIdentity FromOwnedKey(CertificateInfo certificate, IEnumerable<CertificateInfo> chain, PrivateKeyMaterial key)
+    {
+        key.EnsureMatchesCertificate(certificate);
+        if (key.MlDsaKey is { } mlDsa)
+        {
+            return new SignerIdentity(certificate, chain.ToList(), new MlDsaMessageSigner(mlDsa), new OwnedMaterialCleaner(key));
         }
 
-        return FromKey(certs[0], chain, key);
+        var rsa = key.CreateRsa();
+        key.ClearSecrets();
+        return new SignerIdentity(certificate, chain.ToList(), new RsaDigestSigner(rsa), rsa);
+    }
+
+    private sealed class OwnedMaterialCleaner(PrivateKeyMaterial material) : IDisposable
+    {
+        public void Dispose() => material.ClearSecrets();
     }
 
     /// <summary>

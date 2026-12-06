@@ -28,6 +28,8 @@ const OID_AES256_CBC: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.840.
 const OID_DES_EDE3_CBC: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.3.7");
 const OID_PKCS12_PBE_SHA1_3DES: ObjectIdentifier =
     ObjectIdentifier::new_unwrap("1.2.840.113549.1.12.1.3");
+const OID_PKCS12_PBE_SHA1_2DES: ObjectIdentifier =
+    ObjectIdentifier::new_unwrap("1.2.840.113549.1.12.1.4");
 
 /// PBKDF2 iteration count for written PFX key bags (picky's PKCS#12 default).
 const WRITE_ITERATIONS: u32 = 2048;
@@ -110,13 +112,36 @@ pub(crate) fn decrypt_encrypted_private_key_info(
         .map_err(|e| anyhow!("decode EncryptedPrivateKeyInfo: {e}"))?;
     let alg = &info.encryption_algorithm;
     let data = info.encrypted_data.as_bytes();
-    if alg.oid == OID_PKCS12_PBE_SHA1_3DES {
-        let p: Pkcs12PbeParams = params(alg, "pbeWithSHAAnd3-KeyTripleDES-CBC")?;
+    if alg.oid == OID_PKCS12_PBE_SHA1_3DES || alg.oid == OID_PKCS12_PBE_SHA1_2DES {
+        let is_two_key = alg.oid == OID_PKCS12_PBE_SHA1_2DES;
+        let p: Pkcs12PbeParams = params(
+            alg,
+            if is_two_key {
+                "pbeWithSHAAnd2-KeyTripleDES-CBC"
+            } else {
+                "pbeWithSHAAnd3-KeyTripleDES-CBC"
+            },
+        )?;
         check_iterations(p.iterations)?;
+        let decrypt_with_pw = |pw_bytes: &[u8]| -> Result<Zeroizing<Vec<u8>>> {
+            let key_len = if is_two_key { 16 } else { 24 };
+            let raw_key = pkcs12_kdf_sha1(pw_bytes, p.salt.as_bytes(), 1, p.iterations, key_len);
+            let iv = pkcs12_kdf_sha1(pw_bytes, p.salt.as_bytes(), 2, p.iterations, 8);
+            if is_two_key {
+                let mut key24 = Zeroizing::new([0u8; 24]);
+                key24[..16].copy_from_slice(&raw_key);
+                key24[16..24].copy_from_slice(&raw_key[..8]);
+                cbc_decrypt::<des::TdesEde3>(key24.as_ref(), &iv, data)
+            } else {
+                cbc_decrypt::<des::TdesEde3>(&raw_key, &iv, data)
+            }
+        };
         let bmp = bmp_password(password);
-        let key = pkcs12_kdf_sha1(&bmp, p.salt.as_bytes(), 1, p.iterations, 24);
-        let iv = pkcs12_kdf_sha1(&bmp, p.salt.as_bytes(), 2, p.iterations, 8);
-        return cbc_decrypt::<des::TdesEde3>(&key, &iv, data);
+        return match decrypt_with_pw(&bmp) {
+            Ok(plain) => Ok(plain),
+            Err(_) if password.is_empty() => decrypt_with_pw(&[]),
+            Err(err) => Err(err),
+        };
     }
     if alg.oid != OID_PBES2 {
         bail!("unsupported private key encryption algorithm {}", alg.oid);
@@ -144,7 +169,17 @@ pub(crate) fn decrypt_encrypted_private_key_info(
     {
         bail!("PBKDF2 keyLength {len} does not match the encryption scheme");
     }
-    let prf = kdf.prf.as_ref().map(|p| p.oid).unwrap_or(OID_HMAC_SHA1);
+    let prf = match &kdf.prf {
+        Some(alg) => {
+            if let Some(params) = &alg.parameters
+                && *params != Any::null()
+            {
+                bail!("PBKDF2 PRF {} parameters must be NULL or absent", alg.oid);
+            }
+            alg.oid
+        }
+        None => OID_HMAC_SHA1,
+    };
     let mut key = Zeroizing::new(vec![0u8; key_len]);
     let salt = kdf.salt.as_bytes();
     let pw = password.as_bytes();
@@ -241,19 +276,23 @@ fn pkcs12_kdf_sha1(
     iterations: u32,
     out_len: usize,
 ) -> Zeroizing<Vec<u8>> {
+    use zeroize::Zeroize as _;
     const U: usize = 20;
     const V: usize = 64;
-    let fill = |src: &[u8]| -> Vec<u8> {
+    let fill = |src: &[u8]| -> Zeroizing<Vec<u8>> {
         if src.is_empty() {
-            return Vec::new();
+            return Zeroizing::new(Vec::new());
         }
         let len = V * src.len().div_ceil(V);
-        (0..len).map(|i| src[i % src.len()]).collect()
+        Zeroizing::new((0..len).map(|i| src[i % src.len()]).collect())
     };
     let d = [id; V];
-    let mut i_block = Zeroizing::new(fill(salt));
-    i_block.extend_from_slice(&fill(password));
+    let mut i_block = fill(salt);
+    let pw_block = fill(password);
+    i_block.extend_from_slice(&pw_block);
+    drop(pw_block);
     let mut out = Zeroizing::new(Vec::with_capacity(out_len));
+    let mut b = Zeroizing::new([0u8; V]);
     while out.len() < out_len {
         let mut hasher = sha1::Sha1::new();
         hasher.update(d);
@@ -265,10 +304,14 @@ fn pkcs12_kdf_sha1(
         let take = (out_len - out.len()).min(U);
         out.extend_from_slice(&a[..take]);
         if out.len() >= out_len {
+            a.as_mut_slice().zeroize();
             break;
         }
         // I_j = (I_j + B + 1) mod 2^(8v) for each v-byte block of I.
-        let b: Vec<u8> = (0..V).map(|k| a[k % U]).collect();
+        for k in 0..V {
+            b[k] = a[k % U];
+        }
+        a.as_mut_slice().zeroize();
         for chunk in i_block.chunks_mut(V) {
             let mut carry = 1u16;
             for k in (0..V).rev() {

@@ -11,7 +11,7 @@ use x509_cert::der::Decode;
 pub const ENV_CERT_STORE: &str = "PSIGN_CERT_STORE";
 
 /// Resolved signing certificate and private key from the portable certificate store.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SigningIdentity {
     pub thumbprint_sha1: String,
     pub scope: &'static str,
@@ -21,6 +21,21 @@ pub struct SigningIdentity {
     pub key_path: PathBuf,
     pub cert_der: Vec<u8>,
     pub key_pem: Vec<u8>,
+}
+
+impl std::fmt::Debug for SigningIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SigningIdentity")
+            .field("thumbprint_sha1", &self.thumbprint_sha1)
+            .field("scope", &self.scope)
+            .field("store_name", &self.store_name)
+            .field("store_dir", &self.store_dir)
+            .field("cert_path", &self.cert_path)
+            .field("key_path", &self.key_path)
+            .field("cert_der_len", &self.cert_der.len())
+            .field("key_pem", &"<redacted>")
+            .finish()
+    }
 }
 
 /// Resolve a signing certificate and matching unencrypted PKCS#8 private key by SHA-1 thumbprint.
@@ -214,13 +229,15 @@ pub fn canonical_pkcs8_key_pem_for_cert(pem: &str, cert_der: &[u8]) -> Result<St
             parsed.label()
         ));
     }
-    if crate::ml_dsa_key::MlDsaPrivateKey::is_ml_dsa_pkcs8_der(parsed.data()) {
-        let key = crate::ml_dsa_key::MlDsaPrivateKey::from_pkcs8_der(parsed.data())?;
+    let der = zeroize::Zeroizing::new(parsed.into_data().into_owned());
+    if crate::ml_dsa_key::MlDsaPrivateKey::is_ml_dsa_pkcs8_der(&der) {
+        let key = crate::ml_dsa_key::MlDsaPrivateKey::from_pkcs8_der(&der)?;
         let cert = Certificate::from_der(cert_der).context("parse certificate for key matching")?;
         key.ensure_matches_certificate(&cert)?;
         return Ok(key.to_pkcs8_pem()?.to_string());
     }
-    let key = validate_pkcs8_key_pem(pem)?;
+    let key =
+        PrivateKey::from_pkcs8(der.as_slice()).context("parse unencrypted PKCS#8 private key")?;
     ensure_key_matches_cert(cert_der, &key)?;
     canonical_pkcs8_key_pem(&key)
 }

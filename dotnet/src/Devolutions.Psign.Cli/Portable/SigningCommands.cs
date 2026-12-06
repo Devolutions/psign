@@ -60,7 +60,7 @@ internal static class SigningCommands
     {
         var suffix = artifactNote ? " Omit when using --artifact-signing-*." : string.Empty;
         c.Value("cert", "PATH", "Signer certificate as DER or PEM." + suffix);
-        c.Value("key", "PATH", "RSA private key as PKCS#8 or PKCS#1, DER or unencrypted PEM." + suffix);
+        c.Value("key", "PATH", "RSA (PKCS#8 or PKCS#1) or ML-DSA (PKCS#8) private key, DER or unencrypted PEM." + suffix);
         c.Multi("chain-cert", "PATH", "Additional certificate to include in the PKCS#7 certificate set.");
     }
 
@@ -133,7 +133,7 @@ internal static class SigningCommands
         {
             c.Positional("path", valueName: "PATH", help: "Input PE path.");
             c.Value("cert", "PATH", "Signer certificate as DER or PEM.");
-            c.Value("key", "PATH", "RSA private key as PKCS#8 or PKCS#1, DER or unencrypted PEM.");
+            c.Value("key", "PATH", "RSA (PKCS#8 or PKCS#1) or ML-DSA (PKCS#8) private key, DER or unencrypted PEM.");
             c.Multi("chain-cert", "PATH", "Additional certificate to include in the PKCS#7 certificate set.");
             c.Choice("digest", SignDigestValues, "sha256", "File digest algorithm for the PE Authenticode indirect digest and CMS signer.");
             AddTimestampOptions(c, "the primary PE signature");
@@ -245,6 +245,7 @@ internal static class SigningCommands
             c.Value("output", "PATH", "Output signed CAB path.").Req();
             c.Handler = p =>
             {
+                ValidateTimestampOptionPair(p, "portable sign-cab");
                 var path = p.Pos("path")!;
                 var output = p.Required("output");
                 var kind = AuthenticodeHashKinds.Parse(p.Required("digest"));
@@ -283,6 +284,7 @@ internal static class SigningCommands
             c.Value("output", "PATH", "Output signed MSI/MSP path.").Req();
             c.Handler = p =>
             {
+                ValidateTimestampOptionPair(p, "portable sign-msi");
                 var path = p.Pos("path")!;
                 var output = p.Required("output");
                 var kind = AuthenticodeHashKinds.Parse(p.Required("digest"));
@@ -321,6 +323,7 @@ internal static class SigningCommands
             c.Value("output", "PATH", "Output signed catalog path.").Req();
             c.Handler = p =>
             {
+                ValidateTimestampOptionPair(p, "portable sign-catalog");
                 var output = p.Required("output");
                 var kind = AuthenticodeHashKinds.Parse(p.Required("digest"));
                 var subjects = new List<CatalogSubjectInput>();
@@ -549,6 +552,21 @@ internal static class SigningCommands
     {
         using var client = NewTimestampClient();
         return client.TimestampPkcs7(pkcs7, url, digest);
+    }
+
+    private static void ValidateTimestampOptionPair(ParsedCommand p, string command)
+    {
+        var url = p.Value("timestamp-url");
+        var digest = p.Value("timestamp-digest");
+        if (url is not null && digest is null)
+        {
+            throw new PsignException($"{command} requires --timestamp-digest with --timestamp-url");
+        }
+
+        if (url is null && digest is not null)
+        {
+            throw new PsignException($"{command} requires --timestamp-url with --timestamp-digest");
+        }
     }
 
     /// <summary>Rust <c>timestamp_authenticode_pkcs7_der_if_requested</c>.</summary>

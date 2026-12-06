@@ -49,7 +49,7 @@ fn oid_value_is_canonical(value: &[u8]) -> bool {
 /// Some Azure Artifact Signing identity EKU arcs require five base-128 octets. They still fit in
 /// `u32`, but `const-oid 0.9` incorrectly limits encoded arcs to four octets and therefore prevents
 /// `ExtendedKeyUsage` from decoding the complete sequence.
-fn extended_key_usage_contains(der: &[u8], expected: ObjectIdentifier) -> Result<bool> {
+pub(crate) fn extended_key_usage_contains(der: &[u8], expected: ObjectIdentifier) -> Result<bool> {
     let mut outer =
         SliceReader::new(der).map_err(|e| anyhow!("ExtendedKeyUsage extension reader: {e}"))?;
     let header = Header::decode(&mut outer)
@@ -87,6 +87,13 @@ fn extended_key_usage_contains(der: &[u8], expected: ObjectIdentifier) -> Result
     }
 
     Ok(found)
+}
+
+pub(crate) fn x509_cert_has_eku_extension(cert: &Certificate) -> bool {
+    cert.tbs_certificate
+        .extensions
+        .as_ref()
+        .is_some_and(|exts| exts.iter().any(|e| e.extn_id == EKU_EXTENSION_OID))
 }
 
 pub(crate) fn x509_cert_has_code_signing_eku(cert: &Certificate) -> Result<bool> {
@@ -187,6 +194,7 @@ fn verify_pkcs7_trust_cms_fallback(
     let sd = parse_pkcs7_signed_data_der(slice)
         .map_err(|e| anyhow!("CMS SignedData decode (non-PE SpcIndirectData PKCS#7): {e}"))?;
 
+    let is_authenticode = matches!(digest_check, CmsDigestCheck::AuthenticodeIndirect(_));
     match digest_check {
         CmsDigestCheck::AuthenticodeIndirect(subject_digest) => {
             verify_signed_data_authenticode_indirect_digest_and_signature(&sd, 0, subject_digest)
@@ -211,6 +219,14 @@ fn verify_pkcs7_trust_cms_fallback(
     if policy.strict_code_signing_eku && !x509_cert_has_code_signing_eku(x509_leaf)? {
         return Err(anyhow!(
             "CMS fallback: leaf certificate lacks code-signing extended key usage (PKCS#7 {pkcs7_index})"
+        ));
+    }
+    if is_authenticode
+        && x509_cert_has_eku_extension(x509_leaf)
+        && !x509_cert_has_code_signing_eku(x509_leaf)?
+    {
+        return Err(anyhow!(
+            "CMS fallback: leaf certificate carries an extended key usage extension without code-signing EKU (PKCS#7 {pkcs7_index})"
         ));
     }
 

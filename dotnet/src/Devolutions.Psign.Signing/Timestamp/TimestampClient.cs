@@ -118,7 +118,7 @@ public sealed class TimestampClient : IDisposable
         CmsSignedData sd;
         try
         {
-            sd = CmsSignedData.Parse(pkcs7Der);
+            sd = CmsSignedData.Parse(Pkcs7Wire.NormalizeForAuthenticode(pkcs7Der));
         }
         catch (Exception e) when (e is PsignException or System.Formats.Asn1.AsnContentException or FormatException)
         {

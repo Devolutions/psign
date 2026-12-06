@@ -307,6 +307,7 @@ public static class TrustVerifyPe
     /// <summary>Verify every embedded PE Authenticode PKCS#7 (digest recomputation + trust).</summary>
     public static TrustVerifyPeReport TrustVerifyPeBytes(byte[] peBytes, TrustVerifyPeOptions opts)
     {
+        PeEmbed.ValidateAttributeCertificateTableAlignment(peBytes);
         var (anchors, anchorCerts) = TrustMaterialFor(opts);
         var report = new TrustVerifyPeReport(anchors);
         PeAuthenticode.ForEachPkcs7(peBytes, (idx, pkcs7) => VerifyOnePkcs7(peBytes, idx, pkcs7, anchors, anchorCerts, opts, report));
@@ -347,20 +348,35 @@ public static class TrustVerifyPe
     /// <summary>Terminal root of a PKCS#7 using only its embedded certificates (Rust <c>pkcs7_signed_data_der_terminal_root</c>).</summary>
     public static CertificateInfo Pkcs7SignedDataDerTerminalRoot(ReadOnlySpan<byte> pkcs7Der)
     {
-        var picky = PickyAuthenticode.TryParse(pkcs7Der) ?? throw new PsignException("picky PKCS#7: (ASN1) couldn't deserialize pkcs7 certificate");
-        var merged = TrustChain.MergeUniqueCerts(picky.DecodeCertificates(), []);
-        CertificateInfo leaf;
-        try
+        var slice = Pkcs7Wire.NormalizeForAuthenticode(pkcs7Der);
+        if (!CmsTrustHelpers.Pkcs7DerHasMlDsaSigner(slice)
+            && PickyAuthenticode.TryParse(slice) is { } picky)
         {
-            leaf = picky.SigningCertificate(merged);
-        }
-        catch (PickyException e)
-        {
-            throw new PsignException($"resolve signing certificate: {e.Message}");
+            var merged = TrustChain.MergeUniqueCerts(picky.DecodeCertificates(), []);
+            CertificateInfo leaf;
+            try
+            {
+                leaf = picky.SigningCertificate(merged);
+            }
+            catch (PickyException e)
+            {
+                throw new PsignException($"resolve signing certificate: {e.Message}");
+            }
+
+            var chain = TrustChain.IssuerChainExcludingLeaf(leaf, merged, null);
+            return TrustChain.TerminalRootCert(leaf, chain);
         }
 
-        var chain = TrustChain.IssuerChainExcludingLeaf(leaf, merged, null);
-        return TrustChain.TerminalRootCert(leaf, chain);
+        var sd = CmsTrustHelpers.ParsePkcs7SignedDataDer(slice);
+        if (sd.SignerInfos.Count == 0)
+        {
+            throw new PsignException("SignedData has no SignerInfo");
+        }
+
+        var cmsLeaf = CmsTrustHelpers.CertificateForSigner(sd, sd.SignerInfos[0]);
+        var cmsMerged = TrustChain.MergeUniqueCerts((sd.Certificates ?? []).Select(c => CertificateInfo.Parse(c)), []);
+        var cmsChain = TrustChain.IssuerChainExcludingLeaf(cmsLeaf, cmsMerged, null);
+        return TrustChain.TerminalRootCert(cmsLeaf, cmsChain);
     }
 
     /// <summary>Terminal root of the first embedded PE PKCS#7 (useful to build a temporary anchor directory).</summary>

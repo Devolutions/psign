@@ -61,6 +61,14 @@ internal sealed class CodeSigner : IDisposable
         public byte[] ReadCert() => _certBytes ?? RustIo.Read(CertLabel, $"read {CertLabel}");
 
         public byte[] ReadKey() => _keyBytes ?? RustIo.Read(KeyLabel, $"read {KeyLabel}");
+
+        public void ClearKey()
+        {
+            if (_keyBytes is not null)
+            {
+                CryptographicOperations.ZeroMemory(_keyBytes);
+            }
+        }
     }
 
     private sealed record AkvBackend(AzureKeyVaultClient Client, string Token, KeyVaultCertificate Certificate, byte[] CertDer);
@@ -539,6 +547,7 @@ internal sealed class CodeSigner : IDisposable
 
     public void Dispose()
     {
+        _local?.ClearKey();
         _akv?.Client.Dispose();
         _artifact?.Client.Dispose();
     }

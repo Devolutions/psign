@@ -245,19 +245,26 @@ public static class EsdDigest
         ValidateHeaderPrefix(header);
         uint existingCb = ReadU32(header, OffPkcs7Cb);
         ulong existingOff = ReadU64(header, OffHashEndOrSigOff);
+        ulong end = GetHashDataOffset(header);
         ulong signatureOffset;
         if (existingCb != 0 && existingOff != 0)
         {
-            if (existingOff > len)
+            ulong minOff = Math.Max(end, (ulong)WimHeaderPackedSize);
+            if (existingOff < minOff || existingOff > len)
             {
-                throw new PsignException($"existing WIM/ESD signature offset {existingOff} exceeds file size {len}");
+                throw new PsignException($"existing WIM/ESD signature offset {existingOff} is outside valid bounds [{minOff}, {len}]");
+            }
+
+            ulong sigEnd = existingOff + existingCb;
+            if (sigEnd < existingOff || sigEnd > len)
+            {
+                throw new PsignException($"existing WIM/ESD signature extent ({existingOff} + {existingCb}) exceeds file size {len}");
             }
 
             signatureOffset = existingOff;
         }
-        else
+        else if (existingCb == 0 && existingOff == 0)
         {
-            ulong end = GetHashDataOffset(header);
             if (end < WimHeaderPackedSize || end > len)
             {
                 throw new PsignException($"WIM/ESD header resources end at {end}, outside the {len}-byte file");
@@ -270,6 +277,10 @@ public static class EsdDigest
             }
 
             signatureOffset = end;
+        }
+        else
+        {
+            throw new PsignException($"WIM/ESD header has inconsistent signature metadata (cb={existingCb}, offset={existingOff})");
         }
 
         header.AsSpan(OffPkcs7Cb, OffHashEndOrSigOff - OffPkcs7Cb).Clear();
@@ -397,6 +408,13 @@ public sealed class PreparedWimSignature
         return output;
     }
 
+    private static bool SamePath(string a, string b)
+    {
+        var fullA = Path.GetFullPath(a);
+        var fullB = Path.GetFullPath(b);
+        return string.Equals(fullA, fullB, OperatingSystem.IsWindows() || OperatingSystem.IsMacOS() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
+    }
+
     /// <summary>
     /// Write the signed image to <paramref name="output"/>: the hashed prefix of <paramref name="source"/>, the updated
     /// header and the PKCS#7 blob. <paramref name="source"/> and <paramref name="output"/> may be the same path (Rust
@@ -404,7 +422,7 @@ public sealed class PreparedWimSignature
     /// </summary>
     public void WriteSigned(string source, string output, ReadOnlySpan<byte> pkcs7Der)
     {
-        if (source != output)
+        if (!SamePath(source, output))
         {
             try
             {

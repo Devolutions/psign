@@ -288,10 +288,10 @@ pub fn verify_with_spki_der(
     verify_with_spki(&spki, signature_algorithm, message, signature)
 }
 
-/// Raw pieces of a signed X.509 structure (`Certificate`, `CertificateList`, `BasicOCSPResponse`):
+/// Raw pieces of a signed three-element X.509 structure (`Certificate` or `CertificateList`):
 /// the exact to-be-signed TLV octets, the decoded signature algorithm, and the signature bits.
 pub struct SignedStructureParts<'a> {
-    /// Original DER of the first element (`tbsCertificate`, `tbsCertList`, `tbsResponseData`).
+    /// Original DER of the first element (`tbsCertificate`, `tbsCertList`).
     pub tbs: &'a [u8],
     /// `signatureAlgorithm`.
     pub signature_algorithm: AlgorithmIdentifierOwned,
@@ -299,7 +299,8 @@ pub struct SignedStructureParts<'a> {
     pub signature: &'a [u8],
 }
 
-/// Split `SEQUENCE { tbs, AlgorithmIdentifier, BIT STRING, ... }` without re-encoding the TBS part.
+/// Split `SEQUENCE { tbs, AlgorithmIdentifier, BIT STRING }` without re-encoding the TBS part.
+/// Trailing elements inside or after the outer `SEQUENCE` are rejected.
 pub fn split_signed_structure(der_bytes: &[u8]) -> Result<SignedStructureParts<'_>> {
     use der::{Decode as _, Header, Reader as _, SliceReader, Tag};
 
@@ -315,6 +316,9 @@ pub fn split_signed_structure(der_bytes: &[u8]) -> Result<SignedStructureParts<'
     let tbs = inner
         .tlv_bytes()
         .map_err(|e| anyhow!("signed structure TBS element: {e}"))?;
+    if tbs.first().copied() != Some(0x30) {
+        return Err(anyhow!("signed structure TBS element is not a SEQUENCE"));
+    }
     let signature_algorithm = AlgorithmIdentifierOwned::decode(&mut inner)
         .map_err(|e| anyhow!("signed structure signatureAlgorithm: {e}"))?;
     let bits = der::asn1::BitStringRef::decode(&mut inner)

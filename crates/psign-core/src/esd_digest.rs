@@ -12,7 +12,6 @@
 
 use super::pe_digest::PeAuthenticodeHashKind;
 use anyhow::{Result, anyhow};
-use authenticode::AuthenticodeSignature;
 use digest::Digest;
 use sha1::Sha1;
 use sha2::{Sha256, Sha384, Sha512};
@@ -220,7 +219,7 @@ impl PreparedWimSignature {
     pub fn write_signed(&self, source: &Path, output: &Path, pkcs7_der: &[u8]) -> Result<()> {
         let pkcs7_len = u32::try_from(pkcs7_der.len())
             .map_err(|_| anyhow!("WIM/ESD signature is too large"))?;
-        if source != output {
+        if !same_path(source, output) {
             std::fs::copy(source, output)
                 .map_err(|e| anyhow!("copy {} to {}: {e}", source.display(), output.display()))?;
         }
@@ -243,6 +242,16 @@ impl PreparedWimSignature {
     }
 }
 
+fn same_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    if let (Ok(ca), Ok(cb)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        return ca == cb;
+    }
+    false
+}
+
 /// Stage a WIM/ESD image for (re-)signing the way `EsdSip.dll` does: the signature goes at the end
 /// of the hashed image (`GetHashDataOffset`, or the existing signature offset when re-signing) and
 /// that offset is recorded in the header QWORD at `0xBC`, which is part of the hash.
@@ -255,27 +264,44 @@ pub fn prepare_wim_for_signing(path: &Path) -> Result<PreparedWimSignature> {
     validate_wim_header_prefix(&header)?;
     let existing_cb = read_u32_le(header.as_slice(), OFF_PKCS7_CB)?;
     let existing_off = read_u64_le(header.as_slice(), OFF_HASH_END_OR_SIG_OFF)?;
-    let signature_offset = if existing_cb != 0 && existing_off != 0 {
-        if existing_off > len {
+    let end = get_hash_data_offset(&header)?;
+    let signature_offset = match (existing_cb, existing_off) {
+        (cb, off) if cb != 0 && off != 0 => {
+            if off < WIM_HEADER_PACKED_SIZE as u64 || off < end || off > len {
+                return Err(anyhow!(
+                    "existing WIM/ESD signature offset {off} is outside valid bounds [{}, {len}]",
+                    end.max(WIM_HEADER_PACKED_SIZE as u64)
+                ));
+            }
+            let sig_end = off
+                .checked_add(u64::from(cb))
+                .ok_or_else(|| anyhow!("existing WIM/ESD signature extent overflow"))?;
+            if sig_end > len {
+                return Err(anyhow!(
+                    "existing WIM/ESD signature extent ({off} + {cb}) exceeds file size {len}"
+                ));
+            }
+            off
+        }
+        (0, 0) => {
+            if end < WIM_HEADER_PACKED_SIZE as u64 || end > len {
+                return Err(anyhow!(
+                    "WIM/ESD header resources end at {end}, outside the {len}-byte file"
+                ));
+            }
+            if end != len {
+                return Err(anyhow!(
+                    "WIM/ESD image has {} bytes after its last header resource; refusing to overwrite them with a signature",
+                    len - end
+                ));
+            }
+            end
+        }
+        (cb, off) => {
             return Err(anyhow!(
-                "existing WIM/ESD signature offset {existing_off} exceeds file size {len}"
+                "WIM/ESD header has inconsistent signature metadata (cb={cb}, offset={off})"
             ));
         }
-        existing_off
-    } else {
-        let end = get_hash_data_offset(&header)?;
-        if end < WIM_HEADER_PACKED_SIZE as u64 || end > len {
-            return Err(anyhow!(
-                "WIM/ESD header resources end at {end}, outside the {len}-byte file"
-            ));
-        }
-        if end != len {
-            return Err(anyhow!(
-                "WIM/ESD image has {} bytes after its last header resource; refusing to overwrite them with a signature",
-                len - end
-            ));
-        }
-        end
     };
     header[OFF_PKCS7_CB..OFF_HASH_END_OR_SIG_OFF].fill(0);
     header[OFF_HASH_END_OR_SIG_OFF..OFF_HASH_END_OR_SIG_OFF + 8]
@@ -293,10 +319,37 @@ pub fn verify_wim_esd_digest_consistency(path: &Path) -> Result<()> {
     f.read_exact(&mut head)?;
 
     let pkcs7 = read_embedded_pkcs7(path, &head)?;
-    let sig = AuthenticodeSignature::from_bytes(&pkcs7)
+    let sd = crate::pkcs7::parse_pkcs7_signed_data_der(&pkcs7)
         .map_err(|e| anyhow!("WIM/ESD PKCS#7 parse failed: {e}"))?;
-    let embedded = sig.digest();
-    let kind = PeAuthenticodeHashKind::from_digest_byte_len(embedded.len())?;
+    let encap = sd
+        .encap_content_info
+        .econtent
+        .as_ref()
+        .ok_or_else(|| anyhow!("WIM/ESD PKCS#7 parse failed: missing encapsulated content"))?;
+    let indirect = encap
+        .decode_as::<crate::pkcs7::SpcIndirectDataContent>()
+        .map_err(|e| anyhow!("WIM/ESD PKCS#7 parse failed: SpcIndirectDataContent: {e}"))?;
+    let oid_str = indirect.message_digest.digest_algorithm.oid.to_string();
+    let kind = match oid_str.as_str() {
+        "1.3.14.3.2.26" => PeAuthenticodeHashKind::Sha1,
+        "2.16.840.1.101.3.4.2.1" => PeAuthenticodeHashKind::Sha256,
+        "2.16.840.1.101.3.4.2.2" => PeAuthenticodeHashKind::Sha384,
+        "2.16.840.1.101.3.4.2.3" => PeAuthenticodeHashKind::Sha512,
+        other => {
+            return Err(anyhow!(
+                "unsupported Authenticode digest algorithm OID {other}"
+            ));
+        }
+    };
+    let embedded = indirect.message_digest.digest.as_bytes();
+    if embedded.len() != kind.digest_output_len() {
+        return Err(anyhow!(
+            "Authenticode digest length {} does not match algorithm {:?} ({} bytes)",
+            embedded.len(),
+            kind,
+            kind.digest_output_len()
+        ));
+    }
 
     let computed = compute_wim_image_digest_from_header(path, &head, kind)?;
     if computed.as_slice() != embedded {

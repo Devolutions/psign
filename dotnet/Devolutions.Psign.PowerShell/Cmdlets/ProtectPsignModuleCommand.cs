@@ -439,12 +439,25 @@ public sealed class ProtectPsignModuleCommand : PSCmdlet
 
         if (Certificate is not null)
         {
+            if (!Certificate.HasPrivateKey)
+            {
+                throw new PSInvalidOperationException("-Certificate must include an accessible private key.");
+            }
+
             certDerBase64 = Convert.ToBase64String(Certificate.Export(X509ContentType.Cert));
-            if (Certificate.HasPrivateKey && CertificateKeyExport.IsMlDsa(Certificate))
+            if (CertificateKeyExport.IsMlDsa(Certificate))
             {
                 try
                 {
-                    privateKeyDerBase64 = Convert.ToBase64String(CertificateKeyExport.ExportMlDsaPkcs8(Certificate));
+                    byte[] pkcs8 = CertificateKeyExport.ExportMlDsaPkcs8(Certificate);
+                    try
+                    {
+                        privateKeyDerBase64 = Convert.ToBase64String(pkcs8);
+                    }
+                    finally
+                    {
+                        CryptographicOperations.ZeroMemory(pkcs8);
+                    }
                 }
                 catch (Exception ex) when (ex is CryptographicException or PsignException)
                 {
@@ -453,14 +466,30 @@ public sealed class ProtectPsignModuleCommand : PSCmdlet
                         ex);
                 }
             }
-            else if (Certificate.HasPrivateKey)
+            else
             {
                 using RSA? rsa = Certificate.GetRSAPrivateKey();
-                using ECDsa? ecdsa = Certificate.GetECDsaPrivateKey();
-                AsymmetricAlgorithm? key = (AsymmetricAlgorithm?)rsa ?? ecdsa;
-                if (key is not null)
+                if (rsa is null)
                 {
-                    privateKeyDerBase64 = Convert.ToBase64String(key.ExportPkcs8PrivateKey());
+                    using ECDsa? ecdsa = Certificate.GetECDsaPrivateKey();
+                    if (ecdsa is not null)
+                    {
+                        throw new PSInvalidOperationException(
+                            "Portable signing does not support ECDSA certificates. Use an RSA or ML-DSA certificate instead.");
+                    }
+
+                    throw new PSInvalidOperationException(
+                        "Portable signing requires a certificate with an exportable RSA or ML-DSA private key.");
+                }
+
+                byte[] pkcs8 = rsa.ExportPkcs8PrivateKey();
+                try
+                {
+                    privateKeyDerBase64 = Convert.ToBase64String(pkcs8);
+                }
+                finally
+                {
+                    CryptographicOperations.ZeroMemory(pkcs8);
                 }
             }
         }
@@ -476,7 +505,14 @@ public sealed class ProtectPsignModuleCommand : PSCmdlet
 
             if (pkDer is not null)
             {
-                privateKeyDerBase64 = Convert.ToBase64String(pkDer);
+                try
+                {
+                    privateKeyDerBase64 = Convert.ToBase64String(pkDer);
+                }
+                finally
+                {
+                    CryptographicOperations.ZeroMemory(pkDer);
+                }
             }
         }
 
@@ -485,6 +521,29 @@ public sealed class ProtectPsignModuleCommand : PSCmdlet
             CertificateDerBase64 = certDerBase64,
             PrivateKeyDerBase64 = privateKeyDerBase64,
         };
+    }
+
+    private string[] ResolveChainCertificatePaths()
+    {
+        if (IncludeChain.Equals("Signer", StringComparison.OrdinalIgnoreCase))
+        {
+            return [];
+        }
+
+        List<string> paths = [];
+        foreach (string p in ChainCertificatePath)
+        {
+            string resolved = SessionState.Path.GetUnresolvedProviderPathFromPSPath(p);
+            using X509Certificate2 chainCert = CertificateKeyExport.LoadCertificateFromFile(resolved);
+            if (IncludeChain.Equals("NotRoot", StringComparison.OrdinalIgnoreCase)
+                && chainCert.SubjectName.RawData.AsSpan().SequenceEqual(chainCert.IssuerName.RawData))
+            {
+                continue;
+            }
+            paths.Add(resolved);
+        }
+
+        return paths.ToArray();
     }
 
     private PortableSignRequest CreateSignRequest(string path, SigningCertificateInfo certInfo)
@@ -505,9 +564,7 @@ public sealed class ProtectPsignModuleCommand : PSCmdlet
                 ? null
                 : SessionState.Path.GetUnresolvedProviderPathFromPSPath(PfxPath),
             PfxPassword = Password is null ? null : SecureStringToString(Password),
-            ChainCertificatePaths = ChainCertificatePath
-                .Select(p => SessionState.Path.GetUnresolvedProviderPathFromPSPath(p))
-                .ToArray(),
+            ChainCertificatePaths = ResolveChainCertificatePaths(),
             ChainCertificatesDerBase64 = [],
             TimestampServer = TimestampServer,
             TimestampHashAlgorithm = TimestampServer is null ? null : TimestampHashAlgorithm,

@@ -10,12 +10,10 @@
 //! Native signing uses COM `IConvertXMLBytesToUnicode` (`ConvertTextToUnicode`); parity may diverge for
 //! ANSI-only or exotic encodings.
 
-use crate::pe_digest::PeAuthenticodeHashKind;
 use crate::ps_script::{
     ScriptAuthenticodeDigestReport, file_utf16_units, hash_payload, utf16le_bytes,
 };
 use anyhow::{Result, anyhow};
-use authenticode::AuthenticodeSignature;
 use base64::Engine;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -273,6 +271,9 @@ impl PreparedWshScript {
 
     /// The signed script: the text with the signature block inserted, in the original encoding.
     pub fn embed_pkcs7(&self, pkcs7_der: &[u8]) -> Result<Vec<u8>> {
+        if pkcs7_der.is_empty() {
+            return Err(anyhow!("WSH PKCS#7 signature must not be empty"));
+        }
         let block = u16s_from_str(&format_wsh_signature_block(self.kind, pkcs7_der));
         let mut units = Vec::with_capacity(self.units.len() + block.len());
         units.extend_from_slice(&self.units[..self.insert_at]);
@@ -326,8 +327,8 @@ pub fn prepare_wsh_for_signing(raw: &[u8], ext: &str) -> Result<PreparedWshScrip
     }
     let insert_at = match kind {
         WshKind::Vbs | WshKind::Js => units.len(),
-        WshKind::Wsf => find_last_subslice(&units, &u16s_from_str("</package>"))
-            .or_else(|| find_last_subslice(&units, &u16s_from_str("</job>")))
+        WshKind::Wsf => find_last_ascii_ci(&units, b"</package>")
+            .or_else(|| find_last_ascii_ci(&units, b"</job>"))
             .ok_or_else(|| anyhow!("WSF script has no </package> or </job> element to sign"))?,
     };
     if u32::try_from(insert_at).is_err() {
@@ -341,33 +342,68 @@ pub fn prepare_wsh_for_signing(raw: &[u8], ext: &str) -> Result<PreparedWshScrip
     })
 }
 
+fn find_last_ascii_ci(haystack: &[u16], needle_lower: &[u8]) -> Option<usize> {
+    if needle_lower.is_empty() || needle_lower.len() > haystack.len() {
+        return None;
+    }
+    let mut last = None;
+    for i in 0..=haystack.len() - needle_lower.len() {
+        let matched = haystack[i..i + needle_lower.len()]
+            .iter()
+            .zip(needle_lower)
+            .all(|(&cu, &b)| {
+                u8::try_from(cu)
+                    .ok()
+                    .is_some_and(|c| c.to_ascii_lowercase() == b)
+            });
+        if matched {
+            last = Some(i);
+        }
+    }
+    last
+}
+
 fn wsf_declares_utf8(kind: WshKind, text: &str) -> bool {
     if kind != WshKind::Wsf {
         return false;
     }
-    let Some(decl) = text
-        .trim_start()
-        .strip_prefix("<?xml")
-        .and_then(|rest| rest.split("?>").next())
-    else {
+    let trimmed = text.trim_start();
+    let Some(after_xml) = trimmed.strip_prefix("<?xml") else {
         return true;
     };
-    let lower = decl.to_ascii_lowercase();
-    match lower.find("encoding") {
-        None => true,
-        Some(at) => {
-            let value = lower[at + "encoding".len()..]
-                .trim_start()
-                .trim_start_matches('=')
-                .trim_start()
-                .trim_start_matches(['"', '\''])
-                .split(['"', '\''])
-                .next()
-                .unwrap_or_default()
-                .to_owned();
-            value == "utf-8" || value == "utf8"
-        }
+    if !after_xml
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_whitespace())
+    {
+        return true;
     }
+    let Some((decl, _)) = after_xml.split_once("?>") else {
+        return false;
+    };
+    let bytes = decl.as_bytes();
+    let lower = decl.to_ascii_lowercase();
+    let mut search = 0usize;
+    while let Some(rel) = lower[search..].find("encoding") {
+        let at = search + rel;
+        search = at + "encoding".len();
+        if at > 0 && !bytes[at - 1].is_ascii_whitespace() {
+            continue;
+        }
+        let rest = lower[at + "encoding".len()..].trim_start();
+        let Some(rest) = rest.strip_prefix('=') else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let Some(quote) = rest.bytes().next().filter(|&b| b == b'"' || b == b'\'') else {
+            return false;
+        };
+        let Some((value, _)) = rest[1..].split_once(quote as char) else {
+            return false;
+        };
+        return value == "utf-8" || value == "utf8";
+    }
+    true
 }
 
 /// Format a PKCS#7 blob as a `wshext.dll` signature block: begin marker, base64 lines of 33 bytes
@@ -401,22 +437,20 @@ pub fn wsh_digest_report(raw: &[u8], ext: &str) -> Result<ScriptAuthenticodeDige
         units.remove(0);
     }
     let pkcs7 = extract_pkcs7_der(&units, kind)?;
-    let sig = AuthenticodeSignature::from_bytes(&pkcs7)
+    let (hkind, embedded) = crate::pkcs7::spc_indirect_digest_and_kind(&pkcs7)
         .map_err(|e| anyhow!("Authenticode PKCS#7 parse failed: {e}"))?;
-    let embedded = sig.digest();
-    let hkind = PeAuthenticodeHashKind::from_digest_byte_len(embedded.len())?;
     let (stripped, begin_off) = strip_wsh_signature_units(&units, kind)?;
     let mut payload = utf16le_bytes(&stripped);
     payload.extend_from_slice(&begin_off.to_le_bytes());
     let computed = hash_payload(hkind, &payload)?;
-    if computed.as_slice() != embedded {
+    if computed.as_slice() != embedded.as_slice() {
         return Err(anyhow!(
             "WSH Authenticode digest mismatch (wshext strip + offset dword vs PKCS#7)"
         ));
     }
     Ok(ScriptAuthenticodeDigestReport {
-        embedded_digest: embedded.to_vec(),
-        computed_digest: computed.to_vec(),
+        embedded_digest: embedded,
+        computed_digest: computed,
         pkcs7_der: pkcs7,
     })
 }

@@ -410,8 +410,25 @@ public sealed class TestPsignModuleCommand : PSCmdlet
         SignatureStatus effectiveStatus = sig.TrustStatus ?? sig.Status;
         bool signatureValid = effectiveStatus == SignatureStatus.Valid;
 
-        // Publisher trust check
-        string? signerThumbprint = sig.SignerCertificate?.Thumbprint;
+        // Publisher trust check — compute thumbprint directly from DER bytes so Disallowed / TrustedPublisher
+        // checks remain reliable even on platforms where X509Certificate2 cannot load ML-DSA certificates.
+        string? signerThumbprint = null;
+        string? signerSubject = null;
+        if (!string.IsNullOrWhiteSpace(sig.SignerCertificateDerBase64))
+        {
+            try
+            {
+                byte[] signerDer = Convert.FromBase64String(sig.SignerCertificateDerBase64);
+                signerThumbprint = Convert.ToHexString(System.Security.Cryptography.SHA1.HashData(signerDer));
+                signerSubject = Devolutions.Psign.Core.X509.CertificateInfo.TryParse(signerDer)?.SubjectName;
+            }
+            catch (FormatException)
+            {
+            }
+        }
+
+        signerThumbprint ??= sig.SignerCertificate?.Thumbprint;
+        signerSubject ??= sig.SignerCertificate?.Subject;
         bool isTrustedPublisher = signerThumbprint is not null
             && trustedPublishers.Contains(signerThumbprint);
         bool isDisallowedPublisher = signerThumbprint is not null
@@ -441,14 +458,14 @@ public sealed class TestPsignModuleCommand : PSCmdlet
         {
             passes = false;
             failureReason = signerThumbprint is not null
-                ? $"Signer {sig.SignerCertificate?.Subject} ({signerThumbprint}) is in Disallowed store"
+                ? $"Signer {signerSubject} ({signerThumbprint}) is in Disallowed store"
                 : "No signer certificate found";
         }
         else if (RequireTrustedPublisher.IsPresent && !isTrustedPublisher)
         {
             passes = false;
             failureReason = signerThumbprint is not null
-                ? $"Signer {sig.SignerCertificate?.Subject} ({signerThumbprint}) not in TrustedPublisher store"
+                ? $"Signer {signerSubject} ({signerThumbprint}) not in TrustedPublisher store"
                 : "No signer certificate found";
         }
         else
@@ -463,7 +480,7 @@ public sealed class TestPsignModuleCommand : PSCmdlet
             RequiredByPolicy = requiredByPolicy,
             Status = sig.Status,
             TrustStatus = sig.TrustStatus,
-            SignerSubject = sig.SignerCertificate?.Subject,
+            SignerSubject = signerSubject,
             SignerThumbprint = signerThumbprint,
             IsTrustedPublisher = isTrustedPublisher,
             IsDisallowedPublisher = isDisallowedPublisher,

@@ -208,7 +208,7 @@ internal static class SignCommand
     private static readonly string[] ExitCodeValues = ["signtool", "azuresigntool"];
 
     private const string UnsupportedSuffix =
-        "local PFX/certificate-store and Azure Key Vault signing support PE/WinMD, CAB, MSI/MSP, MSIX/AppX packages and bundles, NuGet, VSIX, ClickOnce manifests, App Installer, ZIP, and PowerShell scripts, while Azure Artifact Signing supports its documented native-shaped subset";
+        "local PFX/certificate-store and Azure Key Vault signing support PE/WinMD, CAB, MSI/MSP, MSIX/AppX packages and bundles, catalogs, WIM/ESD images, NuGet, VSIX, ClickOnce manifests, App Installer, ZIP, PowerShell scripts, and WSH scripts (.vbs, .vbe, .js, .jse, .wsf), while Azure Artifact Signing supports its documented native-shaped subset";
 
     private const string AppendOnlyPe = "--as/--append-signature is only supported for portable PE/WinMD signing";
 
@@ -877,16 +877,18 @@ internal static class SignCommand
         switch (ext)
         {
             case "cab":
+                return Succeeds(() =>
                 {
-                    var bytes = Output.ReadFile(target, $"read '{target}'");
-                    return Succeeds(() => CabDigest.SignaturePkcs7Der(bytes));
-                }
+                    CabDigest.VerifyDigestConsistency(Output.ReadFile(target, $"read '{target}'"));
+                    return true;
+                });
 
             case "msi" or "msp":
+                return Succeeds(() =>
                 {
-                    var bytes = Output.ReadFile(target, $"read '{target}'");
-                    return Succeeds(() => MsiDigest.DigitalSignaturePkcs7Der(bytes));
-                }
+                    MsiDigest.VerifyDigestConsistency(Output.ReadFile(target, $"read '{target}'"));
+                    return true;
+                });
 
             case "msix" or "appx" or "msixbundle" or "appxbundle":
                 return Succeeds(() =>
@@ -894,6 +896,17 @@ internal static class SignCommand
                     MsixDigest.VerifyMsixDigestConsistency(target);
                     return true;
                 });
+
+            case "ps1" or "psd1" or "psm1" or "ps1xml" or "psc1" or "cdxml" or "mof":
+                {
+                    var bytes = Output.ReadFile(target, $"read '{target}'");
+                    return Succeeds(() =>
+                    {
+                        PsScript.PowerShellClassDigestReport(bytes, ext);
+                        return true;
+                    });
+                }
+
             case "vbs" or "vbe" or "js" or "jse" or "wsf":
                 {
                     var bytes = Output.ReadFile(target, $"read '{target}'");
@@ -910,11 +923,31 @@ internal static class SignCommand
                     EsdDigest.VerifyWimEsdDigestConsistency(target);
                     return true;
                 });
+
             case "cat":
                 {
                     var bytes = Output.ReadFile(target, $"read '{target}'");
-                    return Succeeds(() => CmsSignedData.Parse(bytes).SignerInfos.Count > 0 ? true : throw new PsignException("catalog has no SignerInfo"));
+                    return Succeeds(() =>
+                    {
+                        Core.Catalog.CatalogDigest.VerifyDigestConsistency(bytes);
+                        return true;
+                    });
                 }
+
+            case "zip":
+                {
+                    var bytes = Output.ReadFile(target, $"read '{target}'");
+                    return Succeeds(() =>
+                    {
+                        Core.Zip.ZipAuthenticode.VerifyZipDigestBinding(bytes);
+                        return true;
+                    });
+                }
+
+            case "nupkg" or "snupkg":
+                return Succeeds(() => Core.NuGet.NuGetPackage.InspectNupkgPath(target).Signed
+                    ? true
+                    : throw new PsignException("NuGet package is unsigned"));
 
             default:
                 return false;

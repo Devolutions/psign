@@ -141,25 +141,20 @@ public static class AuthenticodeInspector
         }
 
         InspectAuthenticodeDigest? digest = null;
-        try
+        if (sd.EncapContent is { } encap)
         {
-            var sig = AuthenticodeSignature.Parse(slice);
-            var d = sig.Digest;
-            digest = new InspectAuthenticodeDigest
+            try
             {
-                DigestAlgorithmOid = d.Length switch
+                var indirect = SpcIndirectDataContent.Parse(encap);
+                digest = new InspectAuthenticodeDigest
                 {
-                    20 => Oids.Sha1,
-                    32 => Oids.Sha256,
-                    48 => Oids.Sha384,
-                    64 => Oids.Sha512,
-                    var n => $"unknown_digest_length_{n}_bytes",
-                },
-                DigestHex = Hex.Lower(d),
-            };
-        }
-        catch (Exception e) when (e is PsignException or System.Formats.Asn1.AsnContentException or FormatException)
-        {
+                    DigestAlgorithmOid = indirect.DigestAlgorithm.Oid,
+                    DigestHex = Hex.Lower(indirect.Digest),
+                };
+            }
+            catch (Exception e) when (e is PsignException or System.Formats.Asn1.AsnContentException or FormatException)
+            {
+            }
         }
 
         string? signingTime = Rfc3161Extract.UtcDateFromAuthenticodeTimestampToken(slice) is { } t
@@ -187,9 +182,19 @@ public static class AuthenticodeInspector
                         continue;
                     }
 
+                    if (depth >= maxDepth)
+                    {
+                        throw new PsignException(
+                            $"nested PKCS#7 depth exceeds limit ({maxDepth}); possible corrupt or cyclic structure");
+                    }
+
                     try
                     {
                         nested.Add(InspectRecursive(der, depth + 1, maxDepth));
+                    }
+                    catch (PsignException e) when (e.Message.Contains("nested PKCS#7 depth exceeds limit", StringComparison.Ordinal))
+                    {
+                        throw;
                     }
                     catch (PsignException)
                     {

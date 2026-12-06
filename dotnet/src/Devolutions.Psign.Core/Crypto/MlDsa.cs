@@ -223,8 +223,9 @@ public static class MlDsa
 
     /// <summary>
     /// Derives the encoded public key (<c>pkEncode(ρ, t1)</c>) from an expanded private key (<c>skEncode</c>): decodes
-    /// ρ, s1 and s2, recomputes <c>t = A·s1 + s2</c> and keeps its high bits. Throws <see cref="ArgumentException"/> for a
-    /// wrong length or when an s1 / s2 coefficient lies outside [-η, η] (the key is malformed).
+    /// ρ, s1 and s2, recomputes <c>t = A·s1 + s2</c>, verifies that <c>t0</c> and <c>tr = H(pk)</c> match the encoded
+    /// key, and returns <c>pk</c>. Throws <see cref="ArgumentException"/> for a wrong length or out-of-range s1 / s2
+    /// coefficients, and <see cref="CryptographicException"/> when <c>t0</c> or <c>tr</c> is inconsistent.
     /// </summary>
     public static byte[] PublicKeyFromExpandedKey(MlDsaParameterSet set, ReadOnlySpan<byte> expandedPrivateKey)
     {
@@ -235,10 +236,15 @@ public static class MlDsa
         }
 
         var rho = expandedPrivateKey[..32];
+        var tr = expandedPrivateKey.Slice(64, 64);
         int off = 128;
         int etaBytes = 32 * p.EtaBits;
         var s1Hat = new int[p.L][];
         var s2 = new int[p.K][];
+        var t0 = new int[N];
+        var tmp = new int[N];
+        Span<byte> expectedT0Bytes = stackalloc byte[32 * D];
+        Span<byte> expectedTr = stackalloc byte[64];
         try
         {
             for (int i = 0; i < p.L; i++)
@@ -253,6 +259,8 @@ public static class MlDsa
                 off += etaBytes;
             }
 
+            int t0Off = off;
+
             foreach (var v in s1Hat)
             {
                 Ntt(v);
@@ -262,24 +270,45 @@ public static class MlDsa
             var pk = new byte[p.PkSize];
             rho.CopyTo(pk);
             var t1 = new int[N];
+            bool t0Matches = true;
             for (int i = 0; i < p.K; i++)
             {
                 var t = MatrixRowTimesVector(aHat[i], s1Hat);
-                InvNtt(t);
-                for (int j = 0; j < N; j++)
+                try
                 {
-                    int v = AddModQ(t[j], s2[i][j]);
-                    int r0 = v & ((1 << D) - 1);
-                    if (r0 > (1 << (D - 1)))
+                    InvNtt(t);
+                    for (int j = 0; j < N; j++)
                     {
-                        r0 -= 1 << D;
-                    }
+                        int v = AddModQ(t[j], s2[i][j]);
+                        int r0 = v & ((1 << D) - 1);
+                        if (r0 > (1 << (D - 1)))
+                        {
+                            r0 -= 1 << D;
+                        }
 
-                    t1[j] = (v - r0) >> D;
+                        t1[j] = (v - r0) >> D;
+                        t0[j] = r0;
+                    }
+                }
+                finally
+                {
+                    Array.Clear(t);
                 }
 
-                Array.Clear(t);
+                BitPack(t0, 1 << (D - 1), tmp);
+                PackBits(tmp, D, expectedT0Bytes);
+                t0Matches &= CryptographicOperations.FixedTimeEquals(
+                    expectedT0Bytes,
+                    expandedPrivateKey.Slice(t0Off + (i * 32 * D), 32 * D));
+
                 PackBits(t1, 10, pk.AsSpan(32 + (i * 320), 320));
+            }
+
+            Shake.Shake256(expectedTr, pk);
+            bool trMatches = CryptographicOperations.FixedTimeEquals(expectedTr, tr);
+            if (!t0Matches || !trMatches)
+            {
+                throw new CryptographicException("ML-DSA expanded private key is internally inconsistent.");
             }
 
             return pk;
@@ -288,6 +317,10 @@ public static class MlDsa
         {
             ClearPolys(s1Hat);
             ClearPolys(s2);
+            Array.Clear(t0);
+            Array.Clear(tmp);
+            CryptographicOperations.ZeroMemory(expectedT0Bytes);
+            CryptographicOperations.ZeroMemory(expectedTr);
         }
     }
 
@@ -301,6 +334,7 @@ public static class MlDsa
             int c = p.Eta - w[j];
             if (c < -p.Eta || c > p.Eta)
             {
+                Array.Clear(w);
                 throw new ArgumentException("ML-DSA expanded private key has an out-of-range secret coefficient.");
             }
 
@@ -321,7 +355,7 @@ public static class MlDsa
         var (_, sk) = GenerateKeyFromSeed(set, seed32);
         try
         {
-            return SignWithExpandedKey(set, sk, message, context, deterministic);
+            return SignWithValidatedExpandedKey(set, sk, message, context, deterministic);
         }
         finally
         {
@@ -331,7 +365,7 @@ public static class MlDsa
 
     /// <summary>
     /// FIPS 204 ML-DSA.Sign (pure, external interface) with a private key given in the expanded
-    /// FIPS 204 skEncode form.
+    /// FIPS 204 skEncode form. Validates secret coefficient bounds, <c>t0</c>, and <c>tr</c> before signing.
     /// </summary>
     public static byte[] SignWithExpandedKey(MlDsaParameterSet set, ReadOnlySpan<byte> expandedPrivateKey, ReadOnlySpan<byte> message, ReadOnlySpan<byte> context, bool deterministic = false)
     {
@@ -342,17 +376,45 @@ public static class MlDsa
             throw new ArgumentException($"{GetName(set)} expanded private key must be {p.SkSize} bytes.", nameof(expandedPrivateKey));
         }
 
-        Span<byte> rnd = stackalloc byte[32];
-        if (deterministic)
+        try
         {
-            rnd.Clear();
+            _ = PublicKeyFromExpandedKey(set, expandedPrivateKey);
         }
-        else
+        catch (Exception e) when (e is ArgumentException or CryptographicException)
         {
-            RandomNumberGenerator.Fill(rnd);
+            throw new CryptographicException($"Invalid {GetName(set)} expanded private key.", e);
         }
 
-        return SignInternal(set, p, expandedPrivateKey, message, context, rnd);
+        return SignWithValidatedExpandedKey(set, expandedPrivateKey, message, context, deterministic);
+    }
+
+    internal static byte[] SignWithValidatedExpandedKey(MlDsaParameterSet set, ReadOnlySpan<byte> expandedPrivateKey, ReadOnlySpan<byte> message, ReadOnlySpan<byte> context, bool deterministic = false)
+    {
+        var p = Get(set);
+        CheckContext(context);
+        if (expandedPrivateKey.Length != p.SkSize)
+        {
+            throw new ArgumentException($"{GetName(set)} expanded private key must be {p.SkSize} bytes.", nameof(expandedPrivateKey));
+        }
+
+        Span<byte> rnd = stackalloc byte[32];
+        try
+        {
+            if (deterministic)
+            {
+                rnd.Clear();
+            }
+            else
+            {
+                RandomNumberGenerator.Fill(rnd);
+            }
+
+            return SignInternal(set, p, expandedPrivateKey, message, context, rnd);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(rnd);
+        }
     }
 
     /// <summary>
@@ -543,7 +605,7 @@ public static class MlDsa
 
             for (int kappa = 0; ; kappa += p.L)
             {
-                if (kappa > ushort.MaxValue)
+                if (kappa > ushort.MaxValue - p.L + 1)
                 {
                     throw new CryptographicException("ML-DSA signing failed to converge.");
                 }
@@ -784,55 +846,70 @@ public static class MlDsa
     private static (int[][] S1, int[][] S2) ExpandS(Params p, ReadOnlySpan<byte> rhoPrime)
     {
         Span<byte> seed = stackalloc byte[66];
-        rhoPrime.CopyTo(seed);
         var buf = new byte[Shake.Rate256];
-        var s1 = new int[p.L][];
-        var s2 = new int[p.K][];
-        for (int r = 0; r < p.L; r++)
+        try
         {
-            seed[64] = (byte)r;
-            seed[65] = (byte)(r >> 8);
-            s1[r] = RejBoundedPoly(p.Eta, seed, buf);
-        }
+            rhoPrime.CopyTo(seed);
+            var s1 = new int[p.L][];
+            var s2 = new int[p.K][];
+            for (int r = 0; r < p.L; r++)
+            {
+                seed[64] = (byte)r;
+                seed[65] = (byte)(r >> 8);
+                s1[r] = RejBoundedPoly(p.Eta, seed, buf);
+            }
 
-        for (int r = 0; r < p.K; r++)
+            for (int r = 0; r < p.K; r++)
+            {
+                int idx = r + p.L;
+                seed[64] = (byte)idx;
+                seed[65] = (byte)(idx >> 8);
+                s2[r] = RejBoundedPoly(p.Eta, seed, buf);
+            }
+
+            return (s1, s2);
+        }
+        finally
         {
-            int idx = r + p.L;
-            seed[64] = (byte)idx;
-            seed[65] = (byte)(idx >> 8);
-            s2[r] = RejBoundedPoly(p.Eta, seed, buf);
+            CryptographicOperations.ZeroMemory(seed);
+            CryptographicOperations.ZeroMemory(buf);
         }
-
-        return (s1, s2);
     }
 
     // Returns coefficients in [-η, η].
     private static int[] RejBoundedPoly(int eta, ReadOnlySpan<byte> seed, byte[] buf)
     {
         var xof = Shake.Create256();
-        xof.Absorb(seed);
-        var a = new int[N];
-        int j = 0;
-        while (j < N)
+        try
         {
-            xof.Squeeze(buf);
-            for (int o = 0; o < buf.Length && j < N; o++)
+            xof.Absorb(seed);
+            var a = new int[N];
+            int j = 0;
+            while (j < N)
             {
-                int z0 = buf[o] & 0x0F;
-                int z1 = buf[o] >> 4;
-                if (CoeffFromHalfByte(eta, z0, out int c0))
+                xof.Squeeze(buf);
+                for (int o = 0; o < buf.Length && j < N; o++)
                 {
-                    a[j++] = c0;
-                }
+                    int z0 = buf[o] & 0x0F;
+                    int z1 = buf[o] >> 4;
+                    if (CoeffFromHalfByte(eta, z0, out int c0))
+                    {
+                        a[j++] = c0;
+                    }
 
-                if (j < N && CoeffFromHalfByte(eta, z1, out int c1))
-                {
-                    a[j++] = c1;
+                    if (j < N && CoeffFromHalfByte(eta, z1, out int c1))
+                    {
+                        a[j++] = c1;
+                    }
                 }
             }
-        }
 
-        return a;
+            return a;
+        }
+        finally
+        {
+            xof.Reset();
+        }
     }
 
     private static bool CoeffFromHalfByte(int eta, int b, out int coeff)
@@ -857,19 +934,27 @@ public static class MlDsa
     private static void ExpandMask(Params p, ReadOnlySpan<byte> rhoPrimePrime, int kappa, int[][] y)
     {
         Span<byte> seed = stackalloc byte[66];
-        rhoPrimePrime.CopyTo(seed);
         var v = new byte[32 * p.Gamma1Bits];
-        for (int r = 0; r < p.L; r++)
+        try
         {
-            int idx = kappa + r;
-            seed[64] = (byte)idx;
-            seed[65] = (byte)(idx >> 8);
-            Shake.Shake256(v, seed);
-            UnpackBits(v, p.Gamma1Bits, y[r]);
-            for (int j = 0; j < N; j++)
+            rhoPrimePrime.CopyTo(seed);
+            for (int r = 0; r < p.L; r++)
             {
-                y[r][j] = p.Gamma1 - y[r][j];
+                int idx = kappa + r;
+                seed[64] = (byte)idx;
+                seed[65] = (byte)(idx >> 8);
+                Shake.Shake256(v, seed);
+                UnpackBits(v, p.Gamma1Bits, y[r]);
+                for (int j = 0; j < N; j++)
+                {
+                    y[r][j] = p.Gamma1 - y[r][j];
+                }
             }
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(seed);
+            CryptographicOperations.ZeroMemory(v);
         }
     }
 

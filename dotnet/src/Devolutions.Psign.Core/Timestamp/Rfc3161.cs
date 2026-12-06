@@ -550,7 +550,7 @@ public static class Rfc3161
         try
         {
             var outer = Der.First(tokenTlv);
-            if (outer is null || outer.Value.Tag != 0x30)
+            if (outer is null || outer.Value.Tag != 0x30 || outer.Value.End != tokenTlv.Length)
             {
                 return null;
             }
@@ -585,7 +585,7 @@ public static class Rfc3161
         }
 
         var econtent = Der.First(sd.EncapContent);
-        if (econtent is null)
+        if (econtent is null || econtent.Value.End != sd.EncapContent.Length)
         {
             return null;
         }
@@ -599,6 +599,12 @@ public static class Rfc3161
         for (int i = 0; i < 8; i++)
         {
             if (sl.IsEmpty)
+            {
+                return null;
+            }
+
+            var total = DerDefiniteTlvTotalLen(sl);
+            if (total is null || total.Value != sl.Length)
             {
                 return null;
             }
@@ -629,8 +635,13 @@ public static class Rfc3161
     /// <summary>Parse RFC 3161 <c>TSTInfo</c> DER (Rust <c>parse_tst_info_der</c>).</summary>
     public static ParsedRfc3161TstInfo? ParseTstInfoDer(ReadOnlySpan<byte> tstinfoDer)
     {
+        if (tstinfoDer.IsEmpty || tstinfoDer[0] != 0x30 || DerDefiniteTlvTotalLen(tstinfoDer) != tstinfoDer.Length)
+        {
+            return null;
+        }
+
         var outerRange = DerTlvBody(tstinfoDer);
-        if (outerRange is null || tstinfoDer[0] != 0x30)
+        if (outerRange is null)
         {
             return null;
         }
@@ -638,6 +649,12 @@ public static class Rfc3161
         var pos = Body(tstinfoDer, outerRange.Value);
 
         if (!Next(ref pos, out var version) || version[0] != 0x02)
+        {
+            return null;
+        }
+
+        var versionBody = DerTlvBody(version);
+        if (versionBody is null || DerDecodeSmallNonnegativeInteger(Body(version, versionBody.Value)) != 1)
         {
             return null;
         }
@@ -695,6 +712,7 @@ public static class Rfc3161
         }
 
         string? nonceHex = null;
+        int seenMask = 0;
         while (!pos.IsEmpty)
         {
             if (!Next(ref pos, out var tlv))
@@ -702,8 +720,15 @@ public static class Rfc3161
                 return null;
             }
 
+            int bit;
             switch (tlv[0])
             {
+                case 0x30:
+                    bit = 1 << 0;
+                    break;
+                case 0x01:
+                    bit = 1 << 1;
+                    break;
                 case 0x02:
                     var nb = DerTlvBody(tlv);
                     if (nb is null)
@@ -712,15 +737,24 @@ public static class Rfc3161
                     }
 
                     nonceHex = Hex.Lower(Body(tlv, nb.Value));
+                    bit = 1 << 2;
                     break;
-                case 0x30:
-                case 0x01:
                 case 0xa0:
+                    bit = 1 << 3;
+                    break;
                 case 0xa1:
+                    bit = 1 << 4;
                     break;
                 default:
                     return null;
             }
+
+            if ((seenMask & bit) != 0)
+            {
+                return null;
+            }
+
+            seenMask |= bit;
         }
 
         return new ParsedRfc3161TstInfo(policyOid, imprint.Value.AlgOid, imprint.Value.Hashed, serialHex, genTime, nonceHex);
@@ -788,7 +822,17 @@ public static class Rfc3161
         }
 
         var body = Body(algTlv, bodyRange.Value);
-        return Next(ref body, out var oidTlv) ? OidTlvToString(oidTlv) : null;
+        if (!Next(ref body, out var oidTlv))
+        {
+            return null;
+        }
+
+        if (!body.IsEmpty && !(body.Length == 2 && body[0] == 0x05 && body[1] == 0x00))
+        {
+            return null;
+        }
+
+        return OidTlvToString(oidTlv);
     }
 
     private static string? OidTlvToString(ReadOnlySpan<byte> oidTlv) =>

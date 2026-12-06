@@ -328,7 +328,7 @@ impl PortableValidatePowerShellRequest {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct PortableSignRequest {
     pub path: PathBuf,
     #[serde(default)]
@@ -425,6 +425,65 @@ pub struct PortableSignRequest {
     pub artifact_signing_api_version: Option<String>,
     #[serde(default)]
     pub artifact_signing_signature_algorithm: Option<String>,
+}
+
+impl std::fmt::Debug for PortableSignRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PortableSignRequest")
+            .field("path", &self.path)
+            .field("append_signature", &self.append_signature)
+            .field("skip_signed", &self.skip_signed)
+            .field("output_path", &self.output_path)
+            .field("hash_algorithm", &self.hash_algorithm)
+            .field("certificate_path", &self.certificate_path)
+            .field("private_key_path", &self.private_key_path)
+            .field(
+                "certificate_der_base64",
+                &self.certificate_der_base64.as_ref().map(|_| "<present>"),
+            )
+            .field(
+                "private_key_der_base64",
+                &self.private_key_der_base64.as_ref().map(|_| "<redacted>"),
+            )
+            .field("pfx_path", &self.pfx_path)
+            .field(
+                "pfx_password",
+                &self.pfx_password.as_ref().map(|_| "<redacted>"),
+            )
+            .field("cert_sha1", &self.cert_sha1)
+            .field("timestamp_server", &self.timestamp_server)
+            .field("azure_key_vault_url", &self.azure_key_vault_url)
+            .field(
+                "azure_key_vault_access_token",
+                &self
+                    .azure_key_vault_access_token
+                    .as_ref()
+                    .map(|_| "<redacted>"),
+            )
+            .field(
+                "azure_key_vault_client_secret",
+                &self
+                    .azure_key_vault_client_secret
+                    .as_ref()
+                    .map(|_| "<redacted>"),
+            )
+            .field("artifact_signing_endpoint", &self.artifact_signing_endpoint)
+            .field(
+                "artifact_signing_access_token",
+                &self
+                    .artifact_signing_access_token
+                    .as_ref()
+                    .map(|_| "<redacted>"),
+            )
+            .field(
+                "artifact_signing_client_secret",
+                &self
+                    .artifact_signing_client_secret
+                    .as_ref()
+                    .map(|_| "<redacted>"),
+            )
+            .finish_non_exhaustive()
+    }
 }
 
 /// Microsoft Artifact Signing metadata JSON (`metadata.json` / `/dmdf`).
@@ -1504,11 +1563,20 @@ struct LocalSigningProvider {
 /// ML-DSA signers sign the DER `SignedAttributes` directly (pure mode, empty context,
 /// deterministic), set `SignerInfo.signatureAlgorithm` to `id-ml-dsa-*` with absent parameters, and
 /// keep the Authenticode SHA-2 `digestAlgorithm`.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 #[non_exhaustive]
 pub enum LocalSigningKey {
     Rsa(Box<rsa::RsaPrivateKey>),
     MlDsa(Box<crate::ml_dsa_key::MlDsaPrivateKey>),
+}
+
+impl std::fmt::Debug for LocalSigningKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Rsa(_) => f.write_str("LocalSigningKey::Rsa(<redacted>)"),
+            Self::MlDsa(key) => f.debug_tuple("LocalSigningKey::MlDsa").field(key).finish(),
+        }
+    }
 }
 
 impl LocalSigningKey {
@@ -2430,7 +2498,7 @@ fn sign_pe(request: &PortableSignRequest, output_path: &Path) -> Result<bool> {
             })?
             .is_some()
     {
-        if output_path != request.path.as_path() {
+        if !same_path_best_effort(output_path, &request.path) {
             std::fs::copy(&request.path, output_path).with_context(|| {
                 format!(
                     "copy {} to {}",
@@ -2586,7 +2654,7 @@ fn sign_msix(request: &PortableSignRequest, output_path: &Path) -> Result<bool> 
     let package =
         std::fs::read(&request.path).with_context(|| format!("read {}", request.path.display()))?;
     if request.skip_signed && msix_digest::msix_signature_part_present(&package)? {
-        if output_path != request.path.as_path() {
+        if !same_path_best_effort(output_path, &request.path) {
             std::fs::copy(&request.path, output_path).with_context(|| {
                 format!(
                     "copy {} to {}",
@@ -2766,6 +2834,15 @@ fn sign_nuget(request: &PortableSignRequest, output_path: &Path) -> Result<()> {
 fn sign_vsix(request: &PortableSignRequest, output_path: &Path) -> Result<()> {
     let data =
         std::fs::read(&request.path).with_context(|| format!("read {}", request.path.display()))?;
+    if psign_core::vsix::inspect_vsix_path(&request.path)
+        .map(|info| info.has_opc_signature)
+        .unwrap_or(false)
+    {
+        return Err(anyhow::anyhow!(
+            "package already contains OPC signature parts; pass overwrite to replace them"
+        ))
+        .with_context(|| format!("embed VSIX signature XML into {}", request.path.display()));
+    }
     let provider = load_signing_provider(request)?;
     let vsix_alg = match request.hash_algorithm {
         PortableDigestAlgorithm::Sha256 => psign_core::vsix::VsixHashAlgorithm::Sha256,
@@ -2803,6 +2880,9 @@ fn sign_vsix(request: &PortableSignRequest, output_path: &Path) -> Result<()> {
 }
 
 fn sign_clickonce_manifest(request: &PortableSignRequest, output_path: &Path) -> Result<()> {
+    if request.timestamp_server.is_none() && request.timestamp_hash_algorithm.is_some() {
+        bail!("timestamp_hash_algorithm requires timestamp_server");
+    }
     let data =
         std::fs::read(&request.path).with_context(|| format!("read {}", request.path.display()))?;
     let text = std::str::from_utf8(&data).with_context(|| {
@@ -2856,7 +2936,7 @@ fn sign_appinstaller(request: &PortableSignRequest, output_path: &Path) -> Resul
             .unwrap_or_else(|| "p7".to_string()),
     );
     // Copy the original descriptor to output if needed
-    if output_path != request.path {
+    if !same_path_best_effort(output_path, &request.path) {
         std::fs::copy(&request.path, output_path).with_context(|| {
             format!(
                 "copy {} to {}",
@@ -3146,7 +3226,7 @@ fn load_signing_material(
             .with_context(|| format!("parse PFX {}", pfx_path.display()))?;
         (
             parsed.signer_cert_der,
-            parsed.private_key_pem.into_bytes(),
+            zeroize::Zeroizing::new(parsed.private_key_pem.into_bytes()),
             parsed.chain_certs_der,
         )
     } else if let Some(sha1) = cert_sha1 {
@@ -3157,7 +3237,11 @@ fn load_signing_material(
             &store_name,
             &sha1,
         )?;
-        (identity.cert_der, identity.key_pem, Vec::new())
+        (
+            identity.cert_der,
+            zeroize::Zeroizing::new(identity.key_pem),
+            Vec::new(),
+        )
     } else {
         let cert_bytes = match (&request.certificate_der_base64, &request.certificate_path) {
             (Some(_), Some(_)) => {
@@ -3173,20 +3257,22 @@ fn load_signing_material(
                 bail!("portable signing requires certificate_der_base64 or certificate_path")
             }
         };
-        let key_bytes = match (&request.private_key_der_base64, &request.private_key_path) {
-            (Some(_), Some(_)) => {
-                bail!("provide only one of private_key_der_base64 or private_key_path")
-            }
-            (Some(b64), None) => base64::engine::general_purpose::STANDARD
-                .decode(b64)
-                .context("decode private_key_der_base64")?,
-            (None, Some(path)) => {
-                std::fs::read(path).with_context(|| format!("read {}", path.display()))?
-            }
-            (None, None) => {
-                bail!("portable signing requires private_key_der_base64 or private_key_path")
-            }
-        };
+        let key_bytes = zeroize::Zeroizing::new(
+            match (&request.private_key_der_base64, &request.private_key_path) {
+                (Some(_), Some(_)) => {
+                    bail!("provide only one of private_key_der_base64 or private_key_path")
+                }
+                (Some(b64), None) => base64::engine::general_purpose::STANDARD
+                    .decode(b64)
+                    .context("decode private_key_der_base64")?,
+                (None, Some(path)) => {
+                    std::fs::read(path).with_context(|| format!("read {}", path.display()))?
+                }
+                (None, None) => {
+                    bail!("portable signing requires private_key_der_base64 or private_key_path")
+                }
+            },
+        );
         (cert_bytes, key_bytes, Vec::new())
     };
 
@@ -3251,7 +3337,9 @@ fn timestamp_pkcs7_der_rfc3161(
     timestamp_digest: PortableTimestampDigestAlgorithm,
     cms_attr: bool,
 ) -> Result<Vec<u8>> {
-    let sd = pkcs7::parse_pkcs7_signed_data_der(pkcs7_der).context("parse PKCS#7 SignedData")?;
+    let normalized = psign_core::pkcs7_wire::normalize_pkcs7_der_for_authenticode(pkcs7_der);
+    let sd = pkcs7::parse_pkcs7_signed_data_der(normalized.as_ref())
+        .context("parse PKCS#7 SignedData")?;
     let signer = sd
         .signer_infos
         .0
@@ -3289,7 +3377,11 @@ fn request_rfc3161_token(
         &imprint,
     )
     .ok_or_else(|| anyhow::anyhow!("build RFC3161 TimeStampReq"))?;
-    let response = reqwest::blocking::Client::new()
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(120))
+        .build()
+        .context("build RFC3161 HTTP client")?;
+    let response = client
         .post(timestamp_server)
         .header("Content-Type", "application/timestamp-query")
         .header("Accept", "application/timestamp-reply")

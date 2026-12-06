@@ -210,6 +210,12 @@ unsafe fn request_json_string<'a>(
             "request JSON pointer is null",
         ));
     }
+    if request_json_len > isize::MAX as usize {
+        return Err(portable_error_response(
+            PortableErrorCode::InvalidRequest,
+            "request JSON length exceeds platform limit",
+        ));
+    }
     let slice = unsafe { std::slice::from_raw_parts(request_json_ptr, request_json_len) };
     std::str::from_utf8(slice)
         .map_err(|e| portable_error_response(PortableErrorCode::InvalidRequest, e))

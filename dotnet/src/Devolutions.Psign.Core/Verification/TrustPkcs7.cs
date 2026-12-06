@@ -135,6 +135,14 @@ public static class TrustPkcs7
                 $"CMS fallback: leaf certificate lacks code-signing extended key usage (PKCS#7 {pkcs7Index})");
         }
 
+        if (binding == Pkcs7DigestBinding.AuthenticodeIndirect
+            && CmsTrustHelpers.HasEkuExtension(x509Leaf)
+            && !CmsTrustHelpers.HasCodeSigningEku(x509Leaf))
+        {
+            throw new PsignException(
+                $"CMS fallback: leaf certificate carries an extended key usage extension without code-signing EKU (PKCS#7 {pkcs7Index})");
+        }
+
         var embedded = CmsTrustHelpers.EmbeddedCertificatesStrict(sd, "picky embedded certificate");
         var merged = TrustChain.MergeUniqueCerts(anchorCerts, embedded);
         var leafThumb = Anchors.CertSha1ThumbprintHex(x509Leaf);

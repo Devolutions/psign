@@ -311,6 +311,8 @@ public static class CatalogDigest
 
     private static void Pkcs9MessageDigestMatches(List<CmsAttribute> attrs, ReadOnlySpan<byte> computed)
     {
+        bool foundAttr = false;
+        bool matched = false;
         foreach (var attr in attrs)
         {
             if (attr.Oid != Oids.Pkcs9MessageDigest)
@@ -318,31 +320,43 @@ public static class CatalogDigest
                 continue;
             }
 
-            foreach (var val in attr.Values)
+            if (foundAttr)
             {
-                var tlv = Der.First(val);
-                if (tlv is null)
-                {
-                    continue;
-                }
+                throw new PsignException("catalog SignerInfo has more than one PKCS#9 messageDigest attribute");
+            }
 
+            foundAttr = true;
+            if (attr.Values.Count != 1)
+            {
+                throw new PsignException($"catalog PKCS#9 messageDigest attribute must have exactly one value (got {attr.Values.Count})");
+            }
+
+            var val = attr.Values[0];
+            var tlv = Der.First(val);
+            if (tlv is not null)
+            {
                 var payload = tlv.Value.Value(val);
                 if (tlv.Value.Tag == TagOctetString && payload.SequenceEqual(computed))
                 {
-                    return;
+                    matched = true;
                 }
-
-                if (BlobContainsOctetStringDigest(payload, computed))
+                else if (BlobContainsOctetStringDigest(payload, computed))
                 {
-                    return;
+                    matched = true;
                 }
             }
+        }
 
+        if (!foundAttr)
+        {
+            throw new PsignException("catalog SignerInfo is missing PKCS#9 messageDigest authenticated attribute");
+        }
+
+        if (!matched)
+        {
             throw new PsignException(
                 "PKCS#9 messageDigest signed attribute present but no OCTET STRING matched eContent hash");
         }
-
-        throw new PsignException("catalog SignerInfo is missing PKCS#9 messageDigest authenticated attribute");
     }
 
     /// <summary>

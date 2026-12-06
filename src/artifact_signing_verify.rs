@@ -58,6 +58,13 @@ pub fn validate(args: &VerifyArgs) -> Result<()> {
              (use --artifact-signing-private-trust-root for Private Trust)"
         ));
     }
+    if args
+        .artifact_signing_publisher_id
+        .iter()
+        .any(|id| id.trim().is_empty())
+    {
+        return Err(anyhow!("--artifact-signing-publisher-id must not be empty"));
+    }
     Ok(())
 }
 

@@ -95,11 +95,18 @@ pub fn zip_authenticode_digest_string(bytes: &[u8]) -> Result<String> {
 pub fn signature_comment_line(bytes: &[u8]) -> Result<String> {
     let comment = zip_comment(bytes)?;
     let text = std::str::from_utf8(comment).context("ZIP comment is not UTF-8")?;
-    text.lines()
-        .map(str::trim)
-        .find(|line| line.starts_with(ZIP_AUTHENTICODE_PREFIX))
-        .map(ToOwned::to_owned)
-        .ok_or_else(|| anyhow!("ZIP Authenticode signature comment not found"))
+    let mut found: Option<String> = None;
+    for line in text.lines().map(str::trim) {
+        if line.starts_with(ZIP_AUTHENTICODE_PREFIX) {
+            if found.is_some() {
+                return Err(anyhow!(
+                    "ZIP comment contains multiple {ZIP_AUTHENTICODE_PREFIX} lines"
+                ));
+            }
+            found = Some(line.to_owned());
+        }
+    }
+    found.ok_or_else(|| anyhow!("ZIP Authenticode signature comment not found"))
 }
 
 fn is_sha256_digest_string(value: &str) -> bool {
@@ -198,6 +205,7 @@ pub fn signature_comment_line_from_script(script: &[u8]) -> Result<String> {
     }
 
     let mut in_block = false;
+    let mut saw_end = false;
     let mut pkcs7_base64 = String::new();
     for line in lines {
         let trimmed = line.trim();
@@ -206,11 +214,20 @@ pub fn signature_comment_line_from_script(script: &[u8]) -> Result<String> {
             continue;
         }
         if trimmed == END_SIG_BLOCK {
-            break;
+            if in_block {
+                saw_end = true;
+                break;
+            }
+            continue;
         }
         if in_block && let Some(rest) = trimmed.strip_prefix("# ") {
             pkcs7_base64.push_str(rest.trim());
         }
+    }
+    if !in_block || !saw_end {
+        return Err(anyhow!(
+            "signed ZIP .sig.ps1 is missing a complete signature block"
+        ));
     }
 
     let line = format!(

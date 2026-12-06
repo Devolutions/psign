@@ -326,6 +326,13 @@ public static class CabDigest
         WriteU16(output, 30, flags);
         int folderCount = ReadU16(output, 26);
         int folderTable = CfFolderTableOffset(output, flags);
+        long folderTableEnd = folderTable + ((long)folderCount * 8);
+        if (folderTableEnd > (coffFiles - 24) || folderTableEnd > output.Length)
+        {
+            throw new PsignException(
+                $"signed CAB CFFOLDER table extends past coffFiles (end={folderTableEnd}, coffFiles={coffFiles - 24})");
+        }
+
         for (int folderIndex = 0; folderIndex < folderCount; folderIndex++)
         {
             int entry = folderTable + (folderIndex * 8);
@@ -345,7 +352,15 @@ public static class CabDigest
     /// Length of the CAB signature area for a PKCS#7 blob: Windows CAB SIP signing zero-pads the PKCS#7 to an 8-byte
     /// boundary and records the padded size in the reserve header (Rust <c>cab_signature_area_len</c>).
     /// </summary>
-    public static int SignatureAreaLength(int pkcs7Length) => checked((pkcs7Length + 7) / 8 * 8);
+    public static int SignatureAreaLength(int pkcs7Length)
+    {
+        if (pkcs7Length < 0)
+        {
+            throw new PsignException("CAB signature length must be non-negative");
+        }
+
+        return checked((pkcs7Length + 7) / 8 * 8);
+    }
 
     /// <summary>
     /// Strip any existing signature, add the Authenticode reserve header, and append a PKCS#7 Authenticode signature
@@ -353,6 +368,11 @@ public static class CabDigest
     /// </summary>
     public static byte[] AppendAuthenticodePkcs7Signature(ReadOnlySpan<byte> data, ReadOnlySpan<byte> pkcs7)
     {
+        if (pkcs7.IsEmpty)
+        {
+            throw new PsignException("CAB PKCS#7 signature must not be empty");
+        }
+
         var unsignedCab = StripAuthenticodeSignature(data);
         int area = SignatureAreaLength(pkcs7.Length);
         var prepared = PrepareUnsignedForAuthenticodeSignature(unsignedCab, area);

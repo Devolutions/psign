@@ -11,11 +11,21 @@ use picky::pkcs12::{
 use picky::x509::Cert as PickyCert;
 
 /// Parsed signer identity and accompanying certificate chain extracted from a PKCS#12 (`.pfx`) archive.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ParsedPfxIdentity {
     pub signer_cert_der: Vec<u8>,
     pub private_key_pem: String,
     pub chain_certs_der: Vec<Vec<u8>>,
+}
+
+impl std::fmt::Debug for ParsedPfxIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ParsedPfxIdentity")
+            .field("signer_cert_der_len", &self.signer_cert_der.len())
+            .field("private_key_pem", &"<redacted>")
+            .field("chain_certs_count", &self.chain_certs_der.len())
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -62,25 +72,32 @@ impl PfxKey {
 pub fn parse_pfx_identity(bytes: &[u8], password: &str) -> Result<ParsedPfxIdentity> {
     let crypto_context = Pkcs12CryptoContext::new_with_password(password)?;
     let parsing_params = Pkcs12ParsingParams::default();
-    let pfx = match Pfx::from_der(bytes, &crypto_context, &parsing_params) {
-        Ok(pfx) => pfx,
-        Err(strict_error) => {
-            // picky rejects key bags it cannot model (ML-DSA). Re-parse keeping such bags raw and
-            // recover ML-DSA keys from them; report the original error if none are found.
-            let lenient = Pkcs12ParsingParams {
-                skip_soft_parsing_errors: true,
-                ..Pkcs12ParsingParams::default()
-            };
-            match Pfx::from_der(bytes, &crypto_context, &lenient) {
-                Ok(pfx) if pfx_has_ml_dsa_key(&pfx, password) => pfx,
-                _ => return Err(strict_error.into()),
+    let (pfx, used_lenient_fallback, strict_error) =
+        match Pfx::from_der(bytes, &crypto_context, &parsing_params) {
+            Ok(pfx) => (pfx, false, None),
+            Err(strict_error) => {
+                // picky rejects key bags it cannot model (ML-DSA). Re-parse keeping such bags raw and
+                // recover ML-DSA keys from them in a single pass; report the original error if none
+                // are present, or propagate any ML-DSA decryption/parse error directly.
+                let lenient = Pkcs12ParsingParams {
+                    skip_soft_parsing_errors: true,
+                    ..Pkcs12ParsingParams::default()
+                };
+                match Pfx::from_der(bytes, &crypto_context, &lenient) {
+                    Ok(pfx) => (pfx, true, Some(strict_error)),
+                    Err(_) => return Err(strict_error.into()),
+                }
             }
-        }
-    };
+        };
     let mut certs = Vec::new();
     let mut keys = Vec::new();
     for safe_contents in pfx.safe_contents() {
         collect_pfx_bags(safe_contents.kind(), password, &mut certs, &mut keys)?;
+    }
+    if used_lenient_fallback && !keys.iter().any(|k| matches!(k.key, PfxKey::MlDsa(_))) {
+        return Err(strict_error
+            .expect("strict error present on lenient fallback")
+            .into());
     }
     if certs.is_empty() {
         bail!("PFX did not contain an X.509 certificate");
@@ -133,32 +150,15 @@ fn find_matching_pfx_pair(certs: &[PfxCertEntry], keys: &[PfxKeyEntry]) -> Optio
     None
 }
 
-fn pfx_has_ml_dsa_key(pfx: &Pfx, password: &str) -> bool {
-    fn bags_have(bags: &[SafeBag], password: &str) -> bool {
-        bags.iter().any(|bag| match bag.kind() {
-            SafeBagKind::Unknown => matches!(ml_dsa_key_from_raw_bag(bag, password), Ok(Some(_))),
-            SafeBagKind::Nested(nested) => bags_have(nested, password),
-            _ => false,
-        })
-    }
-    pfx.safe_contents()
-        .iter()
-        .any(|contents| match contents.kind() {
-            SafeContentsKind::SafeBags(bags)
-            | SafeContentsKind::EncryptedSafeBags {
-                safe_bags: bags, ..
-            } => bags_have(bags, password),
-            SafeContentsKind::Unknown => false,
-        })
-}
+const MAX_SAFE_BAG_DEPTH: usize = 16;
 
-/// Recover an ML-DSA key from a key bag picky left unparsed (`keyBag` or `pkcs8ShroudedKeyBag`).
-fn ml_dsa_key_from_raw_bag(
-    bag: &SafeBag,
+/// Recover an ML-DSA key from a raw ASN.1 `SafeBag` (`keyBag` or `pkcs8ShroudedKeyBag`).
+fn ml_dsa_key_from_raw_asn1_bag(
+    bag: &picky_asn1_x509::pkcs12::SafeBag,
     password: &str,
 ) -> Result<Option<crate::ml_dsa_key::MlDsaPrivateKey>> {
     use picky_asn1_x509::pkcs12::SafeBagKind as SafeBagKindAsn1;
-    let pkcs8 = match &bag.inner().kind {
+    let pkcs8 = match &bag.kind {
         SafeBagKindAsn1::Key(raw) => zeroize::Zeroizing::new(raw.0.clone()),
         SafeBagKindAsn1::EncryptedKey(encrypted) => {
             let der =
@@ -174,6 +174,52 @@ fn ml_dsa_key_from_raw_bag(
     crate::ml_dsa_key::MlDsaPrivateKey::from_pkcs8_der(&pkcs8).map(Some)
 }
 
+fn collect_raw_asn1_safe_bag(
+    bag: &picky_asn1_x509::pkcs12::SafeBag,
+    password: &str,
+    certs: &mut Vec<PfxCertEntry>,
+    keys: &mut Vec<PfxKeyEntry>,
+    depth: usize,
+) -> Result<()> {
+    use picky_asn1_x509::pkcs12::{
+        CertificateBag as CertBagAsn1, Pkcs12Attribute as AttrAsn1, SafeBagKind as SafeBagKindAsn1,
+    };
+    if depth > MAX_SAFE_BAG_DEPTH {
+        bail!("PKCS#12 SafeContents nesting depth exceeds limit");
+    }
+    let local_key_id = bag.attributes.as_deref().and_then(|attrs| {
+        attrs.iter().find_map(|attr| match attr {
+            AttrAsn1::LocalKeyId(id) => Some(id.0.clone()),
+            _ => None,
+        })
+    });
+    match &bag.kind {
+        SafeBagKindAsn1::SafeContents(nested) => {
+            for child in &nested.0 {
+                collect_raw_asn1_safe_bag(child, password, certs, keys, depth + 1)?;
+            }
+        }
+        SafeBagKindAsn1::Certificate(CertBagAsn1::X509(der)) => {
+            certs.push(PfxCertEntry {
+                der: der.0.clone(),
+                local_key_id,
+            });
+        }
+        SafeBagKindAsn1::Key(_) | SafeBagKindAsn1::EncryptedKey(_) => {
+            if let Some(key) = ml_dsa_key_from_raw_asn1_bag(bag, password)? {
+                let pem = key.to_pkcs8_pem()?.to_string();
+                keys.push(PfxKeyEntry {
+                    pem,
+                    key: PfxKey::MlDsa(Box::new(key)),
+                    local_key_id,
+                });
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn collect_pfx_bags(
     kind: &SafeContentsKind,
     password: &str,
@@ -186,7 +232,7 @@ fn collect_pfx_bags(
             safe_bags: bags, ..
         } => {
             for bag in bags {
-                collect_safe_bag(bag, password, certs, keys)?;
+                collect_safe_bag(bag, password, certs, keys, 0)?;
             }
         }
         SafeContentsKind::Unknown => {}
@@ -199,7 +245,11 @@ fn collect_safe_bag(
     password: &str,
     certs: &mut Vec<PfxCertEntry>,
     keys: &mut Vec<PfxKeyEntry>,
+    depth: usize,
 ) -> Result<()> {
+    if depth > MAX_SAFE_BAG_DEPTH {
+        bail!("PKCS#12 SafeContents nesting depth exceeds limit");
+    }
     let local_key_id = bag.attributes().iter().find_map(|attr| match attr.kind() {
         Pkcs12AttributeKind::LocalKeyId(id) => Some(id.clone()),
         _ => None,
@@ -222,18 +272,11 @@ fn collect_safe_bag(
         }
         SafeBagKind::Nested(bags) => {
             for nested in bags {
-                collect_safe_bag(nested, password, certs, keys)?;
+                collect_safe_bag(nested, password, certs, keys, depth + 1)?;
             }
         }
         SafeBagKind::Unknown => {
-            if let Some(key) = ml_dsa_key_from_raw_bag(bag, password)? {
-                let pem = key.to_pkcs8_pem()?.to_string();
-                keys.push(PfxKeyEntry {
-                    pem,
-                    key: PfxKey::MlDsa(Box::new(key)),
-                    local_key_id,
-                });
-            }
+            collect_raw_asn1_safe_bag(bag.inner(), password, certs, keys, depth)?;
         }
         SafeBagKind::Secret(_) => {}
     }

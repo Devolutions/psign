@@ -21,9 +21,15 @@ internal static class ArtifactSigningOptions
             return null;
         }
 
+        string[] trimmedIds = publisherIds.Select(id => id.Trim()).ToArray();
+        if (trimmedIds.Any(string.IsNullOrEmpty))
+        {
+            throw new PSArgumentException("Artifact Signing publisher ID must not be empty.", nameof(publisherIds));
+        }
+
         return new PortableArtifactSigningOptions
         {
-            PublisherIds = publisherIds.Select(id => id.Trim()).ToArray(),
+            PublisherIds = trimmedIds,
             PrivateTrustRootPaths = privateTrustRootPaths
                 .Select(p => cmdlet.SessionState.Path.GetUnresolvedProviderPathFromPSPath(p))
                 .ToArray(),
