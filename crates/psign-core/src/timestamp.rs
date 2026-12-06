@@ -13,7 +13,7 @@
 use cms::content_info::ContentInfo;
 use cms::signed_data::SignedData;
 use der::asn1::ObjectIdentifier;
-use der::{Decode, SliceReader};
+use der::{Decode, Reader, SliceReader};
 
 /// Plan for a single **`TimeStampReq`**.
 #[derive(Debug, Clone)]
@@ -470,7 +470,7 @@ pub fn parse_time_stamp_token_tst_info(token_tlv: &[u8]) -> Option<ParsedRfc3161
 
     let mut r = SliceReader::new(token_tlv).ok()?;
     let ci = ContentInfo::decode(&mut r).ok()?;
-    if ci.content_type != ID_SIGNED_DATA {
+    if !r.is_finished() || ci.content_type != ID_SIGNED_DATA {
         return None;
     }
     let sd: SignedData = ci.content.decode_as().ok()?;
@@ -484,14 +484,17 @@ pub fn parse_time_stamp_token_tst_info(token_tlv: &[u8]) -> Option<ParsedRfc3161
 
 /// Parse **RFC 3161 `TSTInfo`** DER enough for deterministic timestamp tests and diagnostics.
 pub fn parse_tst_info_der(tstinfo_der: &[u8]) -> Option<ParsedRfc3161TstInfo> {
-    let outer = der_tlv_body(tstinfo_der)?;
-    if tstinfo_der.first().copied()? != 0x30 {
+    if tstinfo_der.first().copied()? != 0x30
+        || der_definite_tlv_total_len(tstinfo_der)? != tstinfo_der.len()
+    {
         return None;
     }
+    let outer = der_tlv_body(tstinfo_der)?;
     let mut pos = outer;
     let (version, rest) = der_read_tlv0(pos)?;
     pos = rest;
-    if version.first().copied()? != 0x02 {
+    let version_num = der_decode_small_nonnegative_integer(der_integer_value_body(version)?)?;
+    if version_num != 1 {
         return None;
     }
     let (policy_tlv, rest) = der_read_tlv0(pos)?;
@@ -519,15 +522,28 @@ pub fn parse_tst_info_der(tstinfo_der: &[u8]) -> Option<ParsedRfc3161TstInfo> {
         .ok()?
         .to_string();
 
+    // Optional fields in TSTInfo: accuracy (0x30), ordering (0x01), nonce (0x02),
+    // tsa ([0] 0xa0), extensions ([1] 0xa1). Each may appear at most once.
     let mut nonce_hex = None;
+    let mut seen_mask = 0u8;
     while !pos.is_empty() {
         let (tlv, rest) = der_read_tlv0(pos)?;
         pos = rest;
-        match tlv.first().copied()? {
-            0x02 => nonce_hex = Some(hex_lower(der_tlv_body(tlv)?)),
-            0x30 | 0x01 | 0xa0 | 0xa1 => {}
+        let bit = match tlv.first().copied()? {
+            0x30 => 1 << 0,
+            0x01 => 1 << 1,
+            0x02 => {
+                nonce_hex = Some(hex_lower(der_tlv_body(tlv)?));
+                1 << 2
+            }
+            0xa0 => 1 << 3,
+            0xa1 => 1 << 4,
             _ => return None,
+        };
+        if (seen_mask & bit) != 0 {
+            return None;
         }
+        seen_mask |= bit;
     }
 
     Some(ParsedRfc3161TstInfo {
@@ -560,7 +576,10 @@ fn algorithm_identifier_oid(alg_tlv: &[u8]) -> Option<String> {
         return None;
     }
     let body = der_tlv_body(alg_tlv)?;
-    let (oid_tlv, _rest) = der_read_tlv0(body)?;
+    let (oid_tlv, rest) = der_read_tlv0(body)?;
+    if !rest.is_empty() && rest != [0x05, 0x00] {
+        return None;
+    }
     oid_tlv_to_string(oid_tlv)
 }
 
@@ -576,9 +595,15 @@ fn oid_tlv_to_string(oid_tlv: &[u8]) -> Option<String> {
 fn peel_to_tstinfo_sequence(mut sl: &[u8]) -> Option<&[u8]> {
     for _ in 0..8 {
         match sl.first().copied()? {
-            0x30 => return Some(sl),
-            0x04 => sl = der_tlv_body(sl)?,
-            tag if tag == 0xa0 || tag == 0xa1 => sl = der_tlv_body(sl)?,
+            0x30 => {
+                return (der_definite_tlv_total_len(sl)? == sl.len()).then_some(sl);
+            }
+            0x04 | 0xa0 | 0xa1 => {
+                if der_definite_tlv_total_len(sl)? != sl.len() {
+                    return None;
+                }
+                sl = der_tlv_body(sl)?;
+            }
             _ => return None,
         }
     }

@@ -1020,14 +1020,15 @@ public static partial class PortableCore
         }
 
         byte[] certBytes;
-        byte[] keyBytes;
+        byte[]? keyBytes = null;
+        LocalSigningKey? preloadedKey = null;
         IReadOnlyList<byte[]> pfxChain = [];
         if (request.PfxPath is { } pfxPath)
         {
             var pfx = ReadFile(pfxPath);
             var parsed = WithContext($"parse PFX {pfxPath}", () => Pkcs12Identity.Parse(pfx, request.PfxPassword ?? string.Empty));
             certBytes = parsed.SignerCertificateDer;
-            keyBytes = Encoding.ASCII.GetBytes(parsed.PrivateKeyPem);
+            preloadedKey = LocalSigningKey.FromMaterial(parsed.PrivateKey);
             pfxChain = parsed.ChainCertificatesDer;
         }
         else if (certSha1 is not null)
@@ -1056,8 +1057,20 @@ public static partial class PortableCore
             };
         }
 
-        var signerCert = WithContext("parse signer certificate", () => CertificateLoader.ParseCertificate(certBytes));
-        var key = LocalSigningKey.FromPemOrDer(keyBytes, signerCert);
+        CertificateInfo signerCert;
+        LocalSigningKey key;
+        try
+        {
+            signerCert = WithContext("parse signer certificate", () => CertificateLoader.ParseCertificate(certBytes));
+            key = preloadedKey ?? LocalSigningKey.FromPemOrDer(keyBytes!, signerCert);
+        }
+        finally
+        {
+            if (keyBytes is not null)
+            {
+                System.Security.Cryptography.CryptographicOperations.ZeroMemory(keyBytes);
+            }
+        }
         var chain = new List<CertificateInfo>(pfxChain.Count + request.ChainCertificatePaths.Count);
         for (int i = 0; i < pfxChain.Count; i++)
         {

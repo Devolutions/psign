@@ -335,7 +335,8 @@ public sealed class AzureKeyVaultClient : IDisposable
         (KvPublicKeyKind.Rsa, KvHashAlg.Sha512) => "RS512",
         (KvPublicKeyKind.Ec, KvHashAlg.Sha256) => "ES256",
         (KvPublicKeyKind.Ec, KvHashAlg.Sha384) => "ES384",
-        _ => "ES512",
+        (KvPublicKeyKind.Ec, KvHashAlg.Sha512) => "ES512",
+        _ => throw new ArgumentOutOfRangeException(nameof(kind), $"Unsupported Key Vault algorithm pair ({kind}, {hash})"),
     };
 
     // ------------------------------------------------------------------ sign

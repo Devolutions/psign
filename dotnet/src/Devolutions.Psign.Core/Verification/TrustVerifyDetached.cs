@@ -7,9 +7,6 @@ namespace Devolutions.Psign.Verification;
 /// <summary>Detached PKCS#7 trust: content bytes vs indirect digest or PKCS#9 messageDigest (Rust <c>trust_verify_detached.rs</c>).</summary>
 public static class TrustVerifyDetached
 {
-    private static byte[] HashContentImplicit(byte[] content, int embeddedLength) =>
-        AuthenticodeHashKinds.FromDigestLength(embeddedLength).Hash(content);
-
     /// <summary>Verify a detached PKCS#7 signature over <paramref name="content"/>.</summary>
     public static TrustVerifyPeReport TrustVerifyDetachedBytes(byte[] content, ReadOnlySpan<byte> pkcs7Der, TrustVerifyPeOptions opts)
     {

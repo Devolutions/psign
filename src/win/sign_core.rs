@@ -14,23 +14,25 @@ use windows::Win32::Foundation::{
 use windows::Win32::Security::Cryptography::{
     ALG_ID, AT_SIGNATURE, CALG_SHA_256, CALG_SHA_384, CALG_SHA_512, CALG_SHA1, CERT_CONTEXT,
     CERT_FIND_FLAGS, CERT_FIND_HASH, CERT_FIND_ISSUER_STR_W, CERT_FIND_SUBJECT_STR_W,
-    CERT_KEY_PROV_INFO_PROP_ID, CERT_NAME_ISSUER_FLAG, CERT_NAME_SIMPLE_DISPLAY_TYPE,
-    CERT_OPEN_STORE_FLAGS, CERT_QUERY_ENCODING_TYPE, CERT_SIGN_HASH_CNG_ALG_PROP_ID,
-    CERT_STORE_ADD_REPLACE_EXISTING, CERT_STORE_PROV_MEMORY, CERT_STORE_PROV_SYSTEM_W,
-    CERT_SYSTEM_STORE_CURRENT_USER, CERT_SYSTEM_STORE_LOCAL_MACHINE, CRYPT_ATTRIBUTES,
-    CRYPT_DELETEKEYSET, CRYPT_INTEGER_BLOB, CRYPT_USER_KEYSET, CertAddCertificateContextToStore,
-    CertCloseStore, CertCreateCertificateContext, CertDuplicateCertificateContext,
-    CertEnumCertificatesInStore, CertFindCertificateInStore, CertFreeCertificateContext,
-    CertGetCertificateContextProperty, CertGetNameStringW, CertOpenStore, CryptAcquireContextW,
-    HCERTSTORE, HCRYPTPROV_LEGACY, PFN_AUTHENTICODE_DIGEST_SIGN, PFN_AUTHENTICODE_DIGEST_SIGN_EX,
+    CERT_KEY_CONTEXT_PROP_ID, CERT_KEY_PROV_INFO_PROP_ID, CERT_NAME_ISSUER_FLAG,
+    CERT_NAME_SIMPLE_DISPLAY_TYPE, CERT_NCRYPT_KEY_HANDLE_PROP_ID, CERT_OPEN_STORE_FLAGS,
+    CERT_QUERY_ENCODING_TYPE, CERT_SIGN_HASH_CNG_ALG_PROP_ID, CERT_STORE_ADD_REPLACE_EXISTING,
+    CERT_STORE_PROV_MEMORY, CERT_STORE_PROV_SYSTEM_W, CERT_SYSTEM_STORE_CURRENT_USER,
+    CERT_SYSTEM_STORE_LOCAL_MACHINE, CRYPT_ATTRIBUTES, CRYPT_DELETEKEYSET, CRYPT_INTEGER_BLOB,
+    CRYPT_USER_KEYSET, CertAddCertificateContextToStore, CertCloseStore,
+    CertCreateCertificateContext, CertDuplicateCertificateContext, CertEnumCertificatesInStore,
+    CertFindCertificateInStore, CertFreeCertificateContext, CertGetCertificateContextProperty,
+    CertGetNameStringW, CertOpenStore, CryptAcquireContextW, HCERTSTORE, HCRYPTPROV_LEGACY,
+    PFN_AUTHENTICODE_DIGEST_SIGN, PFN_AUTHENTICODE_DIGEST_SIGN_EX,
     PFN_AUTHENTICODE_DIGEST_SIGN_EX_WITHFILEHANDLE, PFN_AUTHENTICODE_DIGEST_SIGN_WITHFILEHANDLE,
-    PFXImportCertStore, PKCS12_ALWAYS_CNG_KSP, SIG_APPEND, SIGNER_ATTR_AUTHCODE,
-    SIGNER_AUTHCODE_ATTR, SIGNER_CERT, SIGNER_CERT_0, SIGNER_CERT_POLICY_CHAIN, SIGNER_CERT_STORE,
-    SIGNER_CERT_STORE_INFO, SIGNER_CONTEXT, SIGNER_DIGEST_SIGN_INFO, SIGNER_DIGEST_SIGN_INFO_0,
-    SIGNER_FILE_INFO, SIGNER_NO_ATTR, SIGNER_PROVIDER_INFO, SIGNER_PROVIDER_INFO_0,
-    SIGNER_SIGN_FLAGS, SIGNER_SIGNATURE_INFO, SIGNER_SIGNATURE_INFO_0, SIGNER_SUBJECT_FILE,
-    SIGNER_SUBJECT_INFO, SIGNER_SUBJECT_INFO_0, SIGNER_TIMESTAMP_AUTHENTICODE,
-    SIGNER_TIMESTAMP_RFC3161, SignerFreeSignerContext, SignerSignEx3,
+    PFXImportCertStore, PKCS12_ALWAYS_CNG_KSP, PKCS12_NO_PERSIST_KEY, SIG_APPEND,
+    SIGNER_ATTR_AUTHCODE, SIGNER_AUTHCODE_ATTR, SIGNER_CERT, SIGNER_CERT_0,
+    SIGNER_CERT_POLICY_CHAIN, SIGNER_CERT_STORE, SIGNER_CERT_STORE_INFO, SIGNER_CONTEXT,
+    SIGNER_DIGEST_SIGN_INFO, SIGNER_DIGEST_SIGN_INFO_0, SIGNER_FILE_INFO, SIGNER_NO_ATTR,
+    SIGNER_PROVIDER_INFO, SIGNER_PROVIDER_INFO_0, SIGNER_SIGN_FLAGS, SIGNER_SIGNATURE_INFO,
+    SIGNER_SIGNATURE_INFO_0, SIGNER_SUBJECT_FILE, SIGNER_SUBJECT_INFO, SIGNER_SUBJECT_INFO_0,
+    SIGNER_TIMESTAMP_AUTHENTICODE, SIGNER_TIMESTAMP_RFC3161, SignerFreeSignerContext,
+    SignerSignEx3,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
@@ -539,9 +541,21 @@ fn load_store_from_pfx(args: &SignArgs, pfx_path: &std::path::Path) -> Result<Ce
     let store = match unsafe { PFXImportCertStore(&blob, PCWSTR(password.as_ptr()), capi_flags) } {
         Ok(s) => s,
         Err(first_err) => {
-            let cng_flags = capi_flags | PKCS12_ALWAYS_CNG_KSP;
-            unsafe { PFXImportCertStore(&blob, PCWSTR(password.as_ptr()), cng_flags) }
-                .map_err(|_| anyhow!("PFXImportCertStore failed: {first_err}"))?
+            // Prefer ephemeral CNG keys (`PKCS12_NO_PERSIST_KEY`) so ML-DSA PFX imports do not
+            // leave persistent key files behind in `%AppData%\Microsoft\Crypto\Keys`.
+            let cng_ephemeral = capi_flags | PKCS12_ALWAYS_CNG_KSP | PKCS12_NO_PERSIST_KEY;
+            match unsafe { PFXImportCertStore(&blob, PCWSTR(password.as_ptr()), cng_ephemeral) } {
+                Ok(s) => s,
+                Err(ephemeral_err) => {
+                    let cng_flags = capi_flags | PKCS12_ALWAYS_CNG_KSP;
+                    unsafe { PFXImportCertStore(&blob, PCWSTR(password.as_ptr()), cng_flags) }
+                        .map_err(|cng_err| {
+                            anyhow!(
+                                "PFXImportCertStore failed: CAPI={first_err}; CNG(ephemeral)={ephemeral_err}; CNG={cng_err}"
+                            )
+                        })?
+                }
+            }
         }
     };
     let temp_containers = collect_temp_capi_containers(store);
@@ -606,7 +620,7 @@ pub(crate) fn adopt_cert(ctx: *mut CERT_CONTEXT) -> Result<CertContext> {
 
 fn parse_sha1_hex(input: &str) -> Result<[u8; 20]> {
     let clean = input.replace([':', ' '], "");
-    if clean.len() != 40 {
+    if clean.len() != 40 || !clean.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(anyhow!("--cert-sha1 must be 40 hex characters"));
     }
     let mut out = [0u8; 20];
@@ -621,23 +635,33 @@ fn parse_sha1_hex(input: &str) -> Result<[u8; 20]> {
 pub(crate) fn merge_additional_cert_file(store: HCERTSTORE, path: &std::path::Path) -> Result<()> {
     let bytes = std::fs::read(path)
         .with_context(|| format!("failed to read additional cert '{}'", path.display()))?;
-    // SAFETY: bytes are DER/serialized certificate bytes.
-    let ctx = unsafe { CertCreateCertificateContext(encoding(), &bytes) };
-    if ctx.is_null() {
-        return Err(anyhow!(
-            "failed to parse certificate from '{}'",
-            path.display()
-        ));
-    }
-    unsafe {
-        let r = CertAddCertificateContextToStore(
-            Some(store),
-            ctx.cast_const(),
-            CERT_STORE_ADD_REPLACE_EXISTING,
-            None,
-        );
-        let _ = CertFreeCertificateContext(Some(ctx.cast_const()));
-        r.map_err(|e| anyhow!("CertAddCertificateContextToStore: {e}"))?;
+    let parsed_certs = psign_core::anchor::parse_cert_bundle_bytes(&bytes)
+        .with_context(|| format!("failed to parse certificate from '{}'", path.display()))?;
+    for cert in parsed_certs {
+        let der = cert.to_der().map_err(|e| {
+            anyhow!(
+                "failed to encode certificate from '{}': {e}",
+                path.display()
+            )
+        })?;
+        // SAFETY: `der` is DER-encoded certificate bytes.
+        let ctx = unsafe { CertCreateCertificateContext(encoding(), &der) };
+        if ctx.is_null() {
+            return Err(anyhow!(
+                "failed to parse certificate from '{}'",
+                path.display()
+            ));
+        }
+        unsafe {
+            let r = CertAddCertificateContextToStore(
+                Some(store),
+                ctx.cast_const(),
+                CERT_STORE_ADD_REPLACE_EXISTING,
+                None,
+            );
+            let _ = CertFreeCertificateContext(Some(ctx.cast_const()));
+            r.map_err(|e| anyhow!("CertAddCertificateContextToStore: {e}"))?;
+        }
     }
     Ok(())
 }
@@ -804,71 +828,154 @@ fn find_cert(store: HCERTSTORE, args: &SignArgs) -> Result<CertContext> {
         return Ok(c);
     }
 
-    if let Some(subject) = &args.subject_name {
-        let wide = to_wide(subject);
-        // SAFETY: pointers point to valid in-scope data.
-        let ctx = unsafe {
-            CertFindCertificateInStore(
-                store,
-                CERT_QUERY_ENCODING_TYPE(0x0001_0001),
-                0,
-                CERT_FIND_FLAGS(CERT_FIND_SUBJECT_STR_W.0),
-                Some(wide.as_ptr().cast()),
-                None,
-            )
-        };
-        if ctx.is_null() {
-            return Err(anyhow!(
-                "certificate with subject '{}' was not found in selected store",
-                subject
-            ));
-        }
-        let c = adopt_cert(ctx)?;
-        if let Some(iss) = &args.issuer_name
-            && !issuer_simple_contains(c.0 as *const _, iss)?
-        {
-            return Err(anyhow!(
-                "certificate issuer does not match requested issuer filter '{iss}'"
-            ));
-        }
-        validate_cert_constraints(c.0 as *const _, args)?;
-        return Ok(c);
-    }
-
-    if let Some(issuer) = &args.issuer_name {
-        let wide = to_wide(issuer);
-        let ctx = unsafe {
-            CertFindCertificateInStore(
-                store,
-                CERT_QUERY_ENCODING_TYPE(0x0001_0001),
-                0,
-                CERT_FIND_FLAGS(CERT_FIND_ISSUER_STR_W.0),
-                Some(wide.as_ptr().cast()),
-                None,
-            )
-        };
-        if ctx.is_null() {
-            return Err(anyhow!(
-                "certificate with issuer '{}' was not found in selected store",
-                issuer
-            ));
-        }
-        let c = adopt_cert(ctx)?;
-        validate_cert_constraints(c.0 as *const _, args)?;
-        return Ok(c);
-    }
-
     fn has_private_key(cert: *const CERT_CONTEXT) -> bool {
         let mut len = 0u32;
-        // SAFETY: probing property length only.
+        // SAFETY: probing property length only; checks CAPI and persisted/ephemeral CNG properties.
         unsafe {
             CertGetCertificateContextProperty(cert, CERT_KEY_PROV_INFO_PROP_ID, None, &mut len)
                 .is_ok()
+                || CertGetCertificateContextProperty(
+                    cert,
+                    CERT_NCRYPT_KEY_HANDLE_PROP_ID,
+                    None,
+                    &mut len,
+                )
+                .is_ok()
+                || CertGetCertificateContextProperty(cert, CERT_KEY_CONTEXT_PROP_ID, None, &mut len)
+                    .is_ok()
         }
     }
     fn ft_to_u64(ft: windows::Win32::Foundation::FILETIME) -> u64 {
         ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
     }
+
+    if let Some(subject) = &args.subject_name {
+        let wide = to_wide(subject);
+        let mut prev: Option<*const CERT_CONTEXT> = None;
+        let mut first_match: Option<CertContext> = None;
+        let mut best_ctx: Option<CertContext> = None;
+        let mut best_not_after: u64 = 0;
+        let mut best_has_key = false;
+        loop {
+            // SAFETY: pointers point to valid in-scope data; prev is freed by CertFindCertificateInStore.
+            let ctx = unsafe {
+                CertFindCertificateInStore(
+                    store,
+                    CERT_QUERY_ENCODING_TYPE(0x0001_0001),
+                    0,
+                    CERT_FIND_FLAGS(CERT_FIND_SUBJECT_STR_W.0),
+                    Some(wide.as_ptr().cast()),
+                    prev,
+                )
+            };
+            if ctx.is_null() {
+                break;
+            }
+            if first_match.is_none() {
+                first_match = Some(adopt_cert(ctx)?);
+            }
+            let issuer_ok = match &args.issuer_name {
+                Some(iss) => issuer_simple_contains(ctx.cast_const(), iss)?,
+                None => true,
+            };
+            let constraints_ok =
+                issuer_ok && validate_cert_constraints(ctx.cast_const(), args).is_ok();
+            if constraints_ok {
+                let not_after = unsafe {
+                    if (*ctx).pCertInfo.is_null() {
+                        0
+                    } else {
+                        ft_to_u64((*(*ctx).pCertInfo).NotAfter)
+                    }
+                };
+                let key_ok = has_private_key(ctx.cast_const());
+                if (key_ok && (!best_has_key || best_ctx.is_none() || not_after > best_not_after))
+                    || (!key_ok && !best_has_key && best_ctx.is_none())
+                {
+                    best_ctx = Some(adopt_cert(ctx)?);
+                    best_not_after = not_after;
+                    best_has_key = key_ok;
+                }
+            }
+            prev = Some(ctx.cast_const());
+        }
+        if let Some(selected) = best_ctx {
+            return Ok(selected);
+        }
+        let Some(first) = first_match else {
+            return Err(anyhow!(
+                "certificate with subject '{}' was not found in selected store",
+                subject
+            ));
+        };
+        if let Some(iss) = &args.issuer_name
+            && !issuer_simple_contains(first.0 as *const _, iss)?
+        {
+            return Err(anyhow!(
+                "certificate issuer does not match requested issuer filter '{iss}'"
+            ));
+        }
+        validate_cert_constraints(first.0 as *const _, args)?;
+        return Ok(first);
+    }
+
+    if let Some(issuer) = &args.issuer_name {
+        let wide = to_wide(issuer);
+        let mut prev: Option<*const CERT_CONTEXT> = None;
+        let mut first_match: Option<CertContext> = None;
+        let mut best_ctx: Option<CertContext> = None;
+        let mut best_not_after: u64 = 0;
+        let mut best_has_key = false;
+        loop {
+            // SAFETY: pointers point to valid in-scope data; prev is freed by CertFindCertificateInStore.
+            let ctx = unsafe {
+                CertFindCertificateInStore(
+                    store,
+                    CERT_QUERY_ENCODING_TYPE(0x0001_0001),
+                    0,
+                    CERT_FIND_FLAGS(CERT_FIND_ISSUER_STR_W.0),
+                    Some(wide.as_ptr().cast()),
+                    prev,
+                )
+            };
+            if ctx.is_null() {
+                break;
+            }
+            if first_match.is_none() {
+                first_match = Some(adopt_cert(ctx)?);
+            }
+            if validate_cert_constraints(ctx.cast_const(), args).is_ok() {
+                let not_after = unsafe {
+                    if (*ctx).pCertInfo.is_null() {
+                        0
+                    } else {
+                        ft_to_u64((*(*ctx).pCertInfo).NotAfter)
+                    }
+                };
+                let key_ok = has_private_key(ctx.cast_const());
+                if (key_ok && (!best_has_key || best_ctx.is_none() || not_after > best_not_after))
+                    || (!key_ok && !best_has_key && best_ctx.is_none())
+                {
+                    best_ctx = Some(adopt_cert(ctx)?);
+                    best_not_after = not_after;
+                    best_has_key = key_ok;
+                }
+            }
+            prev = Some(ctx.cast_const());
+        }
+        if let Some(selected) = best_ctx {
+            return Ok(selected);
+        }
+        let Some(first) = first_match else {
+            return Err(anyhow!(
+                "certificate with issuer '{}' was not found in selected store",
+                issuer
+            ));
+        };
+        validate_cert_constraints(first.0 as *const _, args)?;
+        return Ok(first);
+    }
+
     let mut best_ctx: Option<CertContext> = None;
     let mut best_not_after: u64 = 0;
     let mut best_has_key = false;

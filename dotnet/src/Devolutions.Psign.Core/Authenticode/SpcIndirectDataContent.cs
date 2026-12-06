@@ -96,7 +96,7 @@ public sealed class SpcIndirectDataContent
     public static SpcIndirectDataContent Parse(ReadOnlySpan<byte> der)
     {
         var outer = Der.First(der);
-        if (outer is null || outer.Value.Tag != 0x30)
+        if (outer is null || outer.Value.Tag != 0x30 || outer.Value.End != der.Length)
         {
             throw new PsignException("SpcIndirectDataContent: expected SEQUENCE");
         }

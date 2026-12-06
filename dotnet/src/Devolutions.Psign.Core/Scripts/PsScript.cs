@@ -97,10 +97,10 @@ public static class PsScript
     private static (int Start, int End)? SignatureRegion(ReadOnlySpan<char> units, PowerShellMarkerFamily family)
     {
         var (beginCr, begin, endCr, end) = Markers(family);
-        int start = RustText.IndexOf(units, beginCr);
+        int start = RustText.LastIndexOf(units, beginCr);
         if (start < 0)
         {
-            start = RustText.IndexOf(units, begin);
+            start = RustText.LastIndexOf(units, begin);
         }
 
         if (start < 0)
@@ -138,10 +138,20 @@ public static class PsScript
             return hay.IndexOf(System.Text.Encoding.ASCII.GetBytes(needle));
         }
 
-        int start = Find(bytes, beginCr);
+        static int FindLast(ReadOnlySpan<byte> hay, string needle)
+        {
+            if (needle.Length == 0 || needle.Length > hay.Length)
+            {
+                return -1;
+            }
+
+            return hay.LastIndexOf(System.Text.Encoding.ASCII.GetBytes(needle));
+        }
+
+        int start = FindLast(bytes, beginCr);
         if (start < 0)
         {
-            start = Find(bytes, begin);
+            start = FindLast(bytes, begin);
         }
 
         if (start < 0)
@@ -181,7 +191,11 @@ public static class PsScript
         if (le || be)
         {
             var body = raw[2..];
-            body = body[..(body.Length / 2 * 2)];
+            if (body.Length % 2 != 0)
+            {
+                throw new PsignException($"UTF-16{(be ? "BE" : "LE")} PowerShell script has an odd byte length");
+            }
+
             var units = le ? RustText.Utf16LeUnits(body) : RustText.Utf16BeUnits(body);
             region = SignatureRegion(units, family);
             unitSize = 2;
@@ -242,7 +256,7 @@ public static class PsScript
             PowerShellMarkerFamily.Xml => ("<!-- SIG # Begin signature block -->", "<!-- SIG # End signature block -->"),
             _ => ("/* SIG # Begin signature block */", "/* SIG # End signature block */"),
         };
-        int start = text.IndexOf(beginPat, StringComparison.Ordinal);
+        int start = text.LastIndexOf(beginPat, StringComparison.Ordinal);
         if (start < 0)
         {
             throw new PsignException("signature begin not found (UTF-8 lossy view)");

@@ -302,12 +302,7 @@ public sealed class PortableCertStore
     {
         var loc = ResolveLocation(selection);
         var der = LoadCertDer(certPath);
-        var thumbprint = Sha1ThumbprintUpper(der);
-        var path = loc.CertPath(thumbprint);
-        CreateStoreDir(loc);
-        var imported = WriteCertIfNeeded(path, der);
-        string? storedKeyPath = null;
-        var keyImported = false;
+        PrivateKeyMaterial? validatedKey = null;
         if (keyPath is not null)
         {
             string keyText;
@@ -320,18 +315,34 @@ public sealed class PortableCertStore
                 throw new PsignException($"read private key '{keyPath}'", e);
             }
 
-            PrivateKeyMaterial key;
             try
             {
-                key = CanonicalPkcs8KeyForCertificate(keyText, der);
+                validatedKey = CanonicalPkcs8KeyForCertificate(keyText, der);
             }
             catch (PsignException e)
             {
                 throw new PsignException($"parse private key '{keyPath}'; expected PEM unencrypted PKCS#8 (BEGIN PRIVATE KEY)", e);
             }
+        }
 
+        var thumbprint = Sha1ThumbprintUpper(der);
+        var path = loc.CertPath(thumbprint);
+        CreateStoreDir(loc);
+        var imported = WriteCertIfNeeded(path, der);
+        string? storedKeyPath = null;
+        var keyImported = false;
+        if (validatedKey is not null)
+        {
             storedKeyPath = loc.KeyPath(thumbprint);
-            keyImported = WriteKeyIfNeeded(storedKeyPath, Encoding.ASCII.GetBytes(key.ToPkcs8Pem()));
+            var keyPemBytes = Encoding.ASCII.GetBytes(validatedKey.ToPkcs8Pem());
+            try
+            {
+                keyImported = WriteKeyIfNeeded(storedKeyPath, keyPemBytes);
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(keyPemBytes);
+            }
         }
 
         return new CertStoreImportReport(thumbprint, loc.Scope, loc.StoreName, path, imported, storedKeyPath, keyImported);

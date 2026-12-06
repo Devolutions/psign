@@ -151,21 +151,40 @@ public sealed class CmsSignerInfo
     /// <summary>PKCS#9 <c>messageDigest</c> attribute octets.</summary>
     public byte[] MessageDigest()
     {
-        var attr = GetSignedAttribute(Oids.Pkcs9MessageDigest)
-            ?? throw new PsignException("SignerInfo signed attributes missing PKCS#9 messageDigest");
-        if (attr.Values.Count != 1)
+        if (SignedAttributes is null)
         {
-            throw new PsignException("PKCS#9 messageDigest attribute must have exactly one value");
+            throw new PsignException("SignerInfo signed attributes missing PKCS#9 messageDigest");
         }
 
-        var v = attr.Values[0];
-        var tlv = Der.First(v);
-        if (tlv is null || tlv.Value.Tag != 0x04)
+        byte[]? found = null;
+        foreach (var attr in SignedAttributes)
         {
-            throw new PsignException("PKCS#9 messageDigest value is not an OCTET STRING");
+            if (attr.Oid != Oids.Pkcs9MessageDigest)
+            {
+                continue;
+            }
+
+            if (found is not null)
+            {
+                throw new PsignException("SignerInfo has more than one PKCS#9 messageDigest attribute");
+            }
+
+            if (attr.Values.Count != 1)
+            {
+                throw new PsignException("PKCS#9 messageDigest attribute must have exactly one value");
+            }
+
+            var v = attr.Values[0];
+            var tlv = Der.First(v);
+            if (tlv is null || tlv.Value.Tag != 0x04 || tlv.Value.End != v.Length)
+            {
+                throw new PsignException("PKCS#9 messageDigest value is not an OCTET STRING");
+            }
+
+            found = tlv.Value.Value(v).ToArray();
         }
 
-        return tlv.Value.Value(v).ToArray();
+        return found ?? throw new PsignException("SignerInfo signed attributes missing PKCS#9 messageDigest");
     }
 
     /// <summary>DER encoding.</summary>
@@ -206,7 +225,7 @@ public sealed class CmsSignerInfo
     public static CmsSignerInfo Parse(ReadOnlySpan<byte> der)
     {
         var outer = Der.First(der);
-        if (outer is null || outer.Value.Tag != 0x30)
+        if (outer is null || outer.Value.Tag != 0x30 || outer.Value.End != der.Length)
         {
             throw new PsignException("SignerInfo: expected SEQUENCE");
         }

@@ -530,14 +530,29 @@ public static class MsiDigest
         }
 
         int entry = (int)found;
-        ulong size = BinaryPrimitives.ReadUInt64LittleEndian(image.AsSpan(entry + 120));
+        ushort majorVersion = BinaryPrimitives.ReadUInt16LittleEndian(image.AsSpan(0x1A));
+        ulong size = majorVersion <= 3
+            ? BinaryPrimitives.ReadUInt32LittleEndian(image.AsSpan(entry + 120))
+            : BinaryPrimitives.ReadUInt64LittleEndian(image.AsSpan(entry + 120));
         if (size < (ulong)miniCutoff)
         {
             return;
         }
 
         var old = Chain(CfbU32(image, entry + 116));
+        if (old.Count == 0)
+        {
+            throw new PsignException("compound file regular stream has an empty sector chain");
+        }
+
         var sorted = old.Order().ToList();
+        for (int i = 1; i < sorted.Count; i++)
+        {
+            if (sorted[i] == sorted[i - 1])
+            {
+                throw new PsignException("compound file sector chain contains duplicate sectors");
+            }
+        }
         if (sorted.SequenceEqual(old))
         {
             return;

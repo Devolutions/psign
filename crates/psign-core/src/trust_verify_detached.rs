@@ -8,17 +8,25 @@ use crate::trust_verify_pe::{
     TrustVerifyPeOptions, TrustVerifyPeReport, trust_material_for, verify_pkcs7_entry,
 };
 use anyhow::{Result, anyhow};
-use authenticode::AuthenticodeSignature;
 use digest::Digest;
 
-fn hash_content_implicit(content: &[u8], embedded_len: usize) -> Result<Vec<u8>> {
-    let kind = PeAuthenticodeHashKind::from_digest_byte_len(embedded_len)?;
-    Ok(match kind {
+fn hash_content_kind(content: &[u8], kind: PeAuthenticodeHashKind) -> Vec<u8> {
+    match kind {
         PeAuthenticodeHashKind::Sha1 => sha1::Sha1::digest(content).to_vec(),
         PeAuthenticodeHashKind::Sha256 => sha2::Sha256::digest(content).to_vec(),
         PeAuthenticodeHashKind::Sha384 => sha2::Sha384::digest(content).to_vec(),
         PeAuthenticodeHashKind::Sha512 => sha2::Sha512::digest(content).to_vec(),
-    })
+    }
+}
+
+fn kind_from_digest_oid(oid: &der::asn1::ObjectIdentifier) -> Result<PeAuthenticodeHashKind> {
+    match oid.to_string().as_str() {
+        "1.3.14.3.2.26" => Ok(PeAuthenticodeHashKind::Sha1),
+        "2.16.840.1.101.3.4.2.1" => Ok(PeAuthenticodeHashKind::Sha256),
+        "2.16.840.1.101.3.4.2.2" => Ok(PeAuthenticodeHashKind::Sha384),
+        "2.16.840.1.101.3.4.2.3" => Ok(PeAuthenticodeHashKind::Sha512),
+        other => Err(anyhow!("unsupported digest algorithm OID {other}")),
+    }
 }
 
 pub fn trust_verify_detached_bytes(
@@ -31,11 +39,10 @@ pub fn trust_verify_detached_bytes(
     let slice = normalized.as_ref();
     let mut report = TrustVerifyPeReport::new(&anchors);
 
-    match AuthenticodeSignature::from_bytes(slice) {
-        Ok(sig) => {
-            let embedded_digest = sig.digest();
-            let computed = hash_content_implicit(content, embedded_digest.len())?;
-            if computed.as_slice() != embedded_digest {
+    match crate::pkcs7::spc_indirect_digest_and_kind(slice) {
+        Ok((kind, embedded_digest)) => {
+            let computed = hash_content_kind(content, kind);
+            if computed.as_slice() != embedded_digest.as_slice() {
                 return Err(anyhow!(
                     "detached content digest does not match PKCS#7 indirect digest (algorithm inferred from embedded digest length)"
                 ));
@@ -63,8 +70,18 @@ pub fn trust_verify_detached_bytes(
             let embedded_digest = signer_info_pkcs9_message_digest_octets(si).map_err(|e| {
                 anyhow!("detached PKCS#7: CMS detached fallback missing messageDigest: {e}")
             })?;
-            let computed = hash_content_implicit(content, embedded_digest.len())?;
-            if computed.as_slice() != embedded_digest {
+            let kind = kind_from_digest_oid(&si.digest_alg.oid).map_err(|e| {
+                anyhow!("detached PKCS#7: unsupported SignerInfo digestAlgorithm OID: {e}")
+            })?;
+            if embedded_digest.len() != kind.digest_output_len() {
+                return Err(anyhow!(
+                    "detached PKCS#7: PKCS#9 messageDigest length {} does not match SignerInfo digestAlgorithm {:?}",
+                    embedded_digest.len(),
+                    kind
+                ));
+            }
+            let computed = hash_content_kind(content, kind);
+            if computed.as_slice() != embedded_digest.as_slice() {
                 return Err(anyhow!(
                     "detached content digest does not match PKCS#9 messageDigest (algorithm inferred from embedded digest length)"
                 ));

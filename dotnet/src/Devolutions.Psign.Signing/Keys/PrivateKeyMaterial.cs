@@ -44,6 +44,14 @@ public sealed class PrivateKeyMaterial
     /// <summary>Canonical PKCS#8 <c>PrivateKeyInfo</c> DER.</summary>
     public byte[] Pkcs8Der { get; }
 
+    /// <summary>Wipe in-memory private key buffers (PKCS#8 DER, inner key octets, and ML-DSA secrets).</summary>
+    internal void ClearSecrets()
+    {
+        CryptographicOperations.ZeroMemory(Pkcs8Der);
+        CryptographicOperations.ZeroMemory(_privateKeyOctets);
+        MlDsaKey?.ClearSecrets();
+    }
+
     /// <summary><c>privateKeyAlgorithm</c> OID.</summary>
     public string AlgorithmOid { get; }
 
@@ -81,9 +89,19 @@ public sealed class PrivateKeyMaterial
             var seq = reader.ReadSequence();
             reader.ThrowIfNotEmpty();
             var version = seq.ReadEncodedValue().ToArray();
+            var versionReader = new AsnReader(version, AsnEncodingRules.BER);
+            if (!versionReader.TryReadInt32(out var versionNumber) || versionNumber is not (0 or 1))
+            {
+                throw new PsignException($"unsupported PKCS#8 PrivateKeyInfo version {versionNumber}");
+            }
+
             var algId = seq.ReadEncodedValue().ToArray();
             var algReader = new AsnReader(algId, AsnEncodingRules.BER).ReadSequence();
             var oid = algReader.ReadObjectIdentifier();
+            if (MlDsaX509.IsMlDsaOid(oid))
+            {
+                return FromMlDsa(MlDsaPrivateKey.FromPkcs8Der(der));
+            }
             var privateKey = seq.ReadOctetString();
             byte[]? publicKeyTlv = null;
             while (seq.HasData)
@@ -153,7 +171,14 @@ public sealed class PrivateKeyMaterial
             throw new PsignException($"private key PEM label must be PRIVATE KEY, got {block.Value.Label}");
         }
 
-        return FromPkcs8Der(block.Value.Data);
+        try
+        {
+            return FromPkcs8Der(block.Value.Data);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(block.Value.Data);
+        }
     }
 
     /// <summary>Export an RSA key as canonical PKCS#8.</summary>

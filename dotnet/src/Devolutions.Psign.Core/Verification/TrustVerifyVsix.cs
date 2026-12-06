@@ -123,15 +123,8 @@ public static class TrustVerifyVsix
             _ => -1,
         };
 
-        // u8::from_str_radix(&String::from_utf8_lossy(..), 16) also accepts a leading '+' sign.
         int h = Nibble(hi);
         int l = Nibble(lo);
-        if (hi == (byte)'+' && l >= 0)
-        {
-            value = (byte)l;
-            return true;
-        }
-
         if (h < 0 || l < 0)
         {
             value = 0;

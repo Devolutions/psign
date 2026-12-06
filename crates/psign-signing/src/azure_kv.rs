@@ -27,7 +27,7 @@ pub enum KvHashAlg {
 }
 
 /// Authentication inputs (same modes as **`psign-tool`** Azure KV signing).
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct KvAuthParams<'a> {
     pub access_token: Option<&'a str>,
     pub managed_identity: bool,
@@ -35,6 +35,25 @@ pub struct KvAuthParams<'a> {
     pub client_id: Option<&'a str>,
     pub client_secret: Option<&'a str>,
     pub authority: Option<&'a str>,
+}
+
+impl std::fmt::Debug for KvAuthParams<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KvAuthParams")
+            .field(
+                "access_token",
+                &self.access_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("managed_identity", &self.managed_identity)
+            .field("tenant_id", &self.tenant_id)
+            .field("client_id", &self.client_id)
+            .field(
+                "client_secret",
+                &self.client_secret.as_ref().map(|_| "<redacted>"),
+            )
+            .field("authority", &self.authority)
+            .finish()
+    }
 }
 
 pub fn normalize_vault_base(url: &str) -> Result<String> {

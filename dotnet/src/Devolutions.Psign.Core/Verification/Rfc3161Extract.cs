@@ -196,37 +196,9 @@ public static class Rfc3161Extract
 
     private static void VerifyTimestampCmsSignature(CmsSignedData sd, CmsSignerInfo si, AuthenticodeHashKind digestKind, byte[] expectedContentDigest)
     {
-        // ML-DSA TSA signers (RFC 9882) hash TSTInfo with their SignerInfo.digestAlgorithm (SHA-256/384/512).
-        if (CmsTrustHelpers.SignerKeyKind(sd, 0).Kind == CmsSignerKeyKind.MlDsa)
-        {
-            CmsTrustHelpers.VerifyPkcs9MessageDigestAndSignature(sd, 0, expectedContentDigest);
-            return;
-        }
-
-        if (digestKind == AuthenticodeHashKind.Sha256)
-        {
-            CmsTrustHelpers.VerifyPkcs9MessageDigestAndRsaSha256(sd, 0, expectedContentDigest);
-            return;
-        }
-
-        CmsTrustHelpers.VerifySignerInfoContentTypeAttribute(sd, si);
-        var md = CmsTrustHelpers.SignerInfoPkcs9MessageDigestOctets(si);
-        if (!md.AsSpan().SequenceEqual(expectedContentDigest))
-        {
-            throw new PsignException("PKCS#9 messageDigest does not match expected content digest");
-        }
-
-        var cert = CmsTrustHelpers.CertificateForSigner(sd, si);
-        if (si.SignedAttributes is null)
-        {
-            throw new PsignException("SignerInfo has no authenticated attributes");
-        }
-
-        var attrsDer = si.SignedAttributesSetDer();
-        if (!SignatureVerifier.Verify(cert.SubjectPublicKeyInfo, si.SignatureAlgorithm, attrsDer, si.Signature, digestKind))
-        {
-            throw new PsignException($"CMS verify over signedAttrs ({digestKind.Name()}): signature error");
-        }
+        _ = si;
+        _ = digestKind;
+        CmsTrustHelpers.VerifyPkcs9MessageDigestAndSignature(sd, 0, expectedContentDigest);
     }
 
     private static readonly byte[] TimeStampingOidValue = CmsTrustHelpers.OidValue(Oids.EkuTimeStamping);
@@ -482,27 +454,19 @@ public static class Rfc3161Extract
                 return null;
             }
 
+            var t = Der.First(sl);
+            if (t is null || t.Value.End != sl.Length)
+            {
+                return null;
+            }
+
             switch (sl[0])
             {
                 case 0x30:
                     return sl;
                 case 0x04:
-                    var o = PeelOctetStringOuter(sl);
-                    if (o is null)
-                    {
-                        return null;
-                    }
-
-                    sl = o;
-                    break;
                 case 0xa0:
                 case 0xa1:
-                    var t = Der.First(sl);
-                    if (t is null)
-                    {
-                        return null;
-                    }
-
                     sl = t.Value.Value(sl).ToArray();
                     break;
                 default:
@@ -516,7 +480,7 @@ public static class Rfc3161Extract
     internal static DateTimeOffset? TstInfoGenTime(byte[] tstinfoDer)
     {
         var outer = Der.First(tstinfoDer);
-        if (outer is null || outer.Value.Tag != 0x30)
+        if (outer is null || outer.Value.Tag != 0x30 || outer.Value.End != tstinfoDer.Length)
         {
             return null;
         }

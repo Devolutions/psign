@@ -64,9 +64,9 @@ impl AnchorStore {
                 continue;
             }
             let raw = fs::read(&path).with_context(|| format!("read anchor {}", path.display()))?;
-            let parsed = parse_cert_bytes(&raw)
+            let parsed = parse_cert_bundle_bytes(&raw)
                 .with_context(|| format!("parse anchor certificate {}", path.display()))?;
-            certs.push(parsed);
+            certs.extend(parsed);
         }
 
         if certs.is_empty() {
@@ -86,9 +86,9 @@ impl AnchorStore {
         let mut certs = Vec::new();
         for path in paths {
             let raw = fs::read(path).with_context(|| format!("read anchor {}", path.display()))?;
-            let parsed = parse_cert_bytes(&raw)
+            let parsed = parse_cert_bundle_bytes(&raw)
                 .with_context(|| format!("parse anchor certificate {}", path.display()))?;
-            certs.push(parsed);
+            certs.extend(parsed);
         }
 
         if certs.is_empty() {
@@ -146,8 +146,12 @@ pub fn cert_der_sha1_hex(der: &[u8]) -> String {
     encode_hex_lower(Sha1::digest(der).as_slice())
 }
 
+fn strip_utf8_bom(raw: &[u8]) -> &[u8] {
+    raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(raw)
+}
+
 pub fn parse_cert_bytes(raw: &[u8]) -> Result<Cert> {
-    let trimmed = raw.trim_ascii_start();
+    let trimmed = strip_utf8_bom(raw).trim_ascii_start();
     if trimmed.starts_with(b"-----BEGIN ") {
         let s =
             std::str::from_utf8(trimmed).map_err(|e| anyhow!("anchor PEM is not UTF-8: {e}"))?;
@@ -155,4 +159,43 @@ pub fn parse_cert_bytes(raw: &[u8]) -> Result<Cert> {
     } else {
         Cert::from_der(trimmed).map_err(|e| anyhow!("DER parse failed: {e}"))
     }
+}
+
+/// Parse one DER certificate or one-or-more PEM certificate blocks (e.g. a hybrid RSA + ML-DSA CA bundle).
+pub fn parse_cert_bundle_bytes(raw: &[u8]) -> Result<Vec<Cert>> {
+    let trimmed = strip_utf8_bom(raw).trim_ascii_start();
+    if !trimmed.starts_with(b"-----BEGIN ") {
+        return Ok(vec![
+            Cert::from_der(trimmed).map_err(|e| anyhow!("DER parse failed: {e}"))?,
+        ]);
+    }
+    let text = std::str::from_utf8(trimmed).map_err(|e| anyhow!("anchor PEM is not UTF-8: {e}"))?;
+    let mut certs = Vec::new();
+    let mut rest = text;
+    while let Some(begin_pos) = rest.find("-----BEGIN ") {
+        rest = &rest[begin_pos..];
+        let Some(header_end) = rest["-----BEGIN ".len()..].find("-----") else {
+            return Err(anyhow!(
+                "PEM parse failed: invalid PEM provided: pem header not found"
+            ));
+        };
+        let label = &rest["-----BEGIN ".len().."-----BEGIN ".len() + header_end];
+        let end_marker = format!("-----END {label}-----");
+        let Some(end_pos) = rest.find(&end_marker) else {
+            return Err(anyhow!(
+                "PEM parse failed: invalid PEM provided: pem footer not found"
+            ));
+        };
+        let block_end = end_pos + end_marker.len();
+        certs.push(
+            Cert::from_pem_str(&rest[..block_end]).map_err(|e| anyhow!("PEM parse failed: {e}"))?,
+        );
+        rest = &rest[block_end..];
+    }
+    if certs.is_empty() {
+        return Err(anyhow!(
+            "PEM parse failed: invalid PEM provided: pem header not found"
+        ));
+    }
+    Ok(certs)
 }

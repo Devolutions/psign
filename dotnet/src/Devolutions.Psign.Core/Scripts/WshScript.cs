@@ -77,6 +77,11 @@ public sealed class PreparedWshScript
     /// <summary>The signed script: the text with the signature block inserted, in the original encoding (Rust <c>embed_pkcs7</c>).</summary>
     public byte[] EmbedPkcs7(ReadOnlySpan<byte> pkcs7Der)
     {
+        if (pkcs7Der.IsEmpty)
+        {
+            throw new PsignException("WSH PKCS#7 signature must not be empty");
+        }
+
         var block = WshScript.FormatSignatureBlock(Kind, pkcs7Der);
         var units = new char[_units.Length + block.Length];
         _units.AsSpan(0, InsertAt).CopyTo(units);
@@ -421,10 +426,10 @@ public static class WshScript
         int insertAt;
         if (kind == WshKind.Wsf)
         {
-            insertAt = RustText.LastIndexOf(units, "</package>");
+            insertAt = LastIndexOfAsciiCaseInsensitive(units, "</package>");
             if (insertAt < 0)
             {
-                insertAt = RustText.LastIndexOf(units, "</job>");
+                insertAt = LastIndexOfAsciiCaseInsensitive(units, "</job>");
             }
 
             if (insertAt < 0)
@@ -438,6 +443,40 @@ public static class WshScript
         }
 
         return new PreparedWshScript(kind, encoding, units, insertAt);
+    }
+
+    private static int LastIndexOfAsciiCaseInsensitive(ReadOnlySpan<char> haystack, string needleLower)
+    {
+        if (needleLower.Length == 0 || needleLower.Length > haystack.Length)
+        {
+            return -1;
+        }
+
+        for (int i = haystack.Length - needleLower.Length; i >= 0; i--)
+        {
+            bool match = true;
+            for (int j = 0; j < needleLower.Length; j++)
+            {
+                char c = haystack[i + j];
+                if (c >= 'A' && c <= 'Z')
+                {
+                    c = (char)(c + ('a' - 'A'));
+                }
+
+                if (c != needleLower[j])
+                {
+                    match = false;
+                    break;
+                }
+            }
+
+            if (match)
+            {
+                return i;
+            }
+        }
+
+        return -1;
     }
 
     private static bool IsAscii(string text)
@@ -470,24 +509,58 @@ public static class WshScript
             return true;
         }
 
-        var rest = trimmed["<?xml".Length..];
-        int close = rest.IndexOf("?>", StringComparison.Ordinal);
-        var decl = close >= 0 ? rest[..close] : rest;
-        var lower = RustText.ToAsciiLowercase(decl);
-        int at = lower.IndexOf("encoding", StringComparison.Ordinal);
-        if (at < 0)
+        var afterXml = trimmed["<?xml".Length..];
+        if (afterXml.Length == 0 || afterXml[0] is not (' ' or '\t' or '\r' or '\n'))
         {
             return true;
         }
 
-        var value = lower[(at + "encoding".Length)..].TrimStart().TrimStart('=').TrimStart().TrimStart('"', '\'');
-        int quote = value.IndexOfAny(['"', '\'']);
-        if (quote >= 0)
+        int close = afterXml.IndexOf("?>", StringComparison.Ordinal);
+        if (close < 0)
         {
-            value = value[..quote];
+            return false;
         }
 
-        return value is "utf-8" or "utf8";
+        var decl = afterXml[..close];
+        var lower = RustText.ToAsciiLowercase(decl);
+        int search = 0;
+        while (true)
+        {
+            int at = lower.IndexOf("encoding", search, StringComparison.Ordinal);
+            if (at < 0)
+            {
+                return true;
+            }
+
+            search = at + "encoding".Length;
+            if (at > 0 && decl[at - 1] is not (' ' or '\t' or '\r' or '\n'))
+            {
+                continue;
+            }
+
+            var rest = lower.AsSpan(at + "encoding".Length).TrimStart();
+            if (rest.IsEmpty || rest[0] != '=')
+            {
+                continue;
+            }
+
+            rest = rest[1..].TrimStart();
+            if (rest.IsEmpty || rest[0] is not ('"' or '\''))
+            {
+                return false;
+            }
+
+            char quote = rest[0];
+            rest = rest[1..];
+            int endQuote = rest.IndexOf(quote);
+            if (endQuote < 0)
+            {
+                return false;
+            }
+
+            var value = rest[..endQuote];
+            return value.SequenceEqual("utf-8") || value.SequenceEqual("utf8");
+        }
     }
 
     /// <summary>

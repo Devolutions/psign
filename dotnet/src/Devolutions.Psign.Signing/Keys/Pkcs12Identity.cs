@@ -35,32 +35,47 @@ public static class Pkcs12Identity
     public static ParsedPfxIdentity Parse(byte[] pfx, string password)
     {
         var (certs, keys) = Pkcs12Reader.Read(pfx, password);
-        if (certs.Count == 0)
+        int matchedKeyIndex = -1;
+        try
         {
-            throw new PsignException("PFX did not contain an X.509 certificate");
-        }
-
-        if (keys.Count == 0)
-        {
-            throw new PsignException("PFX did not contain a private key");
-        }
-
-        var matched = FindMatchingPair(certs, keys)
-            ?? throw new PsignException("PFX did not contain a certificate matching an included private key");
-        var signerDer = certs[matched.Cert].Der;
-        var key = keys[matched.Key].Key;
-
-        var seen = new HashSet<string>(StringComparer.Ordinal) { Convert.ToBase64String(signerDer) };
-        var chain = new List<byte[]>();
-        foreach (var entry in certs)
-        {
-            if (seen.Add(Convert.ToBase64String(entry.Der)))
+            if (certs.Count == 0)
             {
-                chain.Add(entry.Der);
+                throw new PsignException("PFX did not contain an X.509 certificate");
+            }
+
+            if (keys.Count == 0)
+            {
+                throw new PsignException("PFX did not contain a private key");
+            }
+
+            var matched = FindMatchingPair(certs, keys)
+                ?? throw new PsignException("PFX did not contain a certificate matching an included private key");
+            matchedKeyIndex = matched.Key;
+            var signerDer = certs[matched.Cert].Der;
+            var key = keys[matched.Key].Key;
+
+            var seen = new HashSet<string>(StringComparer.Ordinal) { Convert.ToBase64String(signerDer) };
+            var chain = new List<byte[]>();
+            foreach (var entry in certs)
+            {
+                if (seen.Add(Convert.ToBase64String(entry.Der)))
+                {
+                    chain.Add(entry.Der);
+                }
+            }
+
+            return new ParsedPfxIdentity(signerDer, key, chain);
+        }
+        finally
+        {
+            for (var ki = 0; ki < keys.Count; ki++)
+            {
+                if (ki != matchedKeyIndex)
+                {
+                    keys[ki].Key.ClearSecrets();
+                }
             }
         }
-
-        return new ParsedPfxIdentity(signerDer, key, chain);
     }
 
     /// <summary>Rust <c>key_matches_cert</c>: throw unless <paramref name="key"/> matches <paramref name="certDer"/>.</summary>
@@ -199,7 +214,16 @@ internal static class Pkcs12Writer
         var authSafeDer = authSafe.Encode();
         var macSalt = RandomNumberGenerator.GetBytes(20);
         const int macIterations = 1;
-        var mac = Pkcs12Crypto.ComputeMac(HashAlgorithmName.SHA256, Pkcs12Crypto.BmpPassword(password), macSalt, macIterations, authSafeDer);
+        var bmpPwd = Pkcs12Crypto.BmpPassword(password);
+        byte[] mac;
+        try
+        {
+            mac = Pkcs12Crypto.ComputeMac(HashAlgorithmName.SHA256, bmpPwd, macSalt, macIterations, authSafeDer);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(bmpPwd);
+        }
 
         var pfx = new AsnWriter(AsnEncodingRules.DER);
         using (pfx.PushSequence())

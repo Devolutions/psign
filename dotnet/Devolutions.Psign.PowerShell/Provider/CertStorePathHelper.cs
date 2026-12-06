@@ -148,34 +148,40 @@ internal static class CertStorePathHelper
             try
             {
                 keyDer = ReadPkcs8PrivateKeyDer(keyPath);
+                try
+                {
+                    using RSA rsa = RSA.Create();
+                    rsa.ImportPkcs8PrivateKey(keyDer, out _);
+                    var withKey = cert.CopyWithPrivateKey(rsa);
+                    cert.Dispose();
+                    cert = withKey;
+                }
+                catch (CryptographicException)
+                {
+                    // RSA import failed — try ECDSA (ML-DSA keys are not supported by .NET 8 X509Certificate2)
+                    try
+                    {
+                        using ECDsa ecdsa = ECDsa.Create();
+                        ecdsa.ImportPkcs8PrivateKey(keyDer, out _);
+                        var withKey = cert.CopyWithPrivateKey(ecdsa);
+                        cert.Dispose();
+                        cert = withKey;
+                    }
+                    catch
+                    {
+                        // If both fail, return the cert without the private key
+                    }
+                }
             }
             catch
             {
                 return cert;
             }
-
-            try
+            finally
             {
-                using RSA rsa = RSA.Create();
-                rsa.ImportPkcs8PrivateKey(keyDer, out _);
-                var withKey = cert.CopyWithPrivateKey(rsa);
-                cert.Dispose();
-                cert = withKey;
-            }
-            catch (CryptographicException)
-            {
-                // RSA import failed — try ECDSA
-                try
+                if (keyDer is not null)
                 {
-                    using ECDsa ecdsa = ECDsa.Create();
-                    ecdsa.ImportPkcs8PrivateKey(keyDer, out _);
-                    var withKey = cert.CopyWithPrivateKey(ecdsa);
-                    cert.Dispose();
-                    cert = withKey;
-                }
-                catch
-                {
-                    // If both fail, return the cert without the private key
+                    CryptographicOperations.ZeroMemory(keyDer);
                 }
             }
         }
@@ -244,14 +250,21 @@ internal static class CertStorePathHelper
 
         byte[] certBytes = File.ReadAllBytes(derPath);
         var cert = new X509Certificate2(certBytes);
-
-        string keyPath = Path.ChangeExtension(derPath, ".key");
-        byte[]? keyDer = null;
-        if (File.Exists(keyPath))
+        try
         {
-            keyDer = ReadPkcs8PrivateKeyDer(keyPath);
-        }
+            string keyPath = Path.ChangeExtension(derPath, ".key");
+            byte[]? keyDer = null;
+            if (File.Exists(keyPath))
+            {
+                keyDer = ReadPkcs8PrivateKeyDer(keyPath);
+            }
 
-        return (cert, keyDer);
+            return (cert, keyDer);
+        }
+        catch
+        {
+            cert.Dispose();
+            throw;
+        }
     }
 }

@@ -60,8 +60,13 @@ public sealed class CmsSignedData
             throw new PsignException("SignedData missing encapsulated content");
         }
 
-        var t = Der.First(EncapContent) ?? throw new PsignException("SignedData eContent is malformed");
-        return t.Value(EncapContent).ToArray();
+        var t = Der.First(EncapContent);
+        if (t is null || t.Value.End != EncapContent.Length)
+        {
+            throw new PsignException("SignedData eContent is malformed");
+        }
+
+        return t.Value.Value(EncapContent).ToArray();
     }
 
     /// <summary>Parsed X.509 certificates (non-certificate choices are skipped).</summary>
@@ -95,15 +100,26 @@ public sealed class CmsSignedData
             throw new PsignException("SignedData has no certificates");
         }
 
+        CertificateInfo? matched = null;
         foreach (var cert in GetCertificates())
         {
             if (signer.MatchesCertificate(cert))
             {
-                return cert;
+                if (matched is not null)
+                {
+                    if (!matched.Equals(cert))
+                    {
+                        throw new PsignException("multiple distinct embedded certificates match SignerIdentifier");
+                    }
+                }
+                else
+                {
+                    matched = cert;
+                }
             }
         }
 
-        throw new PsignException("no embedded certificate matches SignerIdentifier");
+        return matched ?? throw new PsignException("no embedded certificate matches SignerIdentifier");
     }
 
     /// <summary>
@@ -218,7 +234,7 @@ public sealed class CmsSignedData
     {
         byte[] der = derSpan.ToArray();
         var outer = Der.First(der);
-        if (outer is null || outer.Value.Tag != 0x30)
+        if (outer is null || outer.Value.Tag != 0x30 || outer.Value.End != der.Length)
         {
             throw new PsignException("SignedData: expected SEQUENCE");
         }

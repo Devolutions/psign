@@ -416,4 +416,92 @@ public class MlDsaSigningTests
         Assert.Null(MlDsaX509.SpkiParameterSet([.. spki, 0x00]));
         Assert.Throws<PsignException>(() => MlDsaX509.SpkiPublicKey([.. spki, 0x00]));
     }
+
+    [Theory]
+    [MemberData(nameof(AllSets))]
+    public void ExpandedKeyRejectsCorruptedT0(MlDsaParameterSet set)
+    {
+        var key = MlDsaPrivateKey.FromSeed(set, Seed());
+        var badT0 = key.ExpandedKeyBytes();
+        badT0[^5] ^= 0x01;
+        Assert.Throws<System.Security.Cryptography.CryptographicException>(() => MlDsa.PublicKeyFromExpandedKey(set, badT0));
+        var ex = Assert.Throws<PsignException>(() => MlDsaPrivateKey.FromExpandedBytes(set, badT0));
+        Assert.Equal("ML-DSA expanded private key is internally inconsistent", ex.Message);
+    }
+
+    [Fact]
+    public void Pkcs8RejectsPublicKeyInVersion0AndMalformedTags()
+    {
+        var key = MlDsaPrivateKey.FromSeed(MlDsaParameterSet.MlDsa44, Seed());
+        var w = new System.Formats.Asn1.AsnWriter(System.Formats.Asn1.AsnEncodingRules.DER);
+        using (w.PushSequence())
+        {
+            w.WriteInteger(0); // v1 does not allow publicKey [1] per RFC 5958
+            w.WriteEncodedValue(MlDsaX509.AlgorithmIdentifier(MlDsaParameterSet.MlDsa44).Encode());
+            w.WriteOctetString(key.Seed!);
+            w.WriteBitString(key.PublicKey, 0, new System.Formats.Asn1.Asn1Tag(System.Formats.Asn1.TagClass.ContextSpecific, 1));
+        }
+
+        Assert.Throws<PsignException>(() => MlDsaPrivateKey.FromPkcs8Der(w.Encode()));
+    }
+
+    [Fact]
+    public void MlDsaX509ValidatesNullsEnumsAndNonDerLengths()
+    {
+        Assert.Null(MlDsaX509.FromOid(null));
+        Assert.False(MlDsaX509.IsMlDsaOid(null));
+        Assert.Null(MlDsaX509.FromName(null));
+        Assert.Throws<ArgumentOutOfRangeException>(() => MlDsaX509.SecurityCategory((MlDsaParameterSet)99));
+
+        // Non-minimal long-form length (0x81 0x14 instead of 0x14) must be rejected by strict DER parser.
+        byte[] alg = [0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x11];
+        byte[] body = [0x30, 0x00, .. alg, 0x03, 0x03, 0x00, 0xaa, 0xbb];
+        byte[] nonDer = [0x30, 0x81, (byte)body.Length, .. body];
+        Assert.Throws<PsignException>(() => MlDsaX509.SplitSignedStructure(nonDer));
+    }
+
+    [Theory]
+    [MemberData(nameof(AllSets))]
+    public void TerminalRootExtractionSupportsMlDsaPkcs7(MlDsaParameterSet set)
+    {
+        var keyAlg = TestPkiKeyAlgorithm.FromMlDsa(set);
+        var root = TestPki.GenerateRootCa(new RootCaSpec("CN=ML-DSA Root"), keyAlg);
+        var leaf = TestPki.IssueCodeSigningCert(root.AsIssuer(), new CodeSigningCertSpec("CN=ML-DSA Leaf"), keyAlg);
+        var content = new AsnWriter(AsnEncodingRules.DER);
+        content.WriteOctetString("hello"u8.ToArray());
+        var signer = Assert.IsType<MlDsaMessageSigner>(leaf.PrivateKey.CreateDigestSigner());
+        var pkcs7 = Pkcs7Builder.CreateSignedData(
+            "1.2.840.113549.1.7.1",
+            content.Encode(),
+            AuthenticodeHashKind.Sha512,
+            leaf.Certificate,
+            [root.Certificate],
+            signer);
+
+        var terminalRoot = TrustVerifyPe.Pkcs7SignedDataDerTerminalRoot(pkcs7);
+        Assert.Equal(root.Certificate.RawData, terminalRoot.RawData);
+    }
+
+    [Fact]
+    public void SignWithExpandedKeyRejectsCorruptedT0AndSameDnCaRotationResolvesMlDsaRoot()
+    {
+        var key = MlDsaPrivateKey.FromSeed(MlDsaParameterSet.MlDsa65, Seed());
+        var badExpanded = key.ExpandedKeyBytes();
+        badExpanded[^5] ^= 0x01;
+        Assert.Throws<System.Security.Cryptography.CryptographicException>(
+            () => MlDsa.SignWithExpandedKey(MlDsaParameterSet.MlDsa65, badExpanded, "msg"u8, default, deterministic: true));
+
+        // Same-DN RSA + ML-DSA root CA rotation: RSA root comes first in pool, ML-DSA leaf must still resolve ML-DSA root.
+        var rsaRoot = TestPki.GenerateRootCa(new RootCaSpec("CN=Shared Rotation CA"), TestPkiKeyAlgorithm.Rsa);
+        var mlDsa65 = TestPkiKeyAlgorithm.FromMlDsa(MlDsaParameterSet.MlDsa65);
+        var mlDsaRoot = TestPki.GenerateRootCa(new RootCaSpec("CN=Shared Rotation CA"), mlDsa65);
+        var leaf = TestPki.IssueCodeSigningCert(mlDsaRoot.AsIssuer(), new CodeSigningCertSpec("CN=Rotation Leaf"), mlDsa65);
+
+        var anchors = AnchorStore.Empty();
+        anchors.MergeCertThumbprints([rsaRoot.Certificate, mlDsaRoot.Certificate]);
+        var chain = TrustChain.IssuerChainExcludingLeaf(leaf.Certificate, [rsaRoot.Certificate, mlDsaRoot.Certificate], anchors);
+        Assert.Single(chain);
+        Assert.Equal(mlDsaRoot.Certificate.RawData, chain[0].RawData);
+        TrustChain.VerifyCertChainAt(leaf.Certificate, chain, DateTimeOffset.UtcNow);
+    }
 }

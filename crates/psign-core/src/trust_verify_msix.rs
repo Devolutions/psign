@@ -180,7 +180,10 @@ fn verify_msix_pkcs7_without_trust(pkcs7: &[u8], digest: &[u8]) -> Result<Vec<u8
         bail!("MSIX signing certificate lacks code-signing extended key usage");
     }
 
-    if crate::pkcs7::pkcs7_der_has_ml_dsa_signer(&normalized) {
+    if matches!(
+        crate::pkcs7::signed_data_signer_key_kind(&sd, 0)?,
+        crate::pkcs7::CmsSignerKeyKind::MlDsa(_)
+    ) {
         crate::pkcs7::verify_signed_data_authenticode_indirect_digest_and_signature(&sd, 0, digest)
             .context("MSIX ML-DSA CMS signature validation")?;
         return cert.to_der().context("encode MSIX signer certificate");

@@ -3,6 +3,44 @@
 use crate::anchor::{AnchorStore, cert_sha1_thumbprint};
 use anyhow::{Result, anyhow};
 use picky::x509::certificate::Cert;
+use std::collections::HashSet;
+
+fn select_issuer_candidate<'a>(current: &Cert, pool: &'a [Cert]) -> Option<&'a Cert> {
+    let issuer_dn = current.issuer_name();
+    let current_thumb = cert_sha1_thumbprint(current).ok();
+    let candidates: Vec<&'a Cert> = pool
+        .iter()
+        .filter(|c| {
+            c.subject_name() == issuer_dn
+                && current_thumb
+                    .as_ref()
+                    .is_none_or(|ct| cert_sha1_thumbprint(c).ok().as_ref() != Some(ct))
+        })
+        .collect();
+    if candidates.len() <= 1 {
+        return candidates.into_iter().next();
+    }
+    // Prefer a candidate whose SubjectKeyIdentifier matches current's AuthorityKeyIdentifier.
+    let aki_matched: Vec<&'a Cert> = candidates
+        .iter()
+        .copied()
+        .filter(|c| c.is_parent_of(current).is_ok())
+        .collect();
+    let shortlist = if aki_matched.is_empty() {
+        &candidates
+    } else {
+        &aki_matched
+    };
+    if shortlist.len() == 1 {
+        return Some(shortlist[0]);
+    }
+    // Disambiguate same-DN CAs (e.g., RSA + ML-DSA CA rotation) by verifying the signature.
+    shortlist
+        .iter()
+        .copied()
+        .find(|c| verify_cert_signature(current, c).is_ok())
+        .or_else(|| shortlist.first().copied())
+}
 
 /// Follow `leaf.issuer_name` through `pool` until a self-signed certificate is reached.
 ///
@@ -23,11 +61,16 @@ pub fn issuer_chain_excluding_leaf<'a>(
     }
 
     let mut out: Vec<&'a Cert> = Vec::new();
-    let mut issuer_dn = leaf.issuer_name();
+    let mut visited = HashSet::new();
+    if let Ok(thumb) = cert_sha1_thumbprint(leaf) {
+        visited.insert(thumb);
+    }
+    let mut current = leaf;
     let mut steps = 0usize;
 
     loop {
-        let parent = pool.iter().find(|c| c.subject_name() == issuer_dn);
+        let issuer_dn = current.issuer_name();
+        let parent = select_issuer_candidate(current, pool);
 
         let parent = match parent {
             Some(p) => p,
@@ -49,6 +92,12 @@ pub fn issuer_chain_excluding_leaf<'a>(
             }
         };
 
+        if let Ok(thumb) = cert_sha1_thumbprint(parent)
+            && !visited.insert(thumb)
+        {
+            return Err(anyhow!("certificate chain too long (possible loop)"));
+        }
+
         out.push(parent);
         steps += 1;
         if steps > 32 {
@@ -67,7 +116,7 @@ pub fn issuer_chain_excluding_leaf<'a>(
             break;
         }
 
-        issuer_dn = parent.issuer_name();
+        current = parent;
     }
 
     Ok(out)
@@ -90,12 +139,25 @@ pub fn issuer_chain_excluding_leaf_online(
     }
 
     let mut out = Vec::new();
+    let mut visited = HashSet::new();
+    if let Ok(thumb) = cert_sha1_thumbprint(leaf) {
+        visited.insert(thumb);
+    }
+    let mut pool_thumbs: HashSet<[u8; 20]> = pool
+        .iter()
+        .filter_map(|c| cert_sha1_thumbprint(c).ok())
+        .collect();
     let mut current = leaf.clone();
     let mut steps = 0usize;
 
     loop {
         let issuer_dn = current.issuer_name();
-        if let Some(parent) = pool.iter().find(|c| c.subject_name() == issuer_dn).cloned() {
+        if let Some(parent) = select_issuer_candidate(&current, pool).cloned() {
+            if let Ok(thumb) = cert_sha1_thumbprint(&parent)
+                && !visited.insert(thumb)
+            {
+                return Err(anyhow!("certificate chain too long (possible loop)"));
+            }
             steps += 1;
             if steps > 32 {
                 return Err(anyhow!("certificate chain too long (possible loop)"));
@@ -120,8 +182,20 @@ pub fn issuer_chain_excluding_leaf_online(
 
         // Try AIA fetch before declaring failure
         let fetched = crate::online::issuer_candidates_from_aia(&current, online)?;
-        let matched = fetched.iter().any(|c| c.subject_name() == issuer_dn);
-        if fetched.is_empty() || !matched {
+        let mut added_matching = false;
+        for cert in fetched {
+            let is_match = cert.subject_name() == issuer_dn;
+            let is_new = cert_sha1_thumbprint(&cert)
+                .map(|t| pool_thumbs.insert(t))
+                .unwrap_or(true);
+            if is_new {
+                if is_match {
+                    added_matching = true;
+                }
+                pool.push(cert);
+            }
+        }
+        if !added_matching {
             // Check if the last cert we added has its thumbprint in the anchor store
             if let Some(store) = anchors
                 && let Some(last) = out.last()
@@ -135,7 +209,6 @@ pub fn issuer_chain_excluding_leaf_online(
                 issuer_dn
             ));
         }
-        pool.extend(fetched);
     }
 
     Ok(out)
@@ -175,6 +248,8 @@ pub fn verify_certificate_chain_to_anchors(
     }
     crate::online::check_revocation_chain(leaf, &chain, online)?;
     if leaf.subject_name() == leaf.issuer_name() && chain.is_empty() {
+        verify_self_issued_anchor_at(leaf, instant)
+            .map_err(|e| anyhow!("certificate chain verification: {e}"))?;
         return Ok(root);
     }
     let chain_refs: Vec<&Cert> = chain.iter().collect();
@@ -196,11 +271,31 @@ pub fn cert_is_ml_dsa_signed(cert: &Cert) -> bool {
 /// Equivalent to picky's `leaf.verifier().chain(chain).exact_date(instant).verify()` — which is used
 /// unchanged when no certificate is ML-DSA-signed — with ML-DSA-44/65/87 certificate signatures
 /// (RFC 9881) verified through [`crate::ml_dsa`] since picky has no ML-DSA verifier.
+fn check_cert_sig_alg_matches_tbs(cert: &Cert) -> Result<()> {
+    use der::Decode as _;
+    let cert_der = cert
+        .to_der()
+        .map_err(|e| anyhow!("encode certificate {}: {e}", cert.subject_name()))?;
+    let cert_x509 = x509_cert::Certificate::from_der(&cert_der)
+        .map_err(|e| anyhow!("decode certificate {}: {e}", cert.subject_name()))?;
+    if cert_x509.signature_algorithm != cert_x509.tbs_certificate.signature {
+        return Err(anyhow!(
+            "certificate {} signatureAlgorithm does not match tbsCertificate.signature",
+            cert.subject_name()
+        ));
+    }
+    Ok(())
+}
+
 pub fn verify_cert_chain_at(
     leaf: &Cert,
     chain: &[&Cert],
     instant: &picky::x509::date::UtcDate,
 ) -> Result<()> {
+    check_cert_sig_alg_matches_tbs(leaf)?;
+    for cert in chain {
+        check_cert_sig_alg_matches_tbs(cert)?;
+    }
     let any_ml_dsa =
         cert_is_ml_dsa_signed(leaf) || chain.iter().any(|cert| cert_is_ml_dsa_signed(cert));
     if !any_ml_dsa {
@@ -213,11 +308,19 @@ pub fn verify_cert_chain_at(
     }
 
     check_cert_validity_at(leaf, instant)?;
-    if chain.is_empty() && leaf.subject_name() == leaf.issuer_name() {
-        verify_cert_signature(leaf, leaf)?;
+    if chain.is_empty() {
+        if leaf.subject_name() == leaf.issuer_name() {
+            return verify_cert_signature(leaf, leaf);
+        }
+        return Err(anyhow!(
+            "certificate chain is empty for non-self-issued certificate {}",
+            leaf.subject_name()
+        ));
     }
     let mut current = leaf;
-    for (depth, parent) in chain.iter().copied().enumerate() {
+    // RFC 5280 §6.1.4(l): only non-self-issued intermediate CAs count toward pathLenConstraint.
+    let mut non_self_issued_intermediates = 0usize;
+    for parent in chain.iter().copied() {
         let constraints = parent
             .basic_constraints()
             .ok()
@@ -229,7 +332,7 @@ pub fn verify_cert_chain_at(
                     parent.subject_name()
                 ));
             }
-            (_, Some(pathlen)) if usize::from(pathlen) < depth => {
+            (_, Some(pathlen)) if usize::from(pathlen) < non_self_issued_intermediates => {
                 return Err(anyhow!(
                     "certificate chain exceeds path length constraint {pathlen} of {}",
                     parent.subject_name()
@@ -237,10 +340,39 @@ pub fn verify_cert_chain_at(
             }
             _ => {}
         }
+        check_ca_key_cert_sign(parent)?;
         check_cert_validity_at(parent, instant)?;
         parent.is_parent_of(current).map_err(|e| anyhow!("{e}"))?;
         verify_cert_signature(current, parent)?;
+        if parent.subject_name() != parent.issuer_name() {
+            non_self_issued_intermediates += 1;
+        }
         current = parent;
+    }
+    Ok(())
+}
+
+fn check_ca_key_cert_sign(parent: &Cert) -> Result<()> {
+    const KEY_USAGE_OID: der::asn1::ObjectIdentifier =
+        der::asn1::ObjectIdentifier::new_unwrap("2.5.29.15");
+    use der::Decode as _;
+    let der = parent
+        .to_der()
+        .map_err(|e| anyhow!("encode CA certificate {}: {e}", parent.subject_name()))?;
+    let x509 = x509_cert::Certificate::from_der(&der)
+        .map_err(|e| anyhow!("decode CA certificate {}: {e}", parent.subject_name()))?;
+    let Some(exts) = &x509.tbs_certificate.extensions else {
+        return Ok(());
+    };
+    for ext in exts.iter().filter(|e| e.extn_id == KEY_USAGE_OID) {
+        let ku = x509_cert::ext::pkix::KeyUsage::from_der(ext.extn_value.as_bytes())
+            .map_err(|e| anyhow!("CA {} keyUsage extension: {e}", parent.subject_name()))?;
+        if !ku.0.contains(x509_cert::ext::pkix::KeyUsages::KeyCertSign) {
+            return Err(anyhow!(
+                "issuer {} keyUsage does not assert keyCertSign",
+                parent.subject_name()
+            ));
+        }
     }
     Ok(())
 }
@@ -276,12 +408,20 @@ fn check_cert_validity_at(cert: &Cert, instant: &picky::x509::date::UtcDate) -> 
 /// Verify `cert`'s signature with `issuer`'s public key (ML-DSA through [`crate::ml_dsa`], other
 /// algorithms through picky).
 pub fn verify_cert_signature(cert: &Cert, issuer: &Cert) -> Result<()> {
+    use der::Decode as _;
     let cert_der = cert
         .to_der()
         .map_err(|e| anyhow!("encode certificate {}: {e}", cert.subject_name()))?;
     let parts = crate::ml_dsa::split_signed_structure(&cert_der)?;
+    let cert_x509 = x509_cert::Certificate::from_der(&cert_der)
+        .map_err(|e| anyhow!("decode certificate {}: {e}", cert.subject_name()))?;
+    if cert_x509.signature_algorithm != cert_x509.tbs_certificate.signature {
+        return Err(anyhow!(
+            "certificate {} signatureAlgorithm does not match tbsCertificate.signature",
+            cert.subject_name()
+        ));
+    }
     if crate::ml_dsa::is_ml_dsa_oid(&parts.signature_algorithm.oid) {
-        use der::Decode as _;
         let issuer_der = issuer
             .to_der()
             .map_err(|e| anyhow!("encode issuer certificate {}: {e}", issuer.subject_name()))?;

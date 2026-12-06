@@ -1840,8 +1840,9 @@ impl CodeSigner {
                 std::fs::read(cert).with_context(|| format!("read {}", cert.display()))?;
             let signer_cert = rdp::parse_certificate(&cert_bytes)
                 .with_context(|| format!("parse signer certificate {}", cert.display()))?;
-            let key_bytes =
-                std::fs::read(key).with_context(|| format!("read {}", key.display()))?;
+            let key_bytes = ZeroizingBytes(
+                std::fs::read(key).with_context(|| format!("read {}", key.display()))?,
+            );
             let private_key =
                 psign_signing::LocalSigningKey::from_pem_or_der(&key_bytes, &signer_cert)
                     .with_context(|| format!("parse private key {}", key.display()))?;
@@ -1977,8 +1978,9 @@ impl CodeSigner {
             let cert_der = signer_cert
                 .to_der()
                 .context("encode signer certificate DER")?;
-            let key_bytes =
-                std::fs::read(key).with_context(|| format!("read {}", key.display()))?;
+            let key_bytes = ZeroizingBytes(
+                std::fs::read(key).with_context(|| format!("read {}", key.display()))?,
+            );
             let private_key =
                 psign_signing::LocalSigningKey::from_pem_or_der(&key_bytes, &signer_cert)
                     .with_context(|| format!("parse private key {}", key.display()))?
@@ -2005,8 +2007,9 @@ impl CodeSigner {
             let key = &paths.key;
             let cert_bytes =
                 std::fs::read(cert).with_context(|| format!("read {}", cert.display()))?;
-            let key_bytes =
-                std::fs::read(key).with_context(|| format!("read {}", key.display()))?;
+            let key_bytes = ZeroizingBytes(
+                std::fs::read(key).with_context(|| format!("read {}", key.display()))?,
+            );
             let signer_cert = rdp::parse_certificate(&cert_bytes)
                 .with_context(|| format!("parse signer certificate {}", cert.display()))?;
             let private_key =
@@ -2295,16 +2298,64 @@ fn resolve_code_signer(args: &CodeArgs) -> Result<CodeSigner> {
     unreachable!("provider_count checked above");
 }
 
+struct ZeroizingBytes(Vec<u8>);
+
+impl std::ops::Deref for ZeroizingBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Drop for ZeroizingBytes {
+    fn drop(&mut self) {
+        for b in &mut self.0 {
+            // SAFETY: `b` is a valid, aligned mutable reference to a `u8` owned by `self.0`.
+            unsafe { std::ptr::write_volatile(b, 0) };
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 fn write_temp_signer_material(cert_der: Vec<u8>, key_pem: Vec<u8>) -> Result<CodeSignerPaths> {
+    let key_pem = ZeroizingBytes(key_pem);
     let dir = unique_code_signer_temp_dir()?;
     std::fs::create_dir_all(&dir)
         .with_context(|| format!("create signer material temp directory {}", dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
     let cert = dir.join("signer.der");
     let key = dir.join("signer.key");
-    std::fs::write(&cert, cert_der)
-        .with_context(|| format!("write temporary signer certificate {}", cert.display()))?;
-    std::fs::write(&key, key_pem)
-        .with_context(|| format!("write temporary signer key {}", key.display()))?;
+    let write_all = || -> Result<()> {
+        std::fs::write(&cert, cert_der)
+            .with_context(|| format!("write temporary signer certificate {}", cert.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&key)
+                .with_context(|| format!("create temporary signer key {}", key.display()))?;
+            f.write_all(&key_pem)
+                .with_context(|| format!("write temporary signer key {}", key.display()))?;
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::write(&key, &*key_pem)
+                .with_context(|| format!("write temporary signer key {}", key.display()))?;
+        }
+        Ok(())
+    };
+    if let Err(err) = write_all() {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(err);
+    }
     Ok(CodeSignerPaths {
         cert,
         key,
@@ -2313,11 +2364,16 @@ fn write_temp_signer_material(cert_der: Vec<u8>, key_pem: Vec<u8>) -> Result<Cod
 }
 
 fn unique_code_signer_temp_dir() -> Result<PathBuf> {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|e| anyhow!("system clock before Unix epoch: {e}"))?
         .as_nanos();
-    Ok(std::env::temp_dir().join(format!("psign-code-signer-{}-{nanos}", std::process::id())))
+    let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Ok(std::env::temp_dir().join(format!(
+        "psign-code-signer-{}-{nanos}-{seq}",
+        std::process::id()
+    )))
 }
 
 #[cfg(feature = "azure-kv-sign")]

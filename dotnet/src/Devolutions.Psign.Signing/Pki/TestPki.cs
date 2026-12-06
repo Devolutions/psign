@@ -56,15 +56,25 @@ public readonly record struct TestPkiKeyAlgorithm
         null => "rsa",
         MlDsaParameterSet.MlDsa44 => "ml-dsa-44",
         MlDsaParameterSet.MlDsa65 => "ml-dsa-65",
-        _ => "ml-dsa-87",
+        MlDsaParameterSet.MlDsa87 => "ml-dsa-87",
+        _ => throw new ArgumentOutOfRangeException(nameof(MlDsa)),
     };
 
     /// <summary>Pure ML-DSA with <paramref name="set"/>.</summary>
-    public static TestPkiKeyAlgorithm FromMlDsa(MlDsaParameterSet set) => new(set);
+    public static TestPkiKeyAlgorithm FromMlDsa(MlDsaParameterSet set)
+    {
+        _ = MlDsaX509.Name(set);
+        return new(set);
+    }
 
     /// <summary>Parse <c>rsa</c> or an ML-DSA name (see <see cref="MlDsaX509.FromName"/>); Rust <c>FromStr</c>.</summary>
     public static TestPkiKeyAlgorithm Parse(string value)
     {
+        if (value is null)
+        {
+            throw new PsignException("unsupported key algorithm ''; supported values are rsa, ml-dsa-44, ml-dsa-65, ml-dsa-87");
+        }
+
         var trimmed = value.Trim();
         if (trimmed.Equals("rsa", StringComparison.OrdinalIgnoreCase))
         {
@@ -77,8 +87,12 @@ public readonly record struct TestPkiKeyAlgorithm
     }
 
     /// <summary>Algorithm of PKCS#8 key material (RSA or ML-DSA).</summary>
-    public static TestPkiKeyAlgorithm Of(PrivateKeyMaterial key) =>
-        key.MlDsaKey is { } mlDsa ? FromMlDsa(mlDsa.ParameterSet) : Rsa;
+    public static TestPkiKeyAlgorithm Of(PrivateKeyMaterial key) => key.Algorithm switch
+    {
+        PrivateKeyAlgorithm.MlDsa => FromMlDsa(key.MlDsaKey!.ParameterSet),
+        PrivateKeyAlgorithm.Rsa => Rsa,
+        _ => throw new PsignException($"unsupported test PKI private key algorithm {key.AlgorithmOid} (expected RSA or ML-DSA)"),
+    };
 
     public override string ToString() => Name;
 }
@@ -233,7 +247,7 @@ public static class TestPki
     public static CaIssuerMaterial LoadTestCaIssuerFromPfx(byte[] pfx, string password)
     {
         var parsed = Pkcs12Identity.Parse(pfx, password);
-        return BuildTestCaIssuer(parsed.SignerCertificateDer, Encoding.ASCII.GetBytes(parsed.PrivateKeyPem), parsed.ChainCertificatesDer.ToList());
+        return BuildCaIssuerMaterial(parsed.SignerCertificateDer, parsed.PrivateKey, parsed.ChainCertificatesDer.ToList());
     }
 
     /// <summary>
@@ -325,7 +339,33 @@ public static class TestPki
             throw new PsignException($"issuer certificate '{DistinguishedName.FormatWindows(cert.Subject)}' is not a CA certificate (BasicConstraints CA=true required)");
         }
 
+        EnsureCaKeyCertSign(cert);
         return cert;
+    }
+
+    private static void EnsureCaKeyCertSign(CertificateInfo cert)
+    {
+        foreach (var ext in cert.Extensions.Where(e => e.Oid == OidKeyUsage))
+        {
+            var r = new System.Formats.Asn1.AsnReader(ext.Value, System.Formats.Asn1.AsnEncodingRules.DER);
+            byte[] bits;
+            int unusedBits;
+            try
+            {
+                bits = r.ReadBitString(out unusedBits);
+                r.ThrowIfNotEmpty();
+            }
+            catch (System.Formats.Asn1.AsnContentException e)
+            {
+                throw new PsignException($"issuer certificate '{DistinguishedName.FormatWindows(cert.Subject)}' has malformed KeyUsage extension: {e.Message}");
+            }
+
+            bool hasKeyCertSign = bits.Length > 0 && (bits.Length * 8 - unusedBits) > KuKeyCertSign && (bits[0] & 0x04) != 0;
+            if (!hasKeyCertSign)
+            {
+                throw new PsignException($"issuer certificate '{DistinguishedName.FormatWindows(cert.Subject)}' KeyUsage does not assert keyCertSign");
+            }
+        }
     }
 
     /// <summary>CA material from an already-parsed RSA or ML-DSA key (used by <see cref="GeneratedCertMaterial.AsIssuer"/>).</summary>
@@ -369,11 +409,10 @@ public static class TestPki
         }
 
         var subject = DistinguishedName.Parse(spec.Subject);
-        var (key, spki) = GenerateKey(keyAlgorithm, spec.KeyBits);
-
         var now = UtcNow();
         var notBefore = now - NotBeforeClockSkew;
         var notAfter = AddValidityDays(now, spec.ValidityDays);
+        var (key, spki) = GenerateKey(keyAlgorithm, spec.KeyBits);
 
         var extensions = new List<byte[]>
         {
@@ -427,8 +466,8 @@ public static class TestPki
             }
         }
 
-        var (key, spki) = GenerateKey(keyAlgorithm, spec.KeyBits);
         var (notBefore, notAfter) = LeafValidityClampedToCa(ca, spec.ValidityDays);
+        var (key, spki) = GenerateKey(keyAlgorithm, spec.KeyBits);
 
         var extensions = new List<byte[]>
         {
@@ -440,8 +479,7 @@ public static class TestPki
         };
 
         var certDer = BuildAndSign(ca.Certificate.Subject, subject, notBefore, notAfter, spki, extensions, ca.PrivateKey);
-        var chain = new List<byte[]> { ca.CertificateDer };
-        chain.AddRange(ca.ExtraChainCertificatesDer);
+        var chain = DedupChainCerts(certDer, [ca.CertificateDer, .. ca.ExtraChainCertificatesDer]);
         return Finalize(certDer, key, chain, ekuOids, [], []);
     }
 
@@ -529,15 +567,34 @@ public static class TestPki
     /// </summary>
     public static byte[] EncodePfxDer(GeneratedCertMaterial material, string password)
     {
+        material.PrivateKey.EnsureMatchesCertificate(material.Certificate);
         var localKeyId = SHA1.HashData(material.Certificate.PublicKey);
-        return Pkcs12Writer.Encode(material.CertificateDer, material.PrivateKey, material.ChainCertificatesDer, localKeyId, password);
+        var chain = DedupChainCerts(material.CertificateDer, material.ChainCertificatesDer);
+        return Pkcs12Writer.Encode(material.CertificateDer, material.PrivateKey, chain, localKeyId, password);
     }
 
     /// <summary>Encode a certificate, key and chain as PKCS#12 (same format as <see cref="EncodePfxDer(GeneratedCertMaterial, string)"/>).</summary>
     public static byte[] EncodePfxDer(byte[] certificateDer, PrivateKeyMaterial key, IEnumerable<byte[]> chainCertificatesDer, string password)
     {
         var cert = CertificateInfo.Parse(certificateDer);
-        return Pkcs12Writer.Encode(certificateDer, key, chainCertificatesDer, SHA1.HashData(cert.PublicKey), password);
+        key.EnsureMatchesCertificate(cert);
+        var chain = DedupChainCerts(certificateDer, chainCertificatesDer);
+        return Pkcs12Writer.Encode(certificateDer, key, chain, SHA1.HashData(cert.PublicKey), password);
+    }
+
+    private static List<byte[]> DedupChainCerts(byte[] leafDer, IEnumerable<byte[]> chainCertsDer)
+    {
+        var seen = new HashSet<string>(StringComparer.Ordinal) { Convert.ToBase64String(leafDer) };
+        var result = new List<byte[]>();
+        foreach (var der in chainCertsDer)
+        {
+            if (seen.Add(Convert.ToBase64String(der)))
+            {
+                result.Add(der);
+            }
+        }
+
+        return result;
     }
 
     /// <summary>Encode DER certificates as a PEM bundle (Rust <c>encode_pem_certificate_bundle</c>).</summary>
@@ -561,13 +618,13 @@ public static class TestPki
         }
 
         var seq = Der.First(bc.Value);
-        if (seq is null || seq.Value.Tag != 0x30)
+        if (seq is null || seq.Value.Tag != 0x30 || seq.Value.End != bc.Value.Length)
         {
             return false;
         }
 
         var children = Der.Children(bc.Value, seq.Value);
-        return children is { Count: > 0 } && children[0].Tag == 0x01 && children[0].Value(bc.Value) is [not 0];
+        return children is { Count: >= 1 and <= 2 } && children[0].Tag == 0x01 && children[0].Value(bc.Value) is [not 0];
     }
 
     /// <summary>Generate a key (Rust <c>TestPkiPrivateKey::generate</c>) and its DER <c>SubjectPublicKeyInfo</c>.</summary>
@@ -610,8 +667,13 @@ public static class TestPki
 
     private static byte[] SpkiPublicKeyBits(byte[] spki)
     {
-        var outer = Der.First(spki) ?? throw new PsignException("malformed SubjectPublicKeyInfo");
-        var children = Der.Children(spki, outer);
+        var outer = Der.First(spki);
+        if (outer is null || outer.Value.Tag != 0x30 || outer.Value.End != spki.Length)
+        {
+            throw new PsignException("malformed SubjectPublicKeyInfo");
+        }
+
+        var children = Der.Children(spki, outer.Value);
         if (children is not { Count: 2 } || children[1].Tag != 0x03)
         {
             throw new PsignException("malformed SubjectPublicKeyInfo");
@@ -674,6 +736,11 @@ public static class TestPki
         var notBefore = desiredNotBefore > caNotBefore ? desiredNotBefore : caNotBefore;
         var desiredNotAfter = AddValidityDays(now, validityDays);
         var notAfter = desiredNotAfter < caNotAfter ? desiredNotAfter : caNotAfter;
+        if (TruncateSeconds(notAfter) <= TruncateSeconds(notBefore))
+        {
+            throw new PsignException($"CA certificate validity window cannot cover the requested leaf validity (ca not_before={Asn1Time.Rfc3339(caNotBefore)}, not_after={Asn1Time.Rfc3339(caNotAfter)})");
+        }
+
         return (notBefore, notAfter);
     }
 

@@ -1989,7 +1989,9 @@ fn timestamp_pkcs7_der_rfc3161(
     timestamp_digest: HashAlg,
     timestamp_attribute: Rfc3161TimestampAttribute,
 ) -> Result<Vec<u8>> {
-    let sd = pkcs7::parse_pkcs7_signed_data_der(pkcs7_der).context("parse PKCS#7 SignedData")?;
+    let normalized = psign_core::pkcs7_wire::normalize_pkcs7_der_for_authenticode(pkcs7_der);
+    let sd = pkcs7::parse_pkcs7_signed_data_der(normalized.as_ref())
+        .context("parse PKCS#7 SignedData")?;
     let signer = sd
         .signer_infos
         .0
@@ -5189,6 +5191,19 @@ where
             artifact_signing,
             output,
         } => {
+            match (&timestamp_url, &timestamp_digest) {
+                (Some(_), None) => {
+                    return Err(anyhow!(
+                        "portable sign-cab requires --timestamp-digest with --timestamp-url"
+                    ));
+                }
+                (None, Some(_)) => {
+                    return Err(anyhow!(
+                        "portable sign-cab requires --timestamp-url with --timestamp-digest"
+                    ));
+                }
+                _ => {}
+            }
             let cab = std::fs::read(&path).with_context(|| format!("read {}", path.display()))?;
             let has_artifact = artifact_signing_requested(&artifact_signing);
             if has_artifact && (cert.is_some() || key.is_some()) {
@@ -5278,6 +5293,19 @@ where
             artifact_signing,
             output,
         } => {
+            match (&timestamp_url, &timestamp_digest) {
+                (Some(_), None) => {
+                    return Err(anyhow!(
+                        "portable sign-msi requires --timestamp-digest with --timestamp-url"
+                    ));
+                }
+                (None, Some(_)) => {
+                    return Err(anyhow!(
+                        "portable sign-msi requires --timestamp-url with --timestamp-digest"
+                    ));
+                }
+                _ => {}
+            }
             let msi = std::fs::read(&path).with_context(|| format!("read {}", path.display()))?;
             let digest_algorithm: pkcs7::AuthenticodeSigningDigest = digest.into();
             let prepared = msi_digest::prepare_msi_for_authenticode_signing(
@@ -5374,6 +5402,19 @@ where
             artifact_signing,
             output,
         } => {
+            match (&timestamp_url, &timestamp_digest) {
+                (Some(_), None) => {
+                    return Err(anyhow!(
+                        "portable sign-catalog requires --timestamp-digest with --timestamp-url"
+                    ));
+                }
+                (None, Some(_)) => {
+                    return Err(anyhow!(
+                        "portable sign-catalog requires --timestamp-url with --timestamp-digest"
+                    ));
+                }
+                _ => {}
+            }
             let mut subjects = Vec::with_capacity(files.len());
             for file in &files {
                 let name = file
@@ -6118,6 +6159,12 @@ where
                 std::fs::read(&cert).with_context(|| format!("read {}", cert.display()))?;
             let signer_cert = rdp::parse_certificate(&cert_bytes)
                 .with_context(|| format!("parse signer certificate {}", cert.display()))?;
+            if let Some(set) = psign_core::ml_dsa::certificate_parameter_set(&signer_cert) {
+                return Err(anyhow!(
+                    "{} keys sign the full DER signed attributes (pure ML-DSA); prehash signing is not supported for ML-DSA certificates",
+                    set.name()
+                ));
+            }
             let prehash = pkcs7_id_data_remote_prehash(
                 &content,
                 algorithm.into(),
@@ -6734,6 +6781,8 @@ where
             outputs,
         } => {
             ensure_test_pki_outputs(&outputs, "issue-code-signing-cert")?;
+            let parsed_key_algorithm: psign_signing::test_pki::TestPkiKeyAlgorithm =
+                key_algorithm.parse()?;
             let ca_material = load_test_pki_ca_input(&ca).context("load issuing CA")?;
             let material = psign_signing::test_pki::issue_code_signing_cert_with_key_algorithm(
                 &ca_material,
@@ -6743,7 +6792,7 @@ where
                     key_bits,
                     extra_eku_oids,
                 },
-                key_algorithm.parse()?,
+                parsed_key_algorithm,
             )
             .context("issue-code-signing-cert")?;
             write_and_print_test_pki_material(&material, &outputs)?;

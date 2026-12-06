@@ -93,21 +93,27 @@ public static class ZipAuthenticode
     public static string ZipAuthenticodeDigestString(ReadOnlySpan<byte> bytes) =>
         Sha256DigestPrefix + Hex.Lower(ComputeZipAuthenticodeDigest(bytes));
 
-    /// <summary>First trimmed comment line starting with <c>ZipAuthenticode=</c> (Rust <c>signature_comment_line</c>).</summary>
+    /// <summary>Single trimmed comment line starting with <c>ZipAuthenticode=</c> (Rust <c>signature_comment_line</c>).</summary>
     public static string SignatureCommentLine(ReadOnlySpan<byte> bytes)
     {
         var comment = ZipComment(bytes);
         var text = RustText.FromUtf8Strict(comment, "ZIP comment is not UTF-8");
+        string? found = null;
         foreach (var line in RustText.Lines(text))
         {
             var trimmed = line.Trim();
             if (trimmed.StartsWith(ZipAuthenticodePrefix, StringComparison.Ordinal))
             {
-                return trimmed;
+                if (found is not null)
+                {
+                    throw new PsignException($"ZIP comment contains multiple {ZipAuthenticodePrefix} lines");
+                }
+
+                found = trimmed;
             }
         }
 
-        throw new PsignException("ZIP Authenticode signature comment not found");
+        return found ?? throw new PsignException("ZIP Authenticode signature comment not found");
     }
 
     /// <summary>True for <c>sha256:</c> followed by exactly 64 ASCII hex digits (either case).</summary>
@@ -224,6 +230,7 @@ public static class ZipAuthenticode
         }
 
         bool inBlock = false;
+        bool sawEnd = false;
         var pkcs7Base64 = new StringBuilder();
         while (lines.MoveNext())
         {
@@ -236,13 +243,24 @@ public static class ZipAuthenticode
 
             if (trimmed == EndSigBlock)
             {
-                break;
+                if (inBlock)
+                {
+                    sawEnd = true;
+                    break;
+                }
+
+                continue;
             }
 
             if (inBlock && trimmed.StartsWith("# ", StringComparison.Ordinal))
             {
                 pkcs7Base64.Append(trimmed[2..].Trim());
             }
+        }
+
+        if (!inBlock || !sawEnd)
+        {
+            throw new PsignException("signed ZIP .sig.ps1 is missing a complete signature block");
         }
 
         var line = $"{ZipAuthenticodePrefix}{RustText.ToAsciiLowercase(digest)},{pkcs7Base64}";

@@ -209,6 +209,22 @@ public static class NuGetPackage
             throw new PsignException($"{PackageSignatureFileName} must be the last local file entry");
         }
 
+        if (signatureLocalOffset + 30 > bytes.Length || BinaryPrimitives.ReadUInt32LittleEndian(bytes.AsSpan((int)signatureLocalOffset)) != 0x04034b50)
+        {
+            throw new PsignException($"{PackageSignatureFileName} local file header signature is invalid");
+        }
+
+        int localNameLen = Le16(bytes, (int)signatureLocalOffset + 26);
+        if (signatureLocalOffset + 30 + localNameLen > bytes.Length)
+        {
+            throw new PsignException($"truncated local file header for {PackageSignatureFileName}");
+        }
+
+        if (!bytes.AsSpan((int)signatureLocalOffset + 30, localNameLen).SequenceEqual(Encoding.ASCII.GetBytes(PackageSignatureFileName)))
+        {
+            throw new PsignException($"local file header at signature offset does not match {PackageSignatureFileName}");
+        }
+
         int keptCdSize = records[signatureIndex].Pos - (int)cdOffset;
         using var output = new MemoryStream();
         output.Write(bytes, 0, (int)signatureLocalOffset);
@@ -288,6 +304,11 @@ public static class NuGetPackage
             var (key, value) = SplitSignatureContentPair(line);
             if (key == "Version")
             {
+                if (version is not null)
+                {
+                    throw new PsignException("NuGet signature content has duplicate Version");
+                }
+
                 version = value;
             }
         }
@@ -302,12 +323,18 @@ public static class NuGetPackage
             throw new PsignException($"unsupported NuGet signature content version {version}; expected {SignatureContentVersion}");
         }
 
+        NuGetSignatureContent? found = null;
         foreach (var line in RustLines(hashSection).Where(l => l.Length > 0))
         {
             var (key, value) = SplitSignatureContentPair(line);
             if (key.EndsWith("-Hash", StringComparison.Ordinal)
                 && NuGetHashAlgorithmExtensions.FromOid(key[..^"-Hash".Length]) is { } hashAlgorithm)
             {
+                if (found is not null)
+                {
+                    throw new PsignException("NuGet signature content contains multiple package hash properties");
+                }
+
                 byte[] packageHash;
                 try
                 {
@@ -323,11 +350,11 @@ public static class NuGetPackage
                     throw new PsignException("NuGet signature content package hash is empty");
                 }
 
-                return new NuGetSignatureContent(hashAlgorithm, packageHash);
+                found = new NuGetSignatureContent(hashAlgorithm, packageHash);
             }
         }
 
-        throw new PsignException("NuGet signature content does not contain a supported package hash property");
+        return found ?? throw new PsignException("NuGet signature content does not contain a supported package hash property");
     }
 
     /// <summary>Rust <c>verify_unsigned_package_signature_content_path</c>.</summary>

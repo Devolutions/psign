@@ -6,7 +6,7 @@ use crate::artifact_signing::{
     artifact_signing_identity_from_certificate, verify_artifact_signing_pkcs7_with_details,
 };
 use crate::chain::{issuer_chain_excluding_leaf, merge_unique_certs, terminal_root_cert};
-use crate::pe_digest::{PeAuthenticodeHashKind, pe_authenticode_digest};
+use crate::pe_digest::pe_authenticode_digest;
 use crate::pkcs7_wire::normalize_pkcs7_der_for_authenticode;
 use crate::policy::{AuthenticodeTrustPolicy, OnlineTrustOptions};
 use crate::trust_pkcs7::{Pkcs7DigestBinding, verify_pkcs7_trust_with_binding_chain};
@@ -14,6 +14,7 @@ use crate::verification_instant::resolve_verification_instant_for_pkcs7_with_tru
 use crate::verify_pe::for_each_pe_pkcs7_signed_data;
 use anyhow::{Context, Result, anyhow};
 use der::Decode;
+use der::Encode as _;
 use picky::x509::certificate::Cert;
 use picky::x509::date::UtcDate;
 use picky::x509::pkcs7::authenticode::AuthenticodeSignature;
@@ -257,6 +258,7 @@ pub fn trust_verify_pe_bytes(
     pe_bytes: &[u8],
     opts: &TrustVerifyPeOptions,
 ) -> Result<TrustVerifyPeReport> {
+    crate::pe_embed::pe_validate_attribute_certificate_table_alignment(pe_bytes)?;
     let (anchor_store, anchor_certs) = trust_material_for(opts)?;
     let mut report = TrustVerifyPeReport::new(&anchor_store);
 
@@ -285,12 +287,11 @@ fn verify_one_pkcs7(
     report: &mut TrustVerifyPeReport,
 ) -> Result<()> {
     let normalized = normalize_pkcs7_der_for_authenticode(pkcs7_der);
-    let sig_authenticode = authenticode::AuthenticodeSignature::from_bytes(normalized.as_ref())
-        .map_err(|e| anyhow!("authenticode-rs PKCS#7 parse (digest probe): {e}"))?;
-    let embedded_digest = sig_authenticode.digest();
-    let kind = PeAuthenticodeHashKind::from_digest_byte_len(embedded_digest.len())?;
+    let (kind, embedded_digest) =
+        crate::pkcs7::spc_indirect_digest_and_kind(normalized.as_ref())
+            .map_err(|e| anyhow!("authenticode-rs PKCS#7 parse (digest probe): {e}"))?;
     let pe_digest = pe_authenticode_digest(pe_bytes, kind)?;
-    if pe_digest.as_slice() != embedded_digest {
+    if pe_digest.as_slice() != embedded_digest.as_slice() {
         return Err(anyhow!(
             "PE digest mismatch before trust checks for PKCS#7 index {pkcs7_index}"
         ));
@@ -310,17 +311,55 @@ fn verify_one_pkcs7(
 
 /// Extract the terminal root [`Cert`] from a PKCS#7 **`SignedData`** blob using only certs embedded in that PKCS#7.
 ///
-/// Same chain walk as [`pe_first_pkcs7_terminal_root`], but accepts raw PKCS#7 DER (e.g. extracted CAB/MSI/CMS).
+/// Same chain walk as [`pe_first_pkcs7_terminal_root`], but accepts raw PKCS#7 DER (e.g. extracted CAB/MSI/CMS),
+/// including pure ML-DSA and non-picky CMS structures.
 pub fn pkcs7_signed_data_der_terminal_root(pkcs7_der: &[u8]) -> Result<Cert> {
-    let picky_sig =
-        AuthenticodeSignature::from_der(pkcs7_der).map_err(|e| anyhow!("picky PKCS#7: {e}"))?;
-    let embedded = picky_sig.0.decode_certificates();
-    let merged = merge_unique_certs(embedded, std::iter::empty())?;
-    let leaf = picky_sig
-        .signing_certificate(&merged)
+    let normalized = normalize_pkcs7_der_for_authenticode(pkcs7_der);
+    let slice = normalized.as_ref();
+    if !crate::pkcs7::pkcs7_der_has_ml_dsa_signer(slice)
+        && let Ok(picky_sig) = AuthenticodeSignature::from_der(slice)
+    {
+        let embedded = picky_sig.0.decode_certificates();
+        let merged = merge_unique_certs(embedded, std::iter::empty())?;
+        let leaf = picky_sig
+            .signing_certificate(&merged)
+            .map_err(|e| anyhow!("resolve signing certificate: {e}"))?;
+        let chain_vec = issuer_chain_excluding_leaf(leaf, &merged, None)?;
+        let root = terminal_root_cert(leaf, &chain_vec);
+        return Ok(root.clone());
+    }
+
+    let sd = crate::pkcs7::parse_pkcs7_signed_data_der(slice)
+        .map_err(|e| anyhow!("CMS PKCS#7 decode: {e}"))?;
+    let si = sd
+        .signer_infos
+        .0
+        .as_slice()
+        .first()
+        .ok_or_else(|| anyhow!("SignedData has no SignerInfo"))?;
+    let x509_leaf = crate::pkcs7::signed_data_certificate_for_signer_identifier(&sd, &si.sid)
         .map_err(|e| anyhow!("resolve signing certificate: {e}"))?;
-    let chain_vec = issuer_chain_excluding_leaf(leaf, &merged, None)?;
-    let root = terminal_root_cert(leaf, &chain_vec);
+    let leaf_der = x509_leaf
+        .to_der()
+        .map_err(|e| anyhow!("encode signer certificate: {e}"))?;
+    let leaf = Cert::from_der(&leaf_der).map_err(|e| anyhow!("picky signer certificate: {e}"))?;
+    let mut embedded = Vec::new();
+    if let Some(set) = &sd.certificates {
+        for choice in set.0.iter() {
+            let cms::cert::CertificateChoices::Certificate(cert) = choice else {
+                continue;
+            };
+            let der = cert
+                .to_der()
+                .map_err(|e| anyhow!("encode embedded certificate: {e}"))?;
+            embedded.push(
+                Cert::from_der(&der).map_err(|e| anyhow!("picky embedded certificate: {e}"))?,
+            );
+        }
+    }
+    let merged = merge_unique_certs(embedded, std::iter::empty())?;
+    let chain_vec = issuer_chain_excluding_leaf(&leaf, &merged, None)?;
+    let root = terminal_root_cert(&leaf, &chain_vec);
     Ok(root.clone())
 }
 

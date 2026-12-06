@@ -100,34 +100,20 @@ public static class Pkcs7Wire
         }
 
         var explicitChildren = Der.Children(d, explicitTlv);
-        if (explicitChildren is null || explicitChildren.Count < 1 || explicitChildren[0].Tag != 0x30)
+        if (explicitChildren is null || explicitChildren.Count != 1 || explicitChildren[0].Tag != 0x30)
         {
             return null;
         }
 
         var signedData = explicitChildren[0];
         var signedChildren = Der.Children(d, signedData);
-        if (signedChildren is null)
+        if (signedChildren is null || signedChildren.Count <= 3 || signedChildren[3].Tag != 0xA0)
         {
             return null;
         }
 
-        DerTlv? certificates = null;
-        foreach (var child in signedChildren.Skip(3))
-        {
-            if (child.Tag == 0xA0)
-            {
-                certificates = child;
-                break;
-            }
-        }
-
-        if (certificates is null)
-        {
-            return null;
-        }
-
-        var certChildren = Der.Children(d, certificates.Value);
+        var certificates = signedChildren[3];
+        var certChildren = Der.Children(d, certificates);
         if (certChildren is null)
         {
             return null;
@@ -154,8 +140,8 @@ public static class Pkcs7Wire
             return null;
         }
 
-        var certsDeduped = Der.EncodeTlv(certificates.Value.Tag, content.ToArray());
-        var signedDeduped = ReplaceChild(d, signedData, certificates.Value, certsDeduped);
+        var certsDeduped = Der.EncodeTlv(certificates.Tag, content.ToArray());
+        var signedDeduped = ReplaceChild(d, signedData, certificates, certsDeduped);
         var explicitDeduped = ReplaceChild(d, explicitTlv, signedData, signedDeduped);
         return ReplaceChild(d, outer.Value, explicitTlv, explicitDeduped);
     }

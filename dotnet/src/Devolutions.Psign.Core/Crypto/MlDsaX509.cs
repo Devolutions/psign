@@ -1,11 +1,12 @@
+using System.Formats.Asn1;
 using Devolutions.Psign.Core.Asn1;
 using Devolutions.Psign.Core.Cms;
 
 namespace Devolutions.Psign.Core.Crypto;
 
 /// <summary>
-/// Raw pieces of a signed X.509 structure (<c>Certificate</c>, <c>CertificateList</c>, <c>BasicOCSPResponse</c>): the
-/// exact to-be-signed TLV octets, the signature algorithm and the signature bits (Rust <c>ml_dsa::SignedStructureParts</c>).
+/// Raw pieces of a signed three-element X.509 structure (<c>Certificate</c> or <c>CertificateList</c>): the exact
+/// to-be-signed TLV octets, the signature algorithm and the signature bits (Rust <c>ml_dsa::SignedStructureParts</c>).
 /// </summary>
 public sealed record MlDsaSignedStructureParts(byte[] Tbs, AlgorithmIdentifier SignatureAlgorithm, byte[] Signature);
 
@@ -22,17 +23,23 @@ public static class MlDsaX509
     public static IReadOnlyList<MlDsaParameterSet> All { get; } = [MlDsaParameterSet.MlDsa44, MlDsaParameterSet.MlDsa65, MlDsaParameterSet.MlDsa87];
 
     /// <summary>Map an <c>AlgorithmIdentifier.algorithm</c> OID (dotted decimal) to a parameter set.</summary>
-    public static MlDsaParameterSet? FromOid(string oid) => MlDsa.TryGetParameterSet(oid.Trim(), out var set) ? set : null;
+    public static MlDsaParameterSet? FromOid(string? oid) =>
+        oid is not null && MlDsa.TryGetParameterSet(oid.Trim(), out var set) ? set : null;
 
     /// <summary>Whether <paramref name="oid"/> is one of the pure ML-DSA OIDs.</summary>
-    public static bool IsMlDsaOid(string oid) => FromOid(oid) is not null;
+    public static bool IsMlDsaOid(string? oid) => FromOid(oid) is not null;
 
     /// <summary>
     /// Parse a user-facing name: <c>ML-DSA-65</c>, <c>mldsa65</c>, <c>ML-DSA:65</c> (AD CS template spelling),
     /// <c>ml_dsa_65</c>, or the bare level <c>65</c> (case-insensitive).
     /// </summary>
-    public static MlDsaParameterSet? FromName(string name)
+    public static MlDsaParameterSet? FromName(string? name)
     {
+        if (name is null)
+        {
+            return null;
+        }
+
         var normalized = new string(name.Trim().Where(c => c is not ('-' or '_' or ':' or ' ')).ToArray()).ToLowerInvariant();
         return normalized switch
         {
@@ -51,7 +58,8 @@ public static class MlDsaX509
     {
         MlDsaParameterSet.MlDsa44 => 2,
         MlDsaParameterSet.MlDsa65 => 3,
-        _ => 5,
+        MlDsaParameterSet.MlDsa87 => 5,
+        _ => throw new ArgumentOutOfRangeException(nameof(set)),
     };
 
     /// <summary><c>AlgorithmIdentifier</c> with absent parameters (RFC 9881 §2).</summary>
@@ -86,27 +94,26 @@ public static class MlDsaX509
     /// <summary>ML-DSA parameter set of a DER <c>SubjectPublicKeyInfo</c>, if it carries an ML-DSA key.</summary>
     public static MlDsaParameterSet? SpkiParameterSet(ReadOnlySpan<byte> spkiDer)
     {
-        var (alg, _) = TrySplitSpki(spkiDer);
+        var (alg, _, _) = TrySplitSpki(spkiDer);
         return alg is null ? null : FromOid(alg.Oid);
     }
 
     /// <summary>Extract <c>(parameter set, encoded public key)</c> from an ML-DSA DER <c>SubjectPublicKeyInfo</c>.</summary>
     public static (MlDsaParameterSet Set, byte[] PublicKey) SpkiPublicKey(ReadOnlySpan<byte> spkiDer)
     {
-        var (alg, bits) = TrySplitSpki(spkiDer);
-        if (alg is null || bits is null)
+        var (alg, key, unusedBits) = TrySplitSpki(spkiDer);
+        if (alg is null || key is null)
         {
             throw new PsignException("decode SubjectPublicKeyInfo: malformed DER");
         }
 
         var set = AlgorithmParameterSet(alg)
             ?? throw new PsignException($"SubjectPublicKeyInfo algorithm {alg.Oid} is not ML-DSA");
-        if (bits.Length == 0 || bits[0] != 0)
+        if (unusedBits != 0)
         {
             throw new PsignException($"{Name(set)} subjectPublicKey has unused bits");
         }
 
-        var key = bits[1..];
         CheckPublicKeyLength(set, key.Length);
         return (set, key);
     }
@@ -144,50 +151,79 @@ public static class MlDsaX509
     }
 
     /// <summary>
-    /// Split <c>SEQUENCE { tbs, AlgorithmIdentifier, BIT STRING }</c> without re-encoding the TBS part; trailing data inside
-    /// or after the outer SEQUENCE is rejected ("signed structure has trailing data").
+    /// Split <c>SEQUENCE { tbs, AlgorithmIdentifier, BIT STRING }</c> without re-encoding the TBS part; non-DER encodings
+    /// and trailing data inside or after the outer SEQUENCE are rejected ("signed structure has trailing data").
     /// </summary>
     public static MlDsaSignedStructureParts SplitSignedStructure(ReadOnlySpan<byte> der)
     {
-        var outer = Der.First(der) ?? throw new PsignException("signed structure header: malformed DER");
-        if (outer.Tag != 0x30)
+        var outer = new AsnReader(der.ToArray(), AsnEncodingRules.DER);
+        AsnReader inner;
+        try
         {
-            throw new PsignException("signed structure is not a SEQUENCE");
+            if (!outer.HasData)
+            {
+                throw new PsignException("signed structure header: malformed DER");
+            }
+
+            if (outer.PeekTag() != Asn1Tag.Sequence)
+            {
+                throw new PsignException("signed structure is not a SEQUENCE");
+            }
+
+            inner = outer.ReadSequence();
+        }
+        catch (AsnContentException e)
+        {
+            throw new PsignException($"signed structure header: {e.Message}");
         }
 
-        int pos = outer.ValueStart;
-        var tbs = Der.TlvAt(der, pos, outer.ValueEnd) ?? throw new PsignException("signed structure TBS element: malformed DER");
-        pos = tbs.End;
-        var alg = Der.TlvAt(der, pos, outer.ValueEnd) ?? throw new PsignException("signed structure signatureAlgorithm: malformed DER");
+        byte[] tbs;
+        try
+        {
+            if (!inner.HasData || inner.PeekTag() != Asn1Tag.Sequence)
+            {
+                throw new PsignException("signed structure TBS element is not a SEQUENCE");
+            }
+
+            tbs = inner.ReadEncodedValue().ToArray();
+        }
+        catch (AsnContentException e)
+        {
+            throw new PsignException($"signed structure TBS element: {e.Message}");
+        }
+
         AlgorithmIdentifier signatureAlgorithm;
         try
         {
-            signatureAlgorithm = Cms.AlgorithmIdentifier.Parse(alg.Encoded(der));
+            signatureAlgorithm = ReadStrictAlgorithmIdentifier(inner);
         }
-        catch (PsignException e)
+        catch (AsnContentException e)
         {
             throw new PsignException($"signed structure signatureAlgorithm: {e.Message}");
         }
 
-        pos = alg.End;
-        var bits = Der.TlvAt(der, pos, outer.ValueEnd) ?? throw new PsignException("signed structure signature BIT STRING: malformed DER");
-        if (bits.Tag != 0x03)
+        byte[] signature;
+        int unusedBits;
+        try
         {
-            throw new PsignException("signed structure signature BIT STRING: unexpected ASN.1 DER tag");
+            signature = inner.ReadBitString(out unusedBits);
+        }
+        catch (AsnContentException e)
+        {
+            throw new PsignException($"signed structure signature BIT STRING: {e.Message}");
         }
 
-        var value = bits.Value(der);
-        if (value.IsEmpty || value[0] != 0)
+        if (unusedBits != 0)
         {
             throw new PsignException("signature BIT STRING has unused bits");
         }
 
-        if (bits.End != outer.ValueEnd || outer.End != der.Length)
+        if (inner.HasData || outer.HasData)
         {
             throw new PsignException("signed structure has trailing data");
         }
 
-        return new MlDsaSignedStructureParts(tbs.Encoded(der).ToArray(), signatureAlgorithm, value[1..].ToArray());
+        return new MlDsaSignedStructureParts(tbs, signatureAlgorithm, signature);
     }
 
     /// <summary>Whether a DER certificate is signed with ML-DSA (its <c>signatureAlgorithm</c> is an ML-DSA OID).</summary>
@@ -222,27 +258,30 @@ public static class MlDsaX509
         }
     }
 
-    private static (AlgorithmIdentifier? Algorithm, byte[]? Bits) TrySplitSpki(ReadOnlySpan<byte> spkiDer)
+    private static AlgorithmIdentifier ReadStrictAlgorithmIdentifier(AsnReader reader)
     {
-        var outer = Der.First(spkiDer);
-        if (outer is null || outer.Value.Tag != 0x30 || outer.Value.End != spkiDer.Length)
-        {
-            return (null, null);
-        }
+        var alg = reader.ReadSequence();
+        var oid = alg.ReadObjectIdentifier();
+        byte[]? parameters = alg.HasData ? alg.ReadEncodedValue().ToArray() : null;
+        alg.ThrowIfNotEmpty();
+        return new AlgorithmIdentifier(oid, parameters);
+    }
 
-        var children = Der.Children(spkiDer, outer.Value);
-        if (children is not { Count: 2 } || children[0].Tag != 0x30 || children[1].Tag != 0x03)
-        {
-            return (null, null);
-        }
-
+    private static (AlgorithmIdentifier? Algorithm, byte[]? Key, int UnusedBits) TrySplitSpki(ReadOnlySpan<byte> spkiDer)
+    {
         try
         {
-            return (Cms.AlgorithmIdentifier.Parse(children[0].Encoded(spkiDer)), children[1].Value(spkiDer).ToArray());
+            var outer = new AsnReader(spkiDer.ToArray(), AsnEncodingRules.DER);
+            var seq = outer.ReadSequence();
+            outer.ThrowIfNotEmpty();
+            var alg = ReadStrictAlgorithmIdentifier(seq);
+            var key = seq.ReadBitString(out int unusedBits);
+            seq.ThrowIfNotEmpty();
+            return (alg, key, unusedBits);
         }
-        catch (PsignException)
+        catch (AsnContentException)
         {
-            return (null, null);
+            return (null, null, 0);
         }
     }
 }

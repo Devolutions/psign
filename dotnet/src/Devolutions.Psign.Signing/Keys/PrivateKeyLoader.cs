@@ -24,28 +24,68 @@ public static class PrivateKeyLoader
         {
             if (pem.Contains("BEGIN RSA PRIVATE KEY", StringComparison.Ordinal))
             {
-                return Wrap("parse PKCS#1 RSA private key PEM", () => FromPkcs1(DecodePem(pem, "RSA PRIVATE KEY")));
+                return Wrap("parse PKCS#1 RSA private key PEM", () =>
+                {
+                    var pkcs1 = DecodePem(pem, "RSA PRIVATE KEY");
+                    try
+                    {
+                        return FromPkcs1(pkcs1);
+                    }
+                    finally
+                    {
+                        CryptographicOperations.ZeroMemory(pkcs1);
+                    }
+                });
             }
 
-            return Wrap("parse PKCS#8 RSA private key PEM", () => RequireRsa(PrivateKeyMaterial.FromPkcs8Der(DecodePem(pem, "PRIVATE KEY"))));
+            return Wrap("parse PKCS#8 RSA private key PEM", () =>
+            {
+                var pkcs8 = DecodePem(pem, "PRIVATE KEY");
+                try
+                {
+                    return RequireRsa(PrivateKeyMaterial.FromPkcs8Der(pkcs8));
+                }
+                finally
+                {
+                    CryptographicOperations.ZeroMemory(pkcs8);
+                }
+            });
         }
 
         var der = bytes.ToArray();
-        return Wrap("parse DER RSA private key", () =>
+        try
         {
-            try
+            return Wrap("parse DER RSA private key", () =>
             {
-                return RequireRsa(PrivateKeyMaterial.FromPkcs8Der(der));
-            }
-            catch (Exception e) when (e is PsignException or AsnContentException or CryptographicException)
-            {
-                return FromPkcs1(der);
-            }
-        });
+                try
+                {
+                    return RequireRsa(PrivateKeyMaterial.FromPkcs8Der(der));
+                }
+                catch (Exception e) when (e is PsignException or AsnContentException or CryptographicException)
+                {
+                    return FromPkcs1(der);
+                }
+            });
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(der);
+        }
     }
 
     /// <summary>Parse an RSA private key (see <see cref="ParseRsaPrivateKeyMaterial"/>) into an <see cref="RSA"/> instance.</summary>
-    public static RSA ParseRsaPrivateKey(ReadOnlySpan<byte> bytes) => ParseRsaPrivateKeyMaterial(bytes).CreateRsa();
+    public static RSA ParseRsaPrivateKey(ReadOnlySpan<byte> bytes)
+    {
+        var material = ParseRsaPrivateKeyMaterial(bytes);
+        try
+        {
+            return material.CreateRsa();
+        }
+        finally
+        {
+            material.ClearSecrets();
+        }
+    }
 
     /// <summary>Read and parse an RSA private key file.</summary>
     public static RSA LoadRsaPrivateKeyFile(string path)
@@ -60,7 +100,14 @@ public static class PrivateKeyLoader
             throw new PsignException($"read private key '{path}'", e);
         }
 
-        return ParseRsaPrivateKey(bytes);
+        try
+        {
+            return ParseRsaPrivateKey(bytes);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(bytes);
+        }
     }
 
     /// <summary>

@@ -22,13 +22,13 @@ use cms::signed_data::{
     SignerIdentifier, SignerInfo, SignerInfos,
 };
 use der::asn1::{Any, AnyRef, ObjectIdentifier, OctetString, OctetStringRef, SetOfVec, UtcTime};
-use der::{Decode, Encode, Reader, SliceReader, Tag, TagNumber};
+use der::{Decode, Encode, Reader, SliceReader, Tag, TagNumber, Tagged as _};
 use digest::Digest as _;
 use rsa::RsaPrivateKey;
 use sha2::{Sha256, Sha384, Sha512};
 use x509_cert::Certificate;
 use x509_cert::attr::Attribute;
-use x509_cert::ext::pkix::{BasicConstraints, ExtendedKeyUsage, SubjectKeyIdentifier};
+use x509_cert::ext::pkix::{BasicConstraints, SubjectKeyIdentifier};
 use x509_cert::spki::AlgorithmIdentifierOwned;
 
 /// CMS **`signedData`** content type OID (`id-signedData`).
@@ -74,6 +74,9 @@ const SPC_SCRIPT_SIGINFO_VALUE_DER: &[u8] = &[
 
 /// `rsaEncryption` SubjectPublicKeyInfo algorithm OID.
 const RSA_ENCRYPTION_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.1");
+const SHA256_WITH_RSA_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.11");
+const SHA384_WITH_RSA_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.12");
+const SHA512_WITH_RSA_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.13");
 /// **`SignerInfo.digestAlgorithm`** / **`DigestInfo.digestAlgorithm`** SHA-1 OID.
 const DIGEST_OID_SHA1: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.14.3.2.26");
 /// SHA-256 OID (**`id-sha256`**).
@@ -755,6 +758,42 @@ pub fn authenticode_signed_attrs_der(
     signed_attributes_der(&attrs)
 }
 
+fn validate_ml_dsa_cms_builder_inputs(
+    signer_cert: &Certificate,
+    signature: &[u8],
+    signature_algorithm: &AlgorithmIdentifierOwned,
+) -> Result<()> {
+    let Some(sig_set) = crate::ml_dsa::algorithm_parameter_set(signature_algorithm)? else {
+        if let Some(cert_set) = crate::ml_dsa::certificate_parameter_set(signer_cert) {
+            return Err(anyhow!(
+                "signer certificate carries a {} key but CMS signatureAlgorithm is {}",
+                cert_set.name(),
+                signature_algorithm.oid
+            ));
+        }
+        return Ok(());
+    };
+    let (cert_set, _) =
+        crate::ml_dsa::spki_public_key(&signer_cert.tbs_certificate.subject_public_key_info)
+            .map_err(|e| anyhow!("CMS ML-DSA signer certificate: {e}"))?;
+    if cert_set != sig_set {
+        return Err(anyhow!(
+            "CMS signatureAlgorithm {} does not match signer certificate {} key",
+            sig_set.name(),
+            cert_set.name()
+        ));
+    }
+    if signature.len() != sig_set.signature_len() {
+        return Err(anyhow!(
+            "{} CMS signature must be {} bytes (got {})",
+            sig_set.name(),
+            sig_set.signature_len(),
+            signature.len()
+        ));
+    }
+    Ok(())
+}
+
 /// Create PKCS#7 `ContentInfo(SignedData)` DER for Authenticode from an externally produced
 /// signature over [`authenticode_signed_attrs_der`] and the matching `SignerInfo.signatureAlgorithm`
 /// (for example [`crate::ml_dsa::MlDsaParameterSet::algorithm_identifier`]).
@@ -766,6 +805,7 @@ pub fn create_authenticode_pkcs7_der_with_signature(
     signature: &[u8],
     signature_algorithm: AlgorithmIdentifierOwned,
 ) -> Result<Vec<u8>> {
+    validate_ml_dsa_cms_builder_inputs(&signer_cert, signature, &signature_algorithm)?;
     let encrypted_digest = signature;
     let attrs = authenticode_signed_attrs(&indirect, digest_algorithm)?;
     let signer_id = SignerIdentifier::IssuerAndSerialNumber(IssuerAndSerialNumber {
@@ -929,6 +969,11 @@ pub fn create_pkcs7_signed_data_der_with_signed_attrs_and_signature(
     input: Pkcs7SignedDataDerInput<'_>,
     signature_algorithm: AlgorithmIdentifierOwned,
 ) -> Result<Vec<u8>> {
+    validate_ml_dsa_cms_builder_inputs(
+        &input.signer_cert,
+        input.encrypted_digest,
+        &signature_algorithm,
+    )?;
     let signer_id = SignerIdentifier::IssuerAndSerialNumber(IssuerAndSerialNumber {
         issuer: input.signer_cert.tbs_certificate.issuer.clone(),
         serial_number: input.signer_cert.tbs_certificate.serial_number.clone(),
@@ -1055,6 +1100,11 @@ pub fn signed_data_add_rfc3161_timestamp_token_with_oid(
         SliceReader::new(token_der).map_err(|e| anyhow!("timestamp token DER reader: {e}"))?;
     let token_any =
         Any::decode(&mut rd).map_err(|e| anyhow!("timestamp token ContentInfo: {e}"))?;
+    if token_any.tag() != Tag::Sequence {
+        return Err(anyhow!(
+            "timestamp token ContentInfo must be an ASN.1 SEQUENCE"
+        ));
+    }
     rd.finish(())
         .map_err(|e| anyhow!("trailing octets after timestamp token ContentInfo: {e}"))?;
     let mut values = SetOfVec::new();
@@ -1320,37 +1370,44 @@ pub fn signed_data_certificate_for_signer_identifier<'a>(
         .certificates
         .as_ref()
         .ok_or_else(|| anyhow!("SignedData has no certificates"))?;
+    let mut matched: Option<&'a Certificate> = None;
     for choice in set.0.iter() {
         let CertificateChoices::Certificate(cert) = choice else {
             continue;
         };
-        match sid {
+        let is_match = match sid {
             SignerIdentifier::IssuerAndSerialNumber(ias) => {
-                if cert.tbs_certificate.issuer == ias.issuer
+                cert.tbs_certificate.issuer == ias.issuer
                     && cert.tbs_certificate.serial_number == ias.serial_number
-                {
-                    return Ok(cert);
-                }
             }
             SignerIdentifier::SubjectKeyIdentifier(ski) => {
                 let want = ski.0.as_bytes();
-                let Some(exts) = cert.tbs_certificate.extensions.as_ref() else {
-                    continue;
-                };
-                for ext in exts
-                    .iter()
-                    .filter(|e| e.extn_id == SUBJECT_KEY_IDENTIFIER_EXT_OID)
-                {
-                    let got = SubjectKeyIdentifier::from_der(ext.extn_value.as_bytes())
-                        .map_err(|e| anyhow!("SKI extension parse: {e}"))?;
-                    if got.0.as_bytes() == want {
-                        return Ok(cert);
-                    }
+                cert.tbs_certificate
+                    .extensions
+                    .as_ref()
+                    .is_some_and(|exts| {
+                        exts.iter()
+                            .filter(|e| e.extn_id == SUBJECT_KEY_IDENTIFIER_EXT_OID)
+                            .any(|ext| {
+                                SubjectKeyIdentifier::from_der(ext.extn_value.as_bytes())
+                                    .is_ok_and(|got| got.0.as_bytes() == want)
+                            })
+                    })
+            }
+        };
+        if is_match {
+            if let Some(prev) = matched {
+                if prev != cert {
+                    return Err(anyhow!(
+                        "multiple distinct embedded certificates match SignerIdentifier"
+                    ));
                 }
+            } else {
+                matched = Some(cert);
             }
         }
     }
-    Err(anyhow!("no embedded certificate matches SignerIdentifier"))
+    matched.ok_or_else(|| anyhow!("no embedded certificate matches SignerIdentifier"))
 }
 
 fn same_certificate_identity(a: &Certificate, b: &Certificate) -> bool {
@@ -1385,9 +1442,13 @@ fn x509_cert_has_code_signing_eku(cert: &Certificate) -> bool {
         .iter()
         .filter(|e| e.extn_id == EXTENDED_KEY_USAGE_EXT_OID)
     {
-        if let Ok(eku) = ExtendedKeyUsage::from_der(ext.extn_value.as_bytes())
-            && eku.0.contains(&CODE_SIGNING_EKU_OID)
-        {
+        if matches!(
+            crate::trust_pkcs7::extended_key_usage_contains(
+                ext.extn_value.as_bytes(),
+                CODE_SIGNING_EKU_OID,
+            ),
+            Ok(true)
+        ) {
             return true;
         }
     }
@@ -1567,6 +1628,48 @@ fn parse_artifact_signing_certificates_inner(
 ///
 /// Used when **`picky`** rejects **`SpcIndirectData`** variants it does not model (e.g. CAB **`SpcCabinetData`**)
 /// while the portable stack has already validated the Authenticode subject digest against the same PKCS#7.
+/// Decode `SpcIndirectDataContent` from DER PKCS#7 `SignedData`, resolve its
+/// [`crate::pe_digest::PeAuthenticodeHashKind`] from `messageDigest.digestAlgorithm.oid` (not by
+/// byte length alone), and verify that `messageDigest.digest` matches that algorithm's output size.
+pub(crate) fn spc_indirect_digest_and_kind(
+    pkcs7_der: &[u8],
+) -> Result<(crate::pe_digest::PeAuthenticodeHashKind, Vec<u8>)> {
+    let sd = parse_pkcs7_signed_data_der(pkcs7_der)?;
+    let encap = sd
+        .encap_content_info
+        .econtent
+        .as_ref()
+        .ok_or_else(|| anyhow!("SignedData missing encapsulated content"))?;
+    let indirect = encap
+        .decode_as::<SpcIndirectDataContent>()
+        .map_err(|e| anyhow!("SpcIndirectDataContent: {e}"))?;
+    ensure_digest_algorithm_params_absent_or_null(&indirect.message_digest.digest_algorithm)?;
+    let oid = indirect.message_digest.digest_algorithm.oid;
+    let kind = if oid == DIGEST_OID_SHA1 {
+        crate::pe_digest::PeAuthenticodeHashKind::Sha1
+    } else if oid == DIGEST_OID_SHA256 {
+        crate::pe_digest::PeAuthenticodeHashKind::Sha256
+    } else if oid == DIGEST_OID_SHA384 {
+        crate::pe_digest::PeAuthenticodeHashKind::Sha384
+    } else if oid == DIGEST_OID_SHA512 {
+        crate::pe_digest::PeAuthenticodeHashKind::Sha512
+    } else {
+        return Err(anyhow!(
+            "unsupported Authenticode digest algorithm OID {oid}"
+        ));
+    };
+    let digest = indirect.message_digest.digest.as_bytes();
+    if digest.len() != kind.digest_output_len() {
+        return Err(anyhow!(
+            "Authenticode digest length {} does not match algorithm {:?} ({} bytes)",
+            digest.len(),
+            kind,
+            kind.digest_output_len()
+        ));
+    }
+    Ok((kind, digest.to_vec()))
+}
+
 /// Raw **`messageDigest.digest`** octets from **`SignedData.encapContentInfo.eContent`** decoded as **`SpcIndirectDataContent`**.
 pub fn signed_data_spc_indirect_message_digest_octets(sd: &SignedData) -> Result<Vec<u8>> {
     let encap_any = sd
@@ -1638,6 +1741,51 @@ pub fn verify_signed_data_pkcs9_message_digest_and_rsa_sha256_pkcs1v15_signature
     verify_signed_data_rsa_sha256_pkcs1v15_signature(sd, signer_index)
 }
 
+fn ensure_digest_algorithm_listed(sd: &SignedData, si: &SignerInfo) -> Result<()> {
+    if !sd
+        .digest_algorithms
+        .iter()
+        .any(|alg| alg.oid == si.digest_alg.oid)
+    {
+        return Err(anyhow!(
+            "SignedData digestAlgorithms does not contain SignerInfo digestAlgorithm {}",
+            si.digest_alg.oid
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_digest_algorithm_params_absent_or_null(alg: &AlgorithmIdentifierOwned) -> Result<()> {
+    if let Some(params) = &alg.parameters
+        && *params != Any::null()
+    {
+        return Err(anyhow!(
+            "digestAlgorithm {} parameters must be NULL or absent",
+            alg.oid
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_rsa_signature_algorithm_matches_digest(si: &SignerInfo) -> Result<()> {
+    let allowed = match si.digest_alg.oid {
+        oid if oid == DIGEST_OID_SHA256 => SHA256_WITH_RSA_OID,
+        oid if oid == DIGEST_OID_SHA384 => SHA384_WITH_RSA_OID,
+        oid if oid == DIGEST_OID_SHA512 => SHA512_WITH_RSA_OID,
+        oid => {
+            return Err(anyhow!("unsupported RSA SignerInfo digestAlgorithm {oid}"));
+        }
+    };
+    if si.signature_algorithm.oid != RSA_ENCRYPTION_OID && si.signature_algorithm.oid != allowed {
+        return Err(anyhow!(
+            "RSA SignerInfo signatureAlgorithm {} does not match digestAlgorithm {}",
+            si.signature_algorithm.oid,
+            si.digest_alg.oid
+        ));
+    }
+    Ok(())
+}
+
 fn verify_signed_data_rsa_sha256_pkcs1v15_signature(
     sd: &SignedData,
     signer_index: usize,
@@ -1646,8 +1794,6 @@ fn verify_signed_data_rsa_sha256_pkcs1v15_signature(
     use rsa::pkcs8::DecodePublicKey;
     use rsa::signature::hazmat::PrehashVerifier;
     use sha2::Sha256;
-
-    const RSA_ENCRYPTION_OID: &str = "1.2.840.113549.1.1.1";
 
     let si = sd
         .signer_infos
@@ -1666,9 +1812,12 @@ fn verify_signed_data_rsa_sha256_pkcs1v15_signature(
             si.digest_alg.oid
         ));
     }
+    ensure_digest_algorithm_params_absent_or_null(&si.digest_alg)?;
+    ensure_digest_algorithm_listed(sd, si)?;
+    ensure_rsa_signature_algorithm_matches_digest(si)?;
     let cert = signed_data_certificate_for_signer_identifier(sd, &si.sid)?;
     let spki = &cert.tbs_certificate.subject_public_key_info;
-    if spki.algorithm.oid.to_string() != RSA_ENCRYPTION_OID {
+    if spki.algorithm.oid != RSA_ENCRYPTION_OID {
         return Err(anyhow!(
             "CMS fallback trust requires RSA public key (got algorithm OID {})",
             spki.algorithm.oid
@@ -1845,6 +1994,9 @@ fn verify_signed_data_rsa_sha384_or_sha512_pkcs1v15_signature(
     use rsa::signature::hazmat::PrehashVerifier;
 
     let si = signer_info_at(sd, signer_index)?;
+    ensure_digest_algorithm_params_absent_or_null(&si.digest_alg)?;
+    ensure_digest_algorithm_listed(sd, si)?;
+    ensure_rsa_signature_algorithm_matches_digest(si)?;
     let cert = signed_data_certificate_for_signer_identifier(sd, &si.sid)?;
     let spki_der = cert
         .tbs_certificate
@@ -1872,32 +2024,62 @@ fn verify_signed_data_rsa_sha384_or_sha512_pkcs1v15_signature(
 /// content octets. **`SignerInfo.digestAlgorithm`** must be SHA-256, SHA-384, or SHA-512.
 pub fn verify_signed_data_ml_dsa_signature(sd: &SignedData, signer_index: usize) -> Result<()> {
     let si = signer_info_at(sd, signer_index)?;
+    let expected_version = match si.sid {
+        SignerIdentifier::IssuerAndSerialNumber(_) => CmsVersion::V1,
+        SignerIdentifier::SubjectKeyIdentifier(_) => CmsVersion::V3,
+    };
+    if si.version != expected_version {
+        return Err(anyhow!(
+            "ML-DSA SignerInfo version {:?} does not match SignerIdentifier (expected {:?})",
+            si.version,
+            expected_version
+        ));
+    }
     let digest_oid = si.digest_alg.oid;
-    if digest_oid != DIGEST_OID_SHA256
-        && digest_oid != DIGEST_OID_SHA384
-        && digest_oid != DIGEST_OID_SHA512
-    {
+    let expected_digest_len = if digest_oid == DIGEST_OID_SHA256 {
+        32usize
+    } else if digest_oid == DIGEST_OID_SHA384 {
+        48usize
+    } else if digest_oid == DIGEST_OID_SHA512 {
+        64usize
+    } else {
         return Err(anyhow!(
             "ML-DSA SignerInfo digestAlgorithm must be SHA-256, SHA-384, or SHA-512 (got {digest_oid})"
         ));
-    }
+    };
+    ensure_digest_algorithm_params_absent_or_null(&si.digest_alg)?;
+    ensure_digest_algorithm_listed(sd, si)?;
+    verify_signer_info_content_type_attribute(sd, si)?;
     let cert = signed_data_certificate_for_signer_identifier(sd, &si.sid)?;
     let message = match &si.signed_attrs {
-        Some(_) => signer_info_signed_attributes_sequence_der(si)?,
+        Some(_) => {
+            let md = signer_info_pkcs9_message_digest_octets(si)?;
+            if md.len() != expected_digest_len {
+                return Err(anyhow!(
+                    "ML-DSA SignerInfo messageDigest length {} does not match digestAlgorithm {} ({expected_digest_len} bytes)",
+                    md.len(),
+                    digest_oid
+                ));
+            }
+            signer_info_signed_attributes_sequence_der(si)?
+        }
         None if sd.encap_content_info.econtent_type.to_string() != PKCS7_ID_DATA_OID => {
             return Err(anyhow!(
                 "ML-DSA SignerInfo without signedAttrs is only allowed for id-data content (got {})",
                 sd.encap_content_info.econtent_type
             ));
         }
-        None => sd
-            .encap_content_info
-            .econtent
-            .as_ref()
-            .map(|any| any.value().to_vec())
-            .ok_or_else(|| {
+        None => {
+            let any = sd.encap_content_info.econtent.as_ref().ok_or_else(|| {
                 anyhow!("ML-DSA SignerInfo without signedAttrs requires encapsulated content")
-            })?,
+            })?;
+            if any.tag() != Tag::OctetString {
+                return Err(anyhow!(
+                    "ML-DSA SignerInfo without signedAttrs requires OCTET STRING id-data eContent"
+                ));
+            }
+            any.value().to_vec()
+        }
     };
     crate::ml_dsa::verify_with_spki(
         &cert.tbs_certificate.subject_public_key_info,
@@ -2111,6 +2293,7 @@ fn signed_data_checked_spc_indirect_message_digest(
         .decode_as::<SpcIndirectDataContent>()
         .map_err(|e| anyhow!("SpcIndirectDataContent: {e}"))?;
     let si = signer_info_at(sd, signer_index)?;
+    ensure_digest_algorithm_params_absent_or_null(&indirect.message_digest.digest_algorithm)?;
     if indirect.message_digest.digest_algorithm.oid != si.digest_alg.oid {
         return Err(anyhow!(
             "SpcIndirectData digest algorithm {} does not match SignerInfo digestAlgorithm {}",

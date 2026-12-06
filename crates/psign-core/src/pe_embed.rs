@@ -243,6 +243,9 @@ pub fn pe_append_authenticode_pkcs7_certificate(
     mut pe_image: Vec<u8>,
     pkcs7_der: &[u8],
 ) -> Result<Vec<u8>> {
+    if pkcs7_der.is_empty() {
+        return Err(anyhow!("PKCS#7 signature payload is empty"));
+    }
     let wrapped = wrap_pkcs7_der_authenticode_win_certificate(pkcs7_der);
     let (va, size) = read_security_data_directory(&pe_image)?;
     validate_attribute_certificate_table_alignment(va, size)?;
@@ -304,9 +307,13 @@ pub fn pe_replace_authenticode_pkcs7_certificate_at(
     pkcs7_index: usize,
     pkcs7_der: &[u8],
 ) -> Result<Vec<u8>> {
+    if pkcs7_der.is_empty() {
+        return Err(anyhow!("PKCS#7 signature payload is empty"));
+    }
     let replacement = wrap_pkcs7_der_authenticode_win_certificate(pkcs7_der);
     let (va, size) = read_security_data_directory(&pe_image)?;
-    if va == 0 || size == 0 {
+    validate_attribute_certificate_table_alignment(va, size)?;
+    if va == 0 && size == 0 {
         return Err(anyhow!("PE has no certificate table"));
     }
     let start = va as usize;
@@ -368,7 +375,9 @@ pub fn pe_replace_authenticode_pkcs7_certificate_at(
 
     pe_image.truncate(start);
     pe_image.extend_from_slice(&rebuilt);
-    write_security_data_directory(&mut pe_image, va, rebuilt.len() as u32)?;
+    let rebuilt_len =
+        u32::try_from(rebuilt.len()).map_err(|_| anyhow!("certificate table size exceeds u32"))?;
+    write_security_data_directory(&mut pe_image, va, rebuilt_len)?;
     pe_refresh_image_checksum(&mut pe_image)?;
     Ok(pe_image)
 }
@@ -379,7 +388,8 @@ pub fn pe_replace_authenticode_pkcs7_certificate_at(
 /// already unsigned, the original image is returned with `0` bytes removed.
 pub fn pe_remove_authenticode_certificates(mut pe_image: Vec<u8>) -> Result<(Vec<u8>, usize)> {
     let (va, size) = read_security_data_directory(&pe_image)?;
-    if va == 0 || size == 0 {
+    validate_attribute_certificate_table_alignment(va, size)?;
+    if va == 0 && size == 0 {
         return Ok((pe_image, 0));
     }
 

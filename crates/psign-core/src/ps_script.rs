@@ -5,7 +5,6 @@
 
 use crate::pe_digest::PeAuthenticodeHashKind;
 use anyhow::{Result, anyhow};
-use authenticode::AuthenticodeSignature;
 use base64::Engine;
 use digest::Digest;
 use sha1::Sha1;
@@ -106,13 +105,19 @@ fn signature_region<T: Copy + PartialEq + From<u8>>(
     };
     let (begin_cr, begin, end_cr, end) = markers(family);
     let (begin_cr, begin, end_cr, end) = (widen(begin_cr), widen(begin), widen(end_cr), widen(end));
+    let find_last = |hay: &[T], needle: &[T]| -> Option<usize> {
+        if needle.is_empty() || needle.len() > hay.len() {
+            return None;
+        }
+        hay.windows(needle.len()).rposition(|w| w == needle)
+    };
     let find = |hay: &[T], needle: &[T]| -> Option<usize> {
         if needle.is_empty() || needle.len() > hay.len() {
             return None;
         }
         hay.windows(needle.len()).position(|w| w == needle)
     };
-    let Some(start) = find(units, &begin_cr).or_else(|| find(units, &begin)) else {
+    let Some(start) = find_last(units, &begin_cr).or_else(|| find_last(units, &begin)) else {
         return Ok(None);
     };
     let tail = &units[start..];
@@ -143,6 +148,12 @@ fn strip_signature_region_utf16(units: &[u16], family: MarkerFamily) -> Result<V
 pub fn strip_powershell_signature_block(raw: &[u8], ext: &str) -> Result<Vec<u8>> {
     let family = marker_family(ext)?;
     let utf16 = |big_endian: bool| -> Result<Vec<u8>> {
+        if !(raw.len() - 2).is_multiple_of(2) {
+            return Err(anyhow!(
+                "UTF-16{} PowerShell script has an odd byte length",
+                if big_endian { "BE" } else { "LE" }
+            ));
+        }
         let units: Vec<u16> = raw[2..]
             .as_chunks::<2>()
             .0
@@ -225,7 +236,7 @@ fn extract_pkcs7_der_from_script(raw: &[u8], family: MarkerFamily) -> Result<Vec
         ),
     };
     let start = text
-        .find(begin_pat)
+        .rfind(begin_pat)
         .ok_or_else(|| anyhow!("signature begin not found (UTF-8 lossy view)"))?;
     let tail = &text[start..];
     let end_rel = tail
@@ -304,10 +315,8 @@ pub fn powershell_class_digest_report(
     }
     let family = marker_family(&ext_l)?;
     let pkcs7 = extract_pkcs7_der_from_script(raw, family)?;
-    let sig = AuthenticodeSignature::from_bytes(&pkcs7)
+    let (kind, embedded) = crate::pkcs7::spc_indirect_digest_and_kind(&pkcs7)
         .map_err(|e| anyhow!("Authenticode PKCS#7 parse failed: {e}"))?;
-    let embedded = sig.digest();
-    let kind = PeAuthenticodeHashKind::from_digest_byte_len(embedded.len())?;
     let mut units = file_utf16_units(raw);
     if raw.starts_with(&[0xff, 0xfe]) {
         units.insert(0, 0xfeff_u16);
@@ -315,14 +324,14 @@ pub fn powershell_class_digest_report(
     let stripped = strip_signature_region_utf16(&units, family)?;
     let payload = utf16le_bytes(&stripped);
     let computed = hash_payload(kind, &payload)?;
-    if computed.as_slice() != embedded {
+    if computed.as_slice() != embedded.as_slice() {
         return Err(anyhow!(
             "script Authenticode digest mismatch (experimental UTF-16 strip heuristic vs PKCS#7)"
         ));
     }
     Ok(ScriptAuthenticodeDigestReport {
         pkcs7_der: pkcs7,
-        embedded_digest: embedded.to_vec(),
+        embedded_digest: embedded,
         computed_digest: computed,
     })
 }

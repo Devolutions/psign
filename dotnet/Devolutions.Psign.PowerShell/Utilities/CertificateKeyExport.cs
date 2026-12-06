@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using Devolutions.Psign.Core;
+using Devolutions.Psign.Core.X509;
 using Devolutions.Psign.Signing.Keys;
 
 namespace Devolutions.Psign.PowerShell.Utilities;
@@ -28,13 +29,30 @@ internal static class CertificateKeyExport
     /// <exception cref="PsignException">The exported PKCS#12 has no key matching the certificate.</exception>
     internal static byte[] ExportMlDsaPkcs8(X509Certificate2 certificate)
     {
-        string password = Convert.ToHexString(RandomNumberGenerator.GetBytes(16));
+        byte[] pwBytes = RandomNumberGenerator.GetBytes(16);
+        string password;
+        try
+        {
+            password = Convert.ToHexString(pwBytes);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(pwBytes);
+        }
+
         byte[] pfx = certificate.Export(X509ContentType.Pkcs12, password);
         try
         {
             PrivateKeyMaterial key = Pkcs12Identity.Parse(pfx, password).PrivateKey;
-            Pkcs12Identity.EnsureKeyMatchesCertificate(certificate.RawData, key);
-            return key.Pkcs8Der.ToArray();
+            try
+            {
+                Pkcs12Identity.EnsureKeyMatchesCertificate(certificate.RawData, key);
+                return key.Pkcs8Der.ToArray();
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(key.Pkcs8Der);
+            }
         }
         finally
         {
@@ -49,7 +67,23 @@ internal static class CertificateKeyExport
     /// </summary>
     internal static X509Certificate2 LoadPfxSignerCertificate(string path, string? password)
     {
-        ParsedPfxIdentity identity = Pkcs12Identity.Parse(File.ReadAllBytes(path), password ?? string.Empty);
-        return new X509Certificate2(identity.SignerCertificateDer);
+        byte[] pfxBytes = File.ReadAllBytes(path);
+        try
+        {
+            ParsedPfxIdentity identity = Pkcs12Identity.Parse(pfxBytes, password ?? string.Empty);
+            CryptographicOperations.ZeroMemory(identity.PrivateKey.Pkcs8Der);
+            return new X509Certificate2(identity.SignerCertificateDer);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(pfxBytes);
+        }
+    }
+
+    /// <summary>Load the first DER or PEM X.509 certificate from <paramref name="path"/>.</summary>
+    internal static X509Certificate2 LoadCertificateFromFile(string path)
+    {
+        var certs = CertificateLoader.ParseCertificates(File.ReadAllBytes(path));
+        return new X509Certificate2(certs[0].RawData);
     }
 }

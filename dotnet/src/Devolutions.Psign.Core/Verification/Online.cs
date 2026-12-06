@@ -55,9 +55,16 @@ public static class OnlineTrust
 
         try
         {
-            return MlDsaX509.AlgorithmParameterSet(AlgorithmIdentifier.Parse(tlv)) is { } set ? OnlineSignatureAlgorithm.MlDsaSet(set) : null;
+            var outer = new System.Formats.Asn1.AsnReader(tlv, System.Formats.Asn1.AsnEncodingRules.DER);
+            var seq = outer.ReadSequence();
+            outer.ThrowIfNotEmpty();
+            var oid = seq.ReadObjectIdentifier();
+            byte[]? parameters = seq.HasData ? seq.ReadEncodedValue().ToArray() : null;
+            seq.ThrowIfNotEmpty();
+            var alg = new AlgorithmIdentifier(oid, parameters);
+            return MlDsaX509.AlgorithmParameterSet(alg) is { } set ? OnlineSignatureAlgorithm.MlDsaSet(set) : null;
         }
-        catch (PsignException)
+        catch (Exception e) when (e is PsignException or System.Formats.Asn1.AsnContentException)
         {
             return null;
         }
@@ -292,9 +299,50 @@ public static class OnlineTrust
         return entry.Status;
     }
 
-    internal static ParsedOcspSingleResponse OcspResponseForCertId(ParsedOcspResponse parsed, byte[] certIdTlv) =>
-        parsed.Responses.FirstOrDefault(e => e.CertIdTlv.AsSpan().SequenceEqual(certIdTlv))
-        ?? throw new PsignException("OCSP response does not contain the requested certificate ID");
+    internal static ParsedOcspSingleResponse OcspResponseForCertId(ParsedOcspResponse parsed, byte[] certIdTlv)
+    {
+        ParsedOcspSingleResponse? matched = null;
+        foreach (var entry in parsed.Responses)
+        {
+            if (entry.CertIdTlv.AsSpan().SequenceEqual(certIdTlv))
+            {
+                if (matched is not null)
+                {
+                    throw new PsignException("OCSP response contains duplicate entries for the requested certificate ID");
+                }
+
+                matched = entry;
+            }
+        }
+
+        return matched ?? throw new PsignException("OCSP response does not contain the requested certificate ID");
+    }
+
+    private static void CheckCrlIssuerKeyUsage(CertificateInfo issuer)
+    {
+        foreach (var ext in issuer.Extensions.Where(e => e.Oid == Oids.KeyUsage))
+        {
+            byte[] bits;
+            int unusedBits;
+            try
+            {
+                var r = new System.Formats.Asn1.AsnReader(ext.Value, System.Formats.Asn1.AsnEncodingRules.DER);
+                bits = r.ReadBitString(out unusedBits);
+                r.ThrowIfNotEmpty();
+            }
+            catch (System.Formats.Asn1.AsnContentException e)
+            {
+                throw new PsignException($"CRL issuer keyUsage extension: {e.Message}");
+            }
+
+            // RFC 5280 §4.2.1.3: cRLSign is bit 6 (MSB-first => 0x02 in byte 0).
+            bool hasCrlSign = bits.Length > 0 && (bits.Length * 8 - unusedBits) > 6 && (bits[0] & 0x02) != 0;
+            if (!hasCrlSign)
+            {
+                throw new PsignException($"CRL issuer {Picky.PickyCert.SubjectDisplay(issuer)} keyUsage does not assert cRLSign");
+            }
+        }
+    }
 
     private static void CheckOneCertCrl(CertificateInfo cert, CertificateInfo issuer, OnlineTrustOptions options)
     {
@@ -341,6 +389,7 @@ public static class OnlineTrust
             throw new PsignException($"CRL issuer does not match certificate issuer for {url}");
         }
 
+        CheckCrlIssuerKeyUsage(issuer);
         VerifyCrlSignature(crl, issuer);
         EnsureTimeWindowFresh("CRL", crl.ThisUpdate, crl.NextUpdate);
         var serial = cert.SerialNumberEncoded;
@@ -430,6 +479,17 @@ public static class OnlineTrust
             throw new PsignException("OCSP signature BIT STRING has unused bits");
         }
 
+        if (pos < outer.Length)
+        {
+            var certsTag = Ctx("BasicOCSPResponse.certs", () => ReadTlv(outer, ref pos));
+            var certsInner = Ctx("BasicOCSPResponse.certs", () => ExpectTlv(certsTag, 0xa0));
+            Ctx("BasicOCSPResponse.certs SEQUENCE", () => ExpectTlv(certsInner, 0x30));
+            if (pos != outer.Length)
+            {
+                throw new PsignException("BasicOCSPResponse has trailing fields");
+            }
+        }
+
         var tbs = Ctx("ResponseData", () => ExpectTlv(tbsResponseDataTlv, 0x30));
         int tbsPos = 0;
         if (tbsPos < tbs.Length && tbs[tbsPos] == 0xa0)
@@ -437,10 +497,30 @@ public static class OnlineTrust
             Ctx("ResponseData.version", () => ReadTlv(tbs, ref tbsPos));
         }
 
-        Ctx("ResponseData.responderID", () => ReadTlv(tbs, ref tbsPos));
-        Ctx("ResponseData.producedAt", () => ReadTlv(tbs, ref tbsPos));
+        var responderId = Ctx("ResponseData.responderID", () => ReadTlv(tbs, ref tbsPos));
+        if (responderId.Length == 0 || responderId[0] is not (0xa1 or 0xa2))
+        {
+            throw new PsignException("ResponseData.responderID must be byName [1] or byKey [2]");
+        }
+
+        var producedAt = Ctx("ResponseData.producedAt", () => ReadTlv(tbs, ref tbsPos));
+        if (producedAt.Length == 0 || producedAt[0] != 0x18)
+        {
+            throw new PsignException("ResponseData.producedAt must be GeneralizedTime");
+        }
+
         var responsesTlv = ReadTlv(tbs, ref tbsPos);
         var responses = Ctx("ResponseData.responses", () => ExpectTlv(responsesTlv, 0x30));
+        if (tbsPos < tbs.Length)
+        {
+            var extTlv = Ctx("ResponseData.responseExtensions", () => ReadTlv(tbs, ref tbsPos));
+            Ctx("ResponseData.responseExtensions", () => ExpectTlv(extTlv, 0xa1));
+            if (tbsPos != tbs.Length)
+            {
+                throw new PsignException("ResponseData has trailing fields");
+            }
+        }
+
         int responsesPos = 0;
         var parsed = new List<ParsedOcspSingleResponse>();
         while (responsesPos < responses.Length)
@@ -475,6 +555,16 @@ public static class OnlineTrust
             if (nextPos != nextUpdateInner.Length)
             {
                 throw new PsignException("SingleResponse.nextUpdate has trailing fields");
+            }
+
+            if (singlePos < single.Length)
+            {
+                var extTlv = Ctx("SingleResponse.singleExtensions", () => ReadTlv(single, ref singlePos));
+                Ctx("SingleResponse.singleExtensions", () => ExpectTlv(extTlv, 0xa1));
+                if (singlePos != single.Length)
+                {
+                    throw new PsignException("SingleResponse has trailing fields");
+                }
             }
 
             parsed.Add(new ParsedOcspSingleResponse(certIdTlv, status, thisUpdate, nextUpdate));
@@ -543,7 +633,33 @@ public static class OnlineTrust
                 int epos = 0;
                 var serialTlv = Ctx("RevokedCertificate.userCertificate", () => ReadTlv(entry, ref epos));
                 Ctx("RevokedCertificate.userCertificate INTEGER", () => ExpectTlv(serialTlv, 0x02));
+                var revocationDate = Ctx("RevokedCertificate.revocationDate", () => ReadTlv(entry, ref epos));
+                if (revocationDate.Length == 0 || revocationDate[0] is not (0x17 or 0x18))
+                {
+                    throw new PsignException("RevokedCertificate.revocationDate must be UTCTime or GeneralizedTime");
+                }
+
+                if (epos < entry.Length)
+                {
+                    var ext = Ctx("RevokedCertificate.crlEntryExtensions", () => ReadTlv(entry, ref epos));
+                    Ctx("RevokedCertificate.crlEntryExtensions", () => ExpectTlv(ext, 0x30));
+                    if (epos != entry.Length)
+                    {
+                        throw new PsignException("RevokedCertificate has trailing fields");
+                    }
+                }
+
                 revoked.Add(serialTlv);
+            }
+        }
+
+        if (tbsPos < tbs.Length)
+        {
+            var crlExts = Ctx("TBSCertList.crlExtensions", () => ReadTlv(tbs, ref tbsPos));
+            Ctx("TBSCertList.crlExtensions", () => ExpectTlv(crlExts, 0xa0));
+            if (tbsPos != tbs.Length)
+            {
+                throw new PsignException("TBSCertList has trailing fields");
             }
         }
 
@@ -626,10 +742,10 @@ public static class OnlineTrust
     internal static void EnsureTimeWindowFresh(string label, DateTimeOffset thisUpdate, DateTimeOffset? nextUpdate)
     {
         var now = DateTimeOffset.UtcNow;
-        static (int, int, int) Key(DateTimeOffset d)
+        static (int, int, int, int, int, int) Key(DateTimeOffset d)
         {
             var u = d.ToUniversalTime();
-            return (u.Year, u.Month, u.Day);
+            return (u.Year, u.Month, u.Day, u.Hour, u.Minute, u.Second);
         }
 
         if (Key(thisUpdate).CompareTo(Key(now)) > 0)
@@ -668,7 +784,11 @@ public static class OnlineTrust
             if (method.AsSpan().SequenceEqual(CaIssuersOidDer) && location is [0x86, ..])
             {
                 var body = Ctx("uniformResourceIdentifier", () => ExpectTlv(location, 0x86));
-                urls.Add(Utf8Strict(body, "AIA URL is not UTF-8"));
+                var uri = Utf8Strict(body, "AIA URL is not UTF-8");
+                if (uri.StartsWith("http://", StringComparison.Ordinal))
+                {
+                    urls.Add(uri);
+                }
             }
         }
 

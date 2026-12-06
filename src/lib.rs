@@ -338,6 +338,13 @@ fn execute_portable_verify(args: &crate::cli::VerifyArgs) -> anyhow::Result<Comm
     }
 
     if crate::artifact_signing_verify::requested(args) {
+        if args.catalog.is_some()
+            && args.catalog_hash_algorithm != crate::cli::CatalogHashAlgorithm::Sha256
+        {
+            return Err(anyhow::anyhow!(
+                "--mode portable verify --catalog derives each member digest algorithm from the catalog; --catalog-hash-algorithm must be sha256"
+            ));
+        }
         // Same policy as Windows mode; it re-hashes each subject, so no separate digest pass.
         let out = crate::artifact_signing_verify::verify_targets(args)?;
         if let Some(catalog) = &args.catalog {
@@ -346,6 +353,7 @@ fn execute_portable_verify(args: &crate::cli::VerifyArgs) -> anyhow::Result<Comm
                     std::ffi::OsString::from("verify-catalog-member"),
                     std::ffi::OsString::from("--catalog"),
                     catalog.as_os_str().to_os_string(),
+                    std::ffi::OsString::from("--"),
                     subject.as_os_str().to_os_string(),
                 ];
                 run_portable_args(&argv)?;
@@ -366,6 +374,7 @@ fn execute_portable_verify(args: &crate::cli::VerifyArgs) -> anyhow::Result<Comm
             .unwrap_or(&args.files[0]);
         let mut argv = vec![std::ffi::OsString::from("trust-verify-detached")];
         append_portable_trust_args(args, &mut argv);
+        argv.push(std::ffi::OsString::from("--"));
         argv.push(content.as_os_str().to_os_string());
         argv.push(signature.as_os_str().to_os_string());
         run_portable_args(&argv)?;
@@ -381,6 +390,7 @@ fn execute_portable_verify(args: &crate::cli::VerifyArgs) -> anyhow::Result<Comm
 
         let mut trust_argv = vec![std::ffi::OsString::from("trust-verify-catalog")];
         append_portable_trust_args(args, &mut trust_argv);
+        trust_argv.push(std::ffi::OsString::from("--"));
         trust_argv.push(catalog.as_os_str().to_os_string());
         run_portable_args(&trust_argv)?;
 
@@ -389,6 +399,7 @@ fn execute_portable_verify(args: &crate::cli::VerifyArgs) -> anyhow::Result<Comm
                 std::ffi::OsString::from("verify-catalog-member"),
                 std::ffi::OsString::from("--catalog"),
                 catalog.as_os_str().to_os_string(),
+                std::ffi::OsString::from("--"),
                 subject.as_os_str().to_os_string(),
             ];
             run_portable_args(&argv)?;
@@ -413,6 +424,7 @@ fn execute_portable_verify(args: &crate::cli::VerifyArgs) -> anyhow::Result<Comm
         let mut argv = Vec::new();
         argv.push(std::ffi::OsString::from(command));
         append_portable_trust_args(args, &mut argv);
+        argv.push(std::ffi::OsString::from("--"));
         argv.push(path.as_os_str().to_os_string());
         run_portable_args(&argv)?;
     }
@@ -428,9 +440,10 @@ fn execute_portable_inspect(
     };
     let argv = [
         std::ffi::OsString::from("inspect-authenticode"),
-        args.path.as_os_str().to_os_string(),
         std::ffi::OsString::from("--input"),
         std::ffi::OsString::from(input),
+        std::ffi::OsString::from("--"),
+        args.path.as_os_str().to_os_string(),
     ];
     run_portable_args(&argv)
 }
@@ -489,12 +502,13 @@ fn execute_portable_timestamp(args: &crate::cli::TimestampArgs) -> anyhow::Resul
         })?;
         let argv = [
             std::ffi::OsString::from("timestamp-pe-rfc3161"),
-            path.as_os_str().to_os_string(),
             std::ffi::OsString::from("--rfc3161-url"),
             std::ffi::OsString::from(url),
             std::ffi::OsString::from("--digest"),
             std::ffi::OsString::from(digest),
             std::ffi::OsString::from("--output"),
+            path.as_os_str().to_os_string(),
+            std::ffi::OsString::from("--"),
             path.as_os_str().to_os_string(),
         ];
         run_portable_args(&argv)?;

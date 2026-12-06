@@ -51,6 +51,11 @@ internal static class ArtifactSigningVerify
                     $"{flag} cannot be combined with --artifact-signing: Artifact Signing pins its own roots (use --artifact-signing-private-trust-root for Private Trust)");
             }
         }
+
+        if (args.ArtifactSigningPublisherId.Any(string.IsNullOrWhiteSpace))
+        {
+            throw new PsignException("--artifact-signing-publisher-id must not be empty");
+        }
     }
 
     /// <summary>Rust <c>trust_options</c>: Artifact Signing policy plus the verification date and online options.</summary>

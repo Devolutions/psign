@@ -96,6 +96,10 @@ public sealed class MlDsaPrivateKey
         {
             throw new PsignException("ML-DSA expanded private key is malformed");
         }
+        catch (CryptographicException e)
+        {
+            throw new PsignException("ML-DSA expanded private key is internally inconsistent", e);
+        }
 
         var key = new MlDsaPrivateKey(set, null, bytes.ToArray(), publicKey);
         var probe = Encoding.ASCII.GetBytes(ProbeMessage);
@@ -112,9 +116,23 @@ public sealed class MlDsaPrivateKey
         return key;
     }
 
-    /// <summary>Whether DER <c>PrivateKeyInfo</c> bytes carry an <c>id-ml-dsa-*</c> algorithm.</summary>
-    public static bool IsMlDsaPkcs8Der(ReadOnlySpan<byte> der) =>
-        TryDecodePrivateKeyInfo(der, out var info) && MlDsaX509.IsMlDsaOid(info.AlgorithmOid);
+    /// <summary>Whether DER/BER <c>PrivateKeyInfo</c> bytes declare an <c>id-ml-dsa-*</c> algorithm OID.</summary>
+    public static bool IsMlDsaPkcs8Der(ReadOnlySpan<byte> der)
+    {
+        try
+        {
+            var reader = new AsnReader(der.ToArray(), AsnEncodingRules.BER);
+            var seq = reader.ReadSequence();
+            _ = seq.ReadIntegerBytes();
+            var alg = seq.ReadSequence();
+            var oid = alg.ReadObjectIdentifier();
+            return MlDsaX509.IsMlDsaOid(oid);
+        }
+        catch (AsnContentException)
+        {
+            return false;
+        }
+    }
 
     /// <summary>
     /// Parse PEM (<c>PRIVATE KEY</c>) or DER PKCS#8 bytes; returns <c>null</c> when they hold a key of another algorithm
@@ -157,7 +175,14 @@ public sealed class MlDsaPrivateKey
     public static MlDsaPrivateKey FromPkcs8Pem(string pem)
     {
         var der = PemPrivateKeyDer(pem) ?? throw new PsignException("private key PEM label must be PRIVATE KEY");
-        return FromPkcs8Der(der);
+        try
+        {
+            return FromPkcs8Der(der);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(der);
+        }
     }
 
     /// <summary>Parse DER PKCS#8 <c>PrivateKeyInfo</c> / <c>OneAsymmetricKey</c> carrying an ML-DSA key.</summary>
@@ -168,23 +193,41 @@ public sealed class MlDsaPrivateKey
             throw new PsignException("decode PKCS#8 PrivateKeyInfo: malformed DER");
         }
 
-        if (MlDsaX509.FromOid(info.AlgorithmOid) is not { } set)
+        try
         {
-            throw new PsignException($"PKCS#8 private key algorithm {info.AlgorithmOid} is not ML-DSA");
+            if (MlDsaX509.FromOid(info.AlgorithmOid) is not { } set)
+            {
+                throw new PsignException($"PKCS#8 private key algorithm {info.AlgorithmOid} is not ML-DSA");
+            }
+
+            if (info.HasParameters)
+            {
+                throw new PsignException($"{MlDsaX509.Name(set)} PKCS#8 AlgorithmIdentifier parameters must be absent");
+            }
+
+            var key = FromPrivateKeyOctets(set, info.PrivateKey);
+            if (info.PublicKey is { } publicKey && !publicKey.AsSpan().SequenceEqual(key._publicKey))
+            {
+                key.ClearSecrets();
+                throw new PsignException($"{MlDsaX509.Name(set)} PKCS#8 publicKey does not match the private key");
+            }
+
+            return key;
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(info.PrivateKey);
+        }
+    }
+
+    internal void ClearSecrets()
+    {
+        if (_seed is not null)
+        {
+            CryptographicOperations.ZeroMemory(_seed);
         }
 
-        if (info.HasParameters)
-        {
-            throw new PsignException($"{MlDsaX509.Name(set)} PKCS#8 AlgorithmIdentifier parameters must be absent");
-        }
-
-        var key = FromPrivateKeyOctets(set, info.PrivateKey);
-        if (info.PublicKey is { } publicKey && !publicKey.AsSpan().SequenceEqual(key._publicKey))
-        {
-            throw new PsignException($"{MlDsaX509.Name(set)} PKCS#8 publicKey does not match the private key");
-        }
-
-        return key;
+        CryptographicOperations.ZeroMemory(_expanded);
     }
 
     /// <summary>Encoded expanded private key (<c>skEncode</c>; a copy).</summary>
@@ -195,7 +238,7 @@ public sealed class MlDsaPrivateKey
 
     /// <summary>Pure ML-DSA signature (deterministic variant, empty context) over <paramref name="message"/>.</summary>
     public byte[] Sign(ReadOnlySpan<byte> message) =>
-        MlDsa.SignWithExpandedKey(ParameterSet, _expanded, message, ReadOnlySpan<byte>.Empty, deterministic: true);
+        MlDsa.SignWithValidatedExpandedKey(ParameterSet, _expanded, message, ReadOnlySpan<byte>.Empty, deterministic: true);
 
     /// <summary>Whether <paramref name="cert"/>'s subject public key is this key's public key.</summary>
     public bool MatchesCertificate(CertificateInfo cert)
@@ -223,19 +266,38 @@ public sealed class MlDsaPrivateKey
     /// <summary>DER PKCS#8 <c>PrivateKeyInfo</c> (v1, no public key, no attributes).</summary>
     public byte[] ToPkcs8Der()
     {
-        var writer = new AsnWriter(AsnEncodingRules.DER);
-        using (writer.PushSequence())
+        var octets = PrivateKeyOctets();
+        try
         {
-            writer.WriteInteger(0);
-            writer.WriteEncodedValue(SignatureAlgorithm.Encode());
-            writer.WriteOctetString(PrivateKeyOctets());
-        }
+            var writer = new AsnWriter(AsnEncodingRules.DER);
+            using (writer.PushSequence())
+            {
+                writer.WriteInteger(0);
+                writer.WriteEncodedValue(SignatureAlgorithm.Encode());
+                writer.WriteOctetString(octets);
+            }
 
-        return writer.Encode();
+            return writer.Encode();
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(octets);
+        }
     }
 
     /// <summary>PEM PKCS#8 (<c>-----BEGIN PRIVATE KEY-----</c>, 64-column base64, trailing newline).</summary>
-    public string ToPkcs8Pem() => Pem.Encode("PRIVATE KEY", ToPkcs8Der());
+    public string ToPkcs8Pem()
+    {
+        var der = ToPkcs8Der();
+        try
+        {
+            return Pem.Encode("PRIVATE KEY", der);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(der);
+        }
+    }
 
     /// <summary>RFC 9881 <c>ML-DSA-PrivateKey</c> octets: <c>seed</c> when known, otherwise <c>expandedKey</c>.</summary>
     private byte[] PrivateKeyOctets()
@@ -288,7 +350,14 @@ public sealed class MlDsaPrivateKey
                             throw new PsignException($"{name} expandedKey OCTET STRING: {e.Message}");
                         }
 
-                        return FromExpandedBytes(set, inner);
+                        try
+                        {
+                            return FromExpandedBytes(set, inner);
+                        }
+                        finally
+                        {
+                            CryptographicOperations.ZeroMemory(inner);
+                        }
                     }
 
                 // both SEQUENCE { seed, expandedKey }
@@ -310,18 +379,26 @@ public sealed class MlDsaPrivateKey
                             throw new PsignException($"{name} private key SEQUENCE: {e.Message}");
                         }
 
-                        if (seed.Length != 32)
+                        try
                         {
-                            throw new PsignException($"{name} private key seed must be 32 bytes");
-                        }
+                            if (seed.Length != 32)
+                            {
+                                throw new PsignException($"{name} private key seed must be 32 bytes");
+                            }
 
-                        var key = FromSeed(set, seed);
-                        if (!key._expanded.AsSpan().SequenceEqual(expanded))
+                            var key = FromSeed(set, seed);
+                            if (!CryptographicOperations.FixedTimeEquals(key._expanded, expanded))
+                            {
+                                throw new PsignException($"{name} private key expandedKey does not match its seed");
+                            }
+
+                            return key;
+                        }
+                        finally
                         {
-                            throw new PsignException($"{name} private key expandedKey does not match its seed");
+                            CryptographicOperations.ZeroMemory(seed);
+                            CryptographicOperations.ZeroMemory(expanded);
                         }
-
-                        return key;
                     }
             }
         }
@@ -361,22 +438,36 @@ public sealed class MlDsaPrivateKey
             }
 
             var privateKey = seq.ReadOctetString();
-            if (seq.HasData && seq.PeekTag().HasSameClassAndValue(new Asn1Tag(TagClass.ContextSpecific, 0)))
+            var attributesTag = new Asn1Tag(TagClass.ContextSpecific, 0, isConstructed: true);
+            if (seq.HasData && seq.PeekTag() == attributesTag)
             {
                 _ = seq.ReadEncodedValue();
             }
 
             byte[]? publicKey = null;
-            if (seq.HasData && seq.PeekTag().HasSameClassAndValue(new Asn1Tag(TagClass.ContextSpecific, 1)))
+            var publicKeyTag = new Asn1Tag(TagClass.ContextSpecific, 1, isConstructed: false);
+            if (seq.HasData && seq.PeekTag() == publicKeyTag)
             {
-                publicKey = seq.ReadBitString(out var unusedBits, new Asn1Tag(TagClass.ContextSpecific, 1));
+                if (version != 1)
+                {
+                    CryptographicOperations.ZeroMemory(privateKey);
+                    return false;
+                }
+
+                publicKey = seq.ReadBitString(out var unusedBits, publicKeyTag);
                 if (unusedBits != 0)
                 {
+                    CryptographicOperations.ZeroMemory(privateKey);
                     return false;
                 }
             }
 
-            seq.ThrowIfNotEmpty();
+            if (seq.HasData)
+            {
+                CryptographicOperations.ZeroMemory(privateKey);
+                return false;
+            }
+
             parts = new PrivateKeyInfoParts(oid, hasParameters, privateKey, publicKey);
             return true;
         }
@@ -418,22 +509,36 @@ public sealed class MlDsaPrivateKey
             throw new PsignException("PRIVATE KEY PEM block is not terminated");
         }
 
-        var b64 = new StringBuilder();
-        foreach (var c in text.AsSpan(bodyStart, stop - bodyStart))
+        if (text.IndexOf(begin, stop + end.Length, StringComparison.Ordinal) >= 0)
         {
-            if (!char.IsWhiteSpace(c))
-            {
-                b64.Append(c);
-            }
+            throw new PsignException("PRIVATE KEY PEM contains multiple PRIVATE KEY blocks");
         }
 
+        var b64 = new StringBuilder();
         try
         {
+            foreach (var c in text.AsSpan(bodyStart, stop - bodyStart))
+            {
+                if (!char.IsWhiteSpace(c))
+                {
+                    b64.Append(c);
+                }
+            }
+
+            if (b64.Length == 0)
+            {
+                throw new PsignException("PRIVATE KEY PEM block is empty");
+            }
+
             return Convert.FromBase64String(b64.ToString());
         }
         catch (FormatException e)
         {
             throw new PsignException($"decode PRIVATE KEY PEM base64: {e.Message}");
+        }
+        finally
+        {
+            b64.Clear();
         }
     }
 }

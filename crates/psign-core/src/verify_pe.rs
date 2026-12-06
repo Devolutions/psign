@@ -1,10 +1,8 @@
-use super::pe_digest::{ParsedPe, PeAuthenticodeHashKind, pe_authenticode_digest};
+use super::pe_digest::{ParsedPe, pe_authenticode_digest};
 use crate::pe_embed::pe_validate_attribute_certificate_table_alignment;
 use crate::pkcs7_wire::normalize_pkcs7_der_for_authenticode;
 use anyhow::{Result, anyhow};
-use authenticode::{
-    AttributeCertificateIterator, AuthenticodeSignature, WIN_CERT_TYPE_PKCS_SIGNED_DATA,
-};
+use authenticode::{AttributeCertificateIterator, WIN_CERT_TYPE_PKCS_SIGNED_DATA};
 
 #[derive(Debug, Clone)]
 pub struct PeDigestConsistencyResult {
@@ -76,17 +74,15 @@ fn verify_pe_authenticode_digest_consistency_status(
             continue;
         }
         let normalized = normalize_pkcs7_der_for_authenticode(attr.data);
-        let sig = AuthenticodeSignature::from_bytes(normalized.as_ref())
+        let (kind, embedded) = crate::pkcs7::spc_indirect_digest_and_kind(normalized.as_ref())
             .map_err(|e| anyhow!("PKCS#7 Authenticode parse failed: {e}"))?;
         pkcs7_count += 1;
-        let embedded = sig.digest();
-        let kind = PeAuthenticodeHashKind::from_digest_byte_len(embedded.len())?;
         let computed = pe_authenticode_digest(bytes, kind)?;
-        if computed.as_slice() != embedded {
+        if computed.as_slice() != embedded.as_slice() {
             return Err(anyhow!(
                 "Rust SIP digest mismatch for PKCS#7 entry {idx}: recomputed {} vs embedded {}",
                 hex_lower(&computed),
-                hex_lower(embedded)
+                hex_lower(&embedded)
             ));
         }
         last_hex = hex_lower(&computed);

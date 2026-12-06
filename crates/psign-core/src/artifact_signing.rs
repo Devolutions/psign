@@ -316,7 +316,8 @@ pub(crate) fn subject_display(cert: &Certificate) -> String {
 fn pkcs7_signer_identity(
     pkcs7_der: &[u8],
 ) -> Result<(Certificate, Option<ArtifactSigningIdentity>)> {
-    let sd = parse_pkcs7_signed_data_der(pkcs7_der)?;
+    let normalized = crate::pkcs7_wire::normalize_pkcs7_der_for_authenticode(pkcs7_der);
+    let sd = parse_pkcs7_signed_data_der(normalized.as_ref())?;
     let si = sd
         .signer_infos
         .0
@@ -548,9 +549,16 @@ fn artifact_signing_anchors(
     let certs: Vec<Cert> = certs
         .into_iter()
         .filter(|c| {
-            cert_sha1_thumbprint(c)
-                .map(|t| !PUBLIC_TRUST_ROOTS.iter().any(|r| r.sha1 == t))
-                .unwrap_or(false)
+            let Ok(sha1) = cert_sha1_thumbprint(c) else {
+                return false;
+            };
+            let Ok(der) = c.to_der() else {
+                return false;
+            };
+            let sha256 = sha2::Sha256::digest(&der);
+            !PUBLIC_TRUST_ROOTS
+                .iter()
+                .any(|r| r.sha1 == sha1 || r.sha256 == sha256.as_slice())
         })
         .collect();
     if certs.is_empty() {

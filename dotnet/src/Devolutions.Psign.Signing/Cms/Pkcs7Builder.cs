@@ -333,6 +333,46 @@ public static class Pkcs7Builder
     public static byte[] AuthenticodeSignedAttributesDer(SpcIndirectDataContent indirect, AuthenticodeHashKind kind) =>
         SignedAttributesDer(AuthenticodeSignedAttributes(indirect, kind));
 
+    private static void ValidateMlDsaBuilderInputs(
+        CertificateInfo signerCert,
+        byte[] signature,
+        AlgorithmIdentifier signatureAlgorithm)
+    {
+        if (MlDsaX509.AlgorithmParameterSet(signatureAlgorithm) is not { } sigSet)
+        {
+            if (MlDsaX509.SpkiParameterSet(signerCert.SubjectPublicKeyInfo) is { } certSet)
+            {
+                throw new PsignException(
+                    $"signer certificate carries a {MlDsaX509.Name(certSet)} key but CMS signatureAlgorithm is {signatureAlgorithm.Oid}");
+            }
+
+            return;
+        }
+
+        MlDsaParameterSet keySet;
+        try
+        {
+            (keySet, _) = MlDsaX509.SpkiPublicKey(signerCert.SubjectPublicKeyInfo);
+        }
+        catch (PsignException e)
+        {
+            throw new PsignException($"CMS ML-DSA signer certificate: {e.Message}", e);
+        }
+
+        if (keySet != sigSet)
+        {
+            throw new PsignException(
+                $"CMS signatureAlgorithm {MlDsaX509.Name(sigSet)} does not match signer certificate {MlDsaX509.Name(keySet)} key");
+        }
+
+        var expectedLen = MlDsa.SignatureSize(sigSet);
+        if (signature.Length != expectedLen)
+        {
+            throw new PsignException(
+                $"{MlDsaX509.Name(sigSet)} CMS signature must be {expectedLen} bytes (got {signature.Length})");
+        }
+    }
+
     /// <summary>
     /// Create Authenticode PKCS#7 <c>ContentInfo(SignedData)</c> DER. <paramref name="signer"/> receives the digest of the
     /// DER signed attributes.
@@ -347,6 +387,7 @@ public static class Pkcs7Builder
         RequireSigningDigest(kind);
         var attrs = AuthenticodeSignedAttributes(indirect, kind);
         var (signature, signatureAlgorithm) = SignAttributes(signer, attrs, kind, AuthenticodeRsaSignatureAlgorithm());
+        ValidateMlDsaBuilderInputs(signerCert, signature, signatureAlgorithm);
         var signerInfo = new CmsSignerInfo(
             1,
             CmsSignerInfo.IssuerAndSerialSid(signerCert),
@@ -417,6 +458,7 @@ public static class Pkcs7Builder
         RequireSigningDigest(kind);
         var attrs = signedAttributes ?? SignedAttributes(econtentType, econtentDer, kind, Pkcs7SignedAttributeProfile.Basic, null);
         var (signature, signatureAlgorithm) = SignAttributes(signer, attrs, kind, RsaDigestSignatureAlgorithm(kind));
+        ValidateMlDsaBuilderInputs(signerCert, signature, signatureAlgorithm);
         var signerInfo = new CmsSignerInfo(
             1,
             CmsSignerInfo.IssuerAndSerialSid(signerCert),
@@ -513,6 +555,11 @@ public static class Pkcs7Builder
         if (t is null || t.Value.End != token.Length)
         {
             throw new PsignException("timestamp token ContentInfo: malformed DER");
+        }
+
+        if (t.Value.Tag != 0x30)
+        {
+            throw new PsignException("timestamp token ContentInfo must be an ASN.1 SEQUENCE");
         }
 
         var result = sd.Clone();

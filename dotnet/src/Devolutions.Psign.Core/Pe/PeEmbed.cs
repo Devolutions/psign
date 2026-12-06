@@ -221,6 +221,11 @@ public static class PeEmbed
     /// <summary>Append a PKCS#7 signature as a new <c>WIN_CERTIFICATE</c> and refresh the checksum.</summary>
     public static byte[] AppendPkcs7Certificate(byte[] image, ReadOnlySpan<byte> pkcs7)
     {
+        if (pkcs7.IsEmpty)
+        {
+            throw new PsignException("PKCS#7 signature payload is empty");
+        }
+
         var wrapped = WrapPkcs7InWinCertificate(pkcs7);
         var (va, size) = ReadSecurityDataDirectory(image);
         ValidateAlignment(va, size);
@@ -264,6 +269,11 @@ public static class PeEmbed
     /// <summary>Replace the <paramref name="pkcs7Index"/>-th PKCS#7 <c>WIN_CERTIFICATE</c> and refresh the checksum.</summary>
     public static byte[] ReplacePkcs7CertificateAt(byte[] image, int pkcs7Index, ReadOnlySpan<byte> pkcs7)
     {
+        if (pkcs7.IsEmpty)
+        {
+            throw new PsignException("PKCS#7 signature payload is empty");
+        }
+
         var replacement = WrapPkcs7InWinCertificate(pkcs7);
         var (va, size) = ReadSecurityDataDirectory(image);
         ValidateAlignment(va, size);

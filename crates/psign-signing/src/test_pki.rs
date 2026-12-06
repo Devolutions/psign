@@ -727,6 +727,14 @@ fn build_test_ca_issuer(
             format_windows_dn(&cert.tbs_certificate.subject)
         );
     }
+    if let Ok(Some((_, ku))) = cert.tbs_certificate.get::<KeyUsage>()
+        && !ku.0.contains(KeyUsages::KeyCertSign)
+    {
+        bail!(
+            "issuer certificate '{}' KeyUsage does not assert keyCertSign",
+            format_windows_dn(&cert.tbs_certificate.subject)
+        );
+    }
     if let Some(key) =
         MlDsaPrivateKey::from_pem_or_der(key_bytes).context("parse CA ML-DSA private key")?
     {
@@ -779,11 +787,6 @@ pub fn generate_root_ca_with_key_algorithm(
         bail!("validity_days must be at least 1");
     }
     let subject = parse_distinguished_name(&spec.subject)?;
-    let private_key = TestPkiPrivateKey::generate(key_algorithm, spec.key_bits, "Root CA")?;
-    let spki = private_key
-        .subject_public_key_info()
-        .context("encode Root CA SubjectPublicKeyInfo")?;
-
     let now = SystemTime::now();
     let not_before = now
         .checked_sub(Duration::from_secs(NOT_BEFORE_CLOCK_SKEW_SECS))
@@ -792,6 +795,11 @@ pub fn generate_root_ca_with_key_algorithm(
         .checked_add(Duration::from_secs(u64::from(spec.validity_days) * 86_400))
         .ok_or_else(|| anyhow!("validity_days overflow"))?;
     let validity = build_validity(not_before, not_after)?;
+
+    let private_key = TestPkiPrivateKey::generate(key_algorithm, spec.key_bits, "Root CA")?;
+    let spki = private_key
+        .subject_public_key_info()
+        .context("encode Root CA SubjectPublicKeyInfo")?;
 
     let ski = SubjectKeyIdentifier(compute_ski_octet_string(&spki)?);
     let bc = BasicConstraints {
@@ -876,12 +884,12 @@ pub fn issue_code_signing_cert_with_key_algorithm(
         }
     }
 
+    let validity = leaf_validity_clamped_to_ca(&ca.cert, spec.validity_days)?;
     let leaf_private_key =
         TestPkiPrivateKey::generate(key_algorithm, spec.key_bits, "Code Signing")?;
     let leaf_spki = leaf_private_key
         .subject_public_key_info()
         .context("encode Code Signing SubjectPublicKeyInfo")?;
-    let validity = leaf_validity_clamped_to_ca(&ca.cert, spec.validity_days)?;
 
     let ski = SubjectKeyIdentifier(compute_ski_octet_string(&leaf_spki)?);
     let aki = AuthorityKeyIdentifier {
@@ -916,9 +924,13 @@ pub fn issue_code_signing_cert_with_key_algorithm(
         extensions: Some(extensions),
     };
     let cert = sign_tbs_certificate(tbs, &ca.private_key)?;
-    let mut chain = Vec::with_capacity(1 + ca.extra_chain_certs_der.len());
-    chain.push(ca.cert_der.clone());
-    chain.extend(ca.extra_chain_certs_der.iter().cloned());
+    let cert_der_for_dedup = cert
+        .to_der()
+        .context("encode generated X.509 certificate DER")?;
+    let chain = dedup_chain_certs(
+        &cert_der_for_dedup,
+        std::iter::once(&ca.cert_der).chain(ca.extra_chain_certs_der.iter()),
+    );
     let eku_strings = eku_oids.iter().map(ToString::to_string).collect();
 
     finalize_generated_material(
@@ -1061,12 +1073,19 @@ pub fn encode_pfx_der(material: &GeneratedCertMaterial, password: &str) -> Resul
         PickyCert::from_der(&material.cert_der).context("parse generated certificate for PFX")?;
     let ml_dsa_key = MlDsaPrivateKey::from_pem_or_der(material.private_key_pem.as_bytes())
         .context("parse generated ML-DSA private key for PFX")?;
-    let private_key = match ml_dsa_key {
-        Some(_) => None,
-        None => Some(
-            PrivateKey::from_pem_str(&material.private_key_pem)
-                .context("parse generated PKCS#8 private key for PFX")?,
-        ),
+    let private_key = match &ml_dsa_key {
+        Some(key) => {
+            key.ensure_matches_certificate(&material.cert)
+                .context("verify generated ML-DSA key matches certificate for PFX")?;
+            None
+        }
+        None => {
+            let key = PrivateKey::from_pem_str(&material.private_key_pem)
+                .context("parse generated PKCS#8 private key for PFX")?;
+            crate::pkcs12::key_matches_cert(&material.cert_der, &key)
+                .context("verify generated key matches certificate for PFX")?;
+            Some(key)
+        }
     };
     let local_key_id = Sha1::digest(
         material
@@ -1081,7 +1100,8 @@ pub fn encode_pfx_der(material: &GeneratedCertMaterial, password: &str) -> Resul
     let mut context =
         Pkcs12CryptoContext::new_with_password(password).context("initialize PKCS#12 context")?;
 
-    let mut cert_bags = Vec::with_capacity(1 + material.chain_certs_der.len());
+    let unique_chain = dedup_chain_certs(&material.cert_der, material.chain_certs_der.iter());
+    let mut cert_bags = Vec::with_capacity(1 + unique_chain.len());
     cert_bags.push(
         SafeBag::new_certificate(
             leaf_cert,
@@ -1089,7 +1109,7 @@ pub fn encode_pfx_der(material: &GeneratedCertMaterial, password: &str) -> Resul
         )
         .context("create PFX leaf certificate bag")?,
     );
-    for chain_der in &material.chain_certs_der {
+    for chain_der in &unique_chain {
         let chain_cert =
             PickyCert::from_der(chain_der).context("parse chain certificate for PFX")?;
         cert_bags.push(
@@ -1212,11 +1232,26 @@ fn push_extension<E: AsExtension>(
     Ok(())
 }
 
+fn dedup_chain_certs<'a>(
+    leaf_der: &[u8],
+    chain: impl IntoIterator<Item = &'a Vec<u8>>,
+) -> Vec<Vec<u8>> {
+    let mut seen = std::collections::HashSet::new();
+    seen.insert(leaf_der.to_vec());
+    let mut out = Vec::new();
+    for der in chain {
+        if seen.insert(der.clone()) {
+            out.push(der.clone());
+        }
+    }
+    out
+}
+
 fn rfc5280_time_from_system_time(time: SystemTime) -> Result<Time> {
     let generalized = GeneralizedTime::try_from(time)
         .map_err(|e| anyhow!("convert SystemTime to GeneralizedTime: {e}"))?;
     let dt = generalized.to_date_time();
-    if dt.year() <= UtcTime::MAX_YEAR {
+    if dt.year() >= 1950 && dt.year() <= UtcTime::MAX_YEAR {
         Ok(Time::UtcTime(
             UtcTime::from_date_time(dt).map_err(|e| anyhow!("encode RFC 5280 UtcTime: {e}"))?,
         ))
@@ -1226,12 +1261,14 @@ fn rfc5280_time_from_system_time(time: SystemTime) -> Result<Time> {
 }
 
 fn build_validity(not_before: SystemTime, not_after: SystemTime) -> Result<Validity> {
-    if not_after <= not_before {
+    let nb = rfc5280_time_from_system_time(not_before)?;
+    let na = rfc5280_time_from_system_time(not_after)?;
+    if na.to_system_time() <= nb.to_system_time() {
         bail!("certificate not_after must be strictly after not_before");
     }
     Ok(Validity {
-        not_before: rfc5280_time_from_system_time(not_before)?,
-        not_after: rfc5280_time_from_system_time(not_after)?,
+        not_before: nb,
+        not_after: na,
     })
 }
 
@@ -1253,7 +1290,13 @@ fn leaf_validity_clamped_to_ca(ca_cert: &Certificate, validity_days: u32) -> Res
         .checked_add(Duration::from_secs(u64::from(validity_days) * 86_400))
         .ok_or_else(|| anyhow!("validity_days overflow"))?;
     let not_after = desired_not_after.min(ca_not_after);
-    build_validity(not_before, not_after)
+    build_validity(not_before, not_after).with_context(|| {
+        format!(
+            "CA certificate validity window cannot cover the requested leaf validity (ca not_before={}, not_after={})",
+            ca_cert.tbs_certificate.validity.not_before,
+            ca_cert.tbs_certificate.validity.not_after
+        )
+    })
 }
 
 fn sign_tbs_certificate(

@@ -3,13 +3,11 @@
 use crate::esd_digest::{
     WIM_HEADER_PACKED_SIZE, compute_wim_image_digest_from_header, read_embedded_pkcs7,
 };
-use crate::pe_digest::PeAuthenticodeHashKind;
 use crate::trust_pkcs7::Pkcs7DigestBinding;
 use crate::trust_verify_pe::{
     TrustVerifyPeOptions, TrustVerifyPeReport, trust_material_for, verify_pkcs7_entry,
 };
 use anyhow::{Context, Result, anyhow};
-use authenticode::AuthenticodeSignature;
 use std::io::Read;
 use std::path::Path;
 
@@ -25,12 +23,10 @@ pub fn trust_verify_wim_esd_path(
         .with_context(|| format!("read WIM/ESD header {}", path.display()))?;
 
     let pkcs7 = read_embedded_pkcs7(path, &header)?;
-    let sig = AuthenticodeSignature::from_bytes(&pkcs7)
+    let (kind, embedded_digest) = crate::pkcs7::spc_indirect_digest_and_kind(&pkcs7)
         .map_err(|e| anyhow!("WIM/ESD PKCS#7 parse failed: {e}"))?;
-    let embedded_digest = sig.digest();
-    let kind = PeAuthenticodeHashKind::from_digest_byte_len(embedded_digest.len())?;
     let computed = compute_wim_image_digest_from_header(path, &header, kind)?;
-    if computed.as_slice() != embedded_digest {
+    if computed.as_slice() != embedded_digest.as_slice() {
         return Err(anyhow!(
             "WIM/ESD Authenticode digest mismatch before trust checks (Rust SIP vs PKCS#7 indirect digest)"
         ));

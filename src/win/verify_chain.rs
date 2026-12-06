@@ -22,7 +22,9 @@ fn alg_from_oid(oid: &str) -> String {
         "2.16.840.1.101.3.4.2.1" => DigestAlgorithm::Sha256.as_signtool_name().to_string(),
         "2.16.840.1.101.3.4.2.2" => DigestAlgorithm::Sha384.as_signtool_name().to_string(),
         "2.16.840.1.101.3.4.2.3" => DigestAlgorithm::Sha512.as_signtool_name().to_string(),
-        _ => "unknown".to_string(),
+        other => psign_core::ml_dsa::MlDsaParameterSet::from_oid_str(other)
+            .map(|set| set.name().to_string())
+            .unwrap_or_else(|| "unknown".to_string()),
     }
 }
 
@@ -139,19 +141,24 @@ pub fn chain_root_subject_contains(
     if chain.is_null() {
         return Ok(false);
     }
-    // SAFETY: CertGetCertificateChain returned a chain context.
-    let simple = unsafe { *(*chain).rgpChain };
+    // SAFETY: CertGetCertificateChain returned a non-null chain context.
+    let (chain_count, chains_ptr) = unsafe { ((*chain).cChain, (*chain).rgpChain) };
+    if chain_count == 0 || chains_ptr.is_null() {
+        unsafe { CertFreeCertificateChain(chain) };
+        return Ok(false);
+    }
+    let simple = unsafe { *chains_ptr };
     if simple.is_null() {
         unsafe { CertFreeCertificateChain(chain) };
         return Ok(false);
     }
-    let count = unsafe { (*simple).cElement };
-    if count == 0 {
+    let (count, elements_ptr) = unsafe { ((*simple).cElement, (*simple).rgpElement) };
+    if count == 0 || elements_ptr.is_null() {
         unsafe { CertFreeCertificateChain(chain) };
         return Ok(false);
     }
     let last_idx = (count - 1) as isize;
-    let el = unsafe { *(*simple).rgpElement.offset(last_idx) };
+    let el = unsafe { *elements_ptr.offset(last_idx) };
     if el.is_null() {
         unsafe { CertFreeCertificateChain(chain) };
         return Ok(false);

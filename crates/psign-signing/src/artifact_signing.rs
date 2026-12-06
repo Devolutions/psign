@@ -27,7 +27,7 @@ const AZURE_DATA_PLANE_SUFFIXES: [&str; 2] =
     [".codesigning.azure.net", ".artifactsigning.azure.net"];
 
 /// Authentication mode for **`codesigning.azure.net`**.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum CodesigningAuth {
     ManagedIdentity {
         client_id: Option<String>,
@@ -49,6 +49,48 @@ pub enum CodesigningAuth {
     },
 }
 
+impl std::fmt::Debug for CodesigningAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ManagedIdentity {
+                client_id,
+                resource_id,
+            } => f
+                .debug_struct("ManagedIdentity")
+                .field("client_id", client_id)
+                .field("resource_id", resource_id)
+                .finish(),
+            Self::Bearer(_) => f.write_str("Bearer(<redacted>)"),
+            Self::ClientCredentials {
+                tenant_id,
+                client_id,
+                ..
+            } => f
+                .debug_struct("ClientCredentials")
+                .field("tenant_id", tenant_id)
+                .field("client_id", client_id)
+                .field("client_secret", &"<redacted>")
+                .finish(),
+            Self::WorkloadIdentity {
+                tenant_id,
+                client_id,
+                federated_token_file,
+            } => f
+                .debug_struct("WorkloadIdentity")
+                .field("tenant_id", tenant_id)
+                .field("client_id", client_id)
+                .field("federated_token_file", federated_token_file)
+                .finish(),
+            Self::DefaultChain {
+                exclude_credentials,
+            } => f
+                .debug_struct("DefaultChain")
+                .field("exclude_credentials", exclude_credentials)
+                .finish(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum CodesigningCredentialType {
     Default,
@@ -58,7 +100,7 @@ pub enum CodesigningCredentialType {
     WorkloadIdentity,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct CodesigningAuthInput {
     pub access_token: Option<String>,
     pub managed_identity: bool,
@@ -69,6 +111,31 @@ pub struct CodesigningAuthInput {
     pub federated_token_file: Option<String>,
     pub credential_type: Option<CodesigningCredentialType>,
     pub exclude_credentials: Vec<String>,
+}
+
+impl std::fmt::Debug for CodesigningAuthInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CodesigningAuthInput")
+            .field(
+                "access_token",
+                &self.access_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("managed_identity", &self.managed_identity)
+            .field(
+                "managed_identity_resource_id",
+                &self.managed_identity_resource_id,
+            )
+            .field("tenant_id", &self.tenant_id)
+            .field("client_id", &self.client_id)
+            .field(
+                "client_secret",
+                &self.client_secret.as_ref().map(|_| "<redacted>"),
+            )
+            .field("federated_token_file", &self.federated_token_file)
+            .field("credential_type", &self.credential_type)
+            .field("exclude_credentials", &self.exclude_credentials)
+            .finish()
+    }
 }
 
 /// Parameters for **`…/certificateprofiles/{profile}:sign`** (blocking).
@@ -581,17 +648,32 @@ pub fn submit_codesign_hash_blocking(
     let account = params.account_name.trim();
     let profile = params.profile_name.trim();
     let api = params.api_version.trim();
-    let submit_url = format!(
-        "{base}/codesigningaccounts/{account}/certificateprofiles/{profile}:sign?api-version={api}",
-    );
+    let sig_alg = params.signature_algorithm.trim();
+    if account.is_empty() || profile.is_empty() || api.is_empty() || sig_alg.is_empty() {
+        return Err(anyhow!(
+            "Artifact Signing account, profile, API version, and signature algorithm must not be empty"
+        ));
+    }
+    let mut submit_url = Url::parse(&base).context("parse Artifact Signing base URL")?;
+    submit_url
+        .path_segments_mut()
+        .map_err(|_| anyhow!("Artifact Signing base URL cannot be a base"))?
+        .pop_if_empty()
+        .extend([
+            "codesigningaccounts",
+            account,
+            "certificateprofiles",
+            &format!("{profile}:sign"),
+        ]);
+    submit_url.query_pairs_mut().append_pair("api-version", api);
 
     let body = serde_json::json!({
-        "signatureAlgorithm": params.signature_algorithm.trim(),
+        "signatureAlgorithm": sig_alg,
         "digest": base64::engine::general_purpose::STANDARD.encode(&params.digest),
     });
 
     let mut req = http
-        .post(&submit_url)
+        .post(submit_url)
         .header("Authorization", format!("Bearer {token}"))
         .json(&body);
     if let Some(c) = params

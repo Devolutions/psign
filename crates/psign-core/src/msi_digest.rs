@@ -10,7 +10,6 @@
 
 use super::pe_digest::PeAuthenticodeHashKind;
 use anyhow::{Result, anyhow};
-use authenticode::AuthenticodeSignature;
 use cfb::{CompoundFile, Entry};
 use digest::Digest;
 use sha1::Sha1;
@@ -477,13 +476,31 @@ fn normalize_root_stream_sector_order(image: &mut [u8], name: &str) -> Result<()
     let Some(entry) = found else {
         return Ok(());
     };
-    let size = u64::from_le_bytes(image[entry + 120..entry + 128].try_into()?);
+    let major_version = u16::from_le_bytes([image[0x1A], image[0x1B]]);
+    let size = if major_version <= 3 {
+        // MS-CFB §2.6.1: for version 3 compound files, the upper 32 bits of Stream Size MUST be ignored.
+        u64::from(u32::from_le_bytes(
+            image[entry + 120..entry + 124].try_into()?,
+        ))
+    } else {
+        u64::from_le_bytes(image[entry + 120..entry + 128].try_into()?)
+    };
     if size < mini_cutoff {
         return Ok(());
     }
     let old = chain(image, cfb_u32(image, entry + 116)?)?;
+    if old.is_empty() {
+        return Err(anyhow!(
+            "compound file regular stream has an empty sector chain"
+        ));
+    }
     let mut sorted = old.clone();
     sorted.sort_unstable();
+    if sorted.windows(2).any(|w| w[0] == w[1]) {
+        return Err(anyhow!(
+            "compound file sector chain contains duplicate sectors"
+        ));
+    }
     if sorted == old {
         return Ok(());
     }
@@ -538,26 +555,21 @@ pub fn msi_rsa_sha256_signer_prehash_digest(data: &[u8], signer_index: usize) ->
     crate::pkcs7::signed_data_rsa_sha256_signer_prehash_digest(&sd, signer_index)
 }
 
-/// Compare PKCS#7 indirect digest with a Rust MSI SIP fingerprint (Signify-compatible) from in-memory bytes.
-pub fn verify_msi_digest_consistency_bytes(data: &[u8]) -> Result<()> {
-    let mut cfb = CompoundFile::open(Cursor::new(data))?;
-
-    let pkcs7 = msi_digital_signature_pkcs7_from_cfb(&mut cfb)?;
-    let sig = AuthenticodeSignature::from_bytes(&pkcs7)
+fn verify_msi_digest_consistency_cfb<F: Read + Seek>(cfb: &mut CompoundFile<F>) -> Result<()> {
+    let pkcs7 = msi_digital_signature_pkcs7_from_cfb(cfb)?;
+    let (kind, embedded) = crate::pkcs7::spc_indirect_digest_and_kind(&pkcs7)
         .map_err(|e| anyhow!("MSI Authenticode PKCS#7 parse failed: {e}"))?;
-    let embedded = sig.digest();
-    let kind = PeAuthenticodeHashKind::from_digest_byte_len(embedded.len())?;
 
-    let computed = compute_msi_fingerprint(&mut cfb, kind)?;
-    if computed.as_slice() != embedded {
+    let computed = compute_msi_fingerprint(cfb, kind)?;
+    if computed.as_slice() != embedded.as_slice() {
         return Err(anyhow!(
             "MSI Authenticode digest mismatch (Rust SIP fingerprint vs PKCS#7 indirect digest)"
         ));
     }
 
-    if msi_has_extended(&cfb) {
-        let expected = read_stream_all(&mut cfb, &root_stream(EXTENDED_SIGNATURE_ENTRY))?;
-        let pre = compute_prehash(&cfb, kind)?;
+    if msi_has_extended(cfb) {
+        let expected = read_stream_all(cfb, &root_stream(EXTENDED_SIGNATURE_ENTRY))?;
+        let pre = compute_prehash(cfb, kind)?;
         if pre != expected {
             return Err(anyhow!(
                 "MSI extended metadata digest mismatch (MsiDigitalSignatureEx stream vs Rust pre-hash)"
@@ -568,34 +580,16 @@ pub fn verify_msi_digest_consistency_bytes(data: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Compare PKCS#7 indirect digest with a Rust MSI SIP fingerprint (Signify-compatible) from in-memory bytes.
+pub fn verify_msi_digest_consistency_bytes(data: &[u8]) -> Result<()> {
+    let mut cfb = CompoundFile::open(Cursor::new(data))?;
+    verify_msi_digest_consistency_cfb(&mut cfb)
+}
+
 /// Compare PKCS#7 indirect digest with a Rust MSI SIP fingerprint (Signify-compatible).
 pub fn verify_msi_digest_consistency(path: &Path) -> Result<()> {
     let mut cfb = CompoundFile::open(File::open(path)?)?;
-
-    let pkcs7 = msi_digital_signature_pkcs7_from_cfb(&mut cfb)?;
-    let sig = AuthenticodeSignature::from_bytes(&pkcs7)
-        .map_err(|e| anyhow!("MSI Authenticode PKCS#7 parse failed: {e}"))?;
-    let embedded = sig.digest();
-    let kind = PeAuthenticodeHashKind::from_digest_byte_len(embedded.len())?;
-
-    let computed = compute_msi_fingerprint(&mut cfb, kind)?;
-    if computed.as_slice() != embedded {
-        return Err(anyhow!(
-            "MSI Authenticode digest mismatch (Rust SIP fingerprint vs PKCS#7 indirect digest)"
-        ));
-    }
-
-    if msi_has_extended(&cfb) {
-        let expected = read_stream_all(&mut cfb, &root_stream(EXTENDED_SIGNATURE_ENTRY))?;
-        let pre = compute_prehash(&cfb, kind)?;
-        if pre != expected {
-            return Err(anyhow!(
-                "MSI extended metadata digest mismatch (MsiDigitalSignatureEx stream vs Rust pre-hash)"
-            ));
-        }
-    }
-
-    Ok(())
+    verify_msi_digest_consistency_cfb(&mut cfb)
 }
 
 #[cfg(test)]

@@ -338,18 +338,15 @@ fn target_should_skip_signed(target: &Path) -> Result<bool> {
     let ext = target_extension_lower(target);
     match ext.as_str() {
         ext if is_pe_winmd_extension(ext) => target_has_valid_existing_pe_signature(target),
-        "cab" => {
-            let bytes =
-                std::fs::read(target).with_context(|| format!("read '{}'", target.display()))?;
-            Ok(psign_core::cab_digest::cab_signature_pkcs7_der(&bytes).is_ok())
-        }
-        "msi" | "msp" => {
-            let bytes =
-                std::fs::read(target).with_context(|| format!("read '{}'", target.display()))?;
-            Ok(psign_core::msi_digest::msi_digital_signature_pkcs7_der(&bytes).is_ok())
-        }
+        "cab" => Ok(psign_core::cab_digest::verify_cab_digest_consistency(target).is_ok()),
+        "msi" | "msp" => Ok(psign_core::msi_digest::verify_msi_digest_consistency(target).is_ok()),
         "msix" | "appx" | "msixbundle" | "appxbundle" => {
             Ok(psign_core::msix_digest::verify_msix_digest_consistency(target).is_ok())
+        }
+        ext if is_portable_powershell_script_extension(ext) => {
+            let bytes =
+                std::fs::read(target).with_context(|| format!("read '{}'", target.display()))?;
+            Ok(psign_core::ps_script::powershell_class_digest_report(&bytes, ext).is_ok())
         }
         "vbs" | "vbe" | "js" | "jse" | "wsf" => {
             let bytes =
@@ -359,12 +356,15 @@ fn target_should_skip_signed(target: &Path) -> Result<bool> {
         "wim" | "esd" => {
             Ok(psign_core::esd_digest::verify_wim_esd_digest_consistency(target).is_ok())
         }
-        "cat" => {
+        "cat" => Ok(psign_core::catalog_digest::verify_catalog_digest_consistency(target).is_ok()),
+        "zip" => {
             let bytes =
                 std::fs::read(target).with_context(|| format!("read '{}'", target.display()))?;
-            Ok(psign_core::pkcs7::parse_pkcs7_signed_data_der(&bytes)
-                .is_ok_and(|sd| !sd.signer_infos.0.is_empty()))
+            Ok(psign_core::zip_authenticode::verify_zip_digest_binding(&bytes).is_ok())
         }
+        "nupkg" | "snupkg" => Ok(psign_core::nuget::inspect_nupkg_path(target)
+            .map(|info| info.signed)
+            .unwrap_or(false)),
         _ => Ok(false),
     }
 }
@@ -665,6 +665,23 @@ fn validate_portable_core_target(
     Ok(format)
 }
 
+fn replace_file_atomic(src: &Path, dst: &Path) -> Result<()> {
+    match std::fs::rename(src, dst) {
+        Ok(()) => Ok(()),
+        Err(rename_err) => {
+            std::fs::copy(src, dst).with_context(|| {
+                format!(
+                    "rename '{}' to '{}' failed ({rename_err}); fallback copy also failed",
+                    src.display(),
+                    dst.display()
+                )
+            })?;
+            let _ = std::fs::remove_file(src);
+            Ok(())
+        }
+    }
+}
+
 fn run_portable_core_sign(
     request: psign_signing::PortableSignRequest,
     operation: &str,
@@ -681,11 +698,11 @@ fn run_portable_core_sign(
         .with_context(|| format!("{operation} '{}'", target.display()))
         .and_then(|response| ensure_valid_signature_response(&response, &target))
         .and_then(|_| {
-            std::fs::copy(&output, &target)
+            replace_file_atomic(&output, &target)
                 .with_context(|| format!("replace '{}' with signed output", target.display()))?;
             if let Some(companion) = &companion {
                 let target_companion = appinstaller_companion_path(&target);
-                std::fs::copy(companion, &target_companion).with_context(|| {
+                replace_file_atomic(companion, &target_companion).with_context(|| {
                     format!(
                         "replace App Installer companion '{}' with '{}'",
                         target_companion.display(),
@@ -769,13 +786,8 @@ fn sign_one_target_artifact_signing(target: &Path, args: &SignArgs) -> Result<()
         )),
     }
         .and_then(|_| {
-            std::fs::copy(&tmp, target)
-                .with_context(|| format!("replace '{}' with signed output", target.display()))?;
-            Ok(())
-        })
-        .and_then(|_| {
-            std::fs::remove_file(&tmp)
-                .with_context(|| format!("remove temporary output '{}'", tmp.display()))
+            replace_file_atomic(&tmp, target)
+                .with_context(|| format!("replace '{}' with signed output", target.display()))
         });
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
@@ -1485,7 +1497,7 @@ fn batch_exit_code(exit_style: SignExitCodes, successes: usize, failures: usize)
 fn reject_option(name: &str, present: bool) -> Result<()> {
     if present {
         return Err(anyhow!(
-            "portable sign does not support {name}; local PFX/certificate-store and Azure Key Vault signing support PE/WinMD, CAB, MSI/MSP, MSIX/AppX packages and bundles, NuGet, VSIX, ClickOnce manifests, App Installer, ZIP, and PowerShell scripts, while Azure Artifact Signing supports its documented native-shaped subset"
+            "portable sign does not support {name}; local PFX/certificate-store and Azure Key Vault signing support PE/WinMD, CAB, MSI/MSP, MSIX/AppX packages and bundles, catalogs, WIM/ESD images, NuGet, VSIX, ClickOnce manifests, App Installer, ZIP, PowerShell scripts, and WSH scripts (.vbs, .vbe, .js, .jse, .wsf), while Azure Artifact Signing supports its documented native-shaped subset"
         ));
     }
     Ok(())

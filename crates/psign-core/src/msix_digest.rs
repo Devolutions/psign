@@ -12,7 +12,6 @@
 
 use crate::pe_digest::PeAuthenticodeHashKind;
 use anyhow::{Result, anyhow};
-use authenticode::AuthenticodeSignature;
 use base64::Engine as _;
 use digest::Digest;
 use quick_xml::Reader;
@@ -2439,14 +2438,34 @@ fn verify_msix_digest_consistency_bytes(buf: &[u8], ext: &str) -> Result<(Vec<u8
 
     let p7x = read_zip_entry_raw(&mut archive, std::str::from_utf8(APP_SIGNATURE)?)?;
     let pkcs7 = strip_pkcx(&p7x)?;
-    let sig = AuthenticodeSignature::from_bytes(pkcs7)
+    let sd = crate::pkcs7::parse_pkcs7_signed_data_der(pkcs7)
         .map_err(|e| anyhow!("MSIX PKCS#7 parse failed: {e}"))?;
-    let embedded = sig.digest();
+    let indirect = sd
+        .encap_content_info
+        .econtent
+        .as_ref()
+        .ok_or_else(|| anyhow!("MSIX PKCS#7 parse failed: missing encapsulated content"))?
+        .decode_as::<crate::pkcs7::SpcIndirectDataContent>()
+        .map_err(|e| anyhow!("MSIX PKCS#7 parse failed: SpcIndirectDataContent: {e}"))?;
+    let embedded = indirect.message_digest.digest.as_bytes();
 
     let (piece_len, parts) = parse_signed_appx_blob(embedded)?;
 
     let block_map_bytes = read_zip_entry_raw(&mut archive, std::str::from_utf8(BLOCK_MAP)?)?;
     let (kind, block_map_files) = parse_block_map_xml(&block_map_bytes)?;
+    let expected_oid = match kind {
+        PeAuthenticodeHashKind::Sha1 => "1.3.14.3.2.26",
+        PeAuthenticodeHashKind::Sha256 => "2.16.840.1.101.3.4.2.1",
+        PeAuthenticodeHashKind::Sha384 => "2.16.840.1.101.3.4.2.2",
+        PeAuthenticodeHashKind::Sha512 => "2.16.840.1.101.3.4.2.3",
+    };
+    if indirect.message_digest.digest_algorithm.oid.to_string() != expected_oid {
+        return Err(anyhow!(
+            "PKCS#7 APPX digestAlgorithm {} does not match AppxBlockMap HashMethod {:?} ({expected_oid})",
+            indirect.message_digest.digest_algorithm.oid,
+            kind
+        ));
+    }
     let ct_raw = read_zip_entry_raw(&mut archive, std::str::from_utf8(CONTENT_TYPES)?)?;
     let content_types = validate_content_types_xml(&ct_raw)?;
     validate_reserved_content_types(&content_types, inventory, ext)?;

@@ -45,6 +45,29 @@ pub fn remove_command(args: &RemoveArgs, global: &GlobalOpts) -> Result<CommandO
     Ok(CommandOutput::ok(output))
 }
 
+fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("output");
+    let pid = std::process::id();
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = parent.join(format!(".{file_name}.psign-tmp-{pid}-{nonce}"));
+    std::fs::write(&tmp, bytes).with_context(|| format!("write temp file '{}'", tmp.display()))?;
+    if let Err(rename_err) = std::fs::rename(&tmp, path) {
+        let copy_res = std::fs::copy(&tmp, path);
+        let _ = std::fs::remove_file(&tmp);
+        copy_res.with_context(|| {
+            format!("replace '{}' (rename failed: {rename_err})", path.display())
+        })?;
+    }
+    Ok(())
+}
+
 fn remove_pe_signature(path: &Path) -> Result<bool> {
     let bytes = std::fs::read(path).with_context(|| format!("read '{}'", path.display()))?;
     let (unsigned, removed_count) =
@@ -55,7 +78,7 @@ fn remove_pe_signature(path: &Path) -> Result<bool> {
             )
         })?;
     if removed_count > 0 {
-        std::fs::write(path, unsigned)
+        write_file_atomic(path, &unsigned)
             .with_context(|| format!("write unsigned PE/WinMD '{}'", path.display()))?;
     }
     Ok(removed_count > 0)
@@ -68,7 +91,7 @@ fn remove_powershell_signature(path: &Path, ext: &str) -> Result<bool> {
     let Some(unsigned) = remove_script_signature_block(&content, ext) else {
         return Ok(false);
     };
-    std::fs::write(path, encoding.encode(&unsigned))
+    write_file_atomic(path, &encoding.encode(&unsigned))
         .with_context(|| format!("write unsigned PowerShell script '{}'", path.display()))?;
     Ok(true)
 }
@@ -89,6 +112,9 @@ fn remove_script_signature_block(content: &str, ext: &str) -> Option<String> {
         ),
     };
     let begin_at = content.rfind(begin)?;
+    if begin_at > 0 && !matches!(content.as_bytes()[begin_at - 1], b'\n' | b'\r') {
+        return None;
+    }
     let end_at = content[begin_at + begin.len()..].find(end)? + begin_at + begin.len();
     let after_end = end_at + end.len();
     if !content[after_end..].trim().is_empty()

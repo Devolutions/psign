@@ -313,6 +313,12 @@ internal static class VerifyCommand
 
         if (ArtifactSigningVerify.Requested(args))
         {
+            if (args.Catalog is not null && args.CatalogHashAlgorithm != "sha256")
+            {
+                throw new PsignException(
+                    "--mode portable verify --catalog derives each member digest algorithm from the catalog; --catalog-hash-algorithm must be sha256");
+            }
+
             // Same policy as Windows mode; it re-hashes each subject, so no separate digest pass.
             var output = ArtifactSigningVerify.VerifyTargets(args);
             if (args.Catalog is { } artifactCatalog)

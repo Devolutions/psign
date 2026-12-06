@@ -69,6 +69,19 @@ pub fn cert_store_command(args: &CertStoreArgs) -> Result<CommandOutput> {
 fn import_cert(args: &CertStoreImportArgs) -> Result<CommandOutput> {
     let loc = resolve_location(&args.selection)?;
     let der = load_cert_der(&args.cert)?;
+    let validated_key_pem = if let Some(key) = &args.key {
+        let key_text = std::fs::read_to_string(key)
+            .with_context(|| format!("read private key '{}'", key.display()))?;
+        let key_pem = canonical_pkcs8_key_pem_for_cert(&key_text, &der).with_context(|| {
+            format!(
+                "parse private key '{}'; expected PEM unencrypted PKCS#8 (BEGIN PRIVATE KEY)",
+                key.display()
+            )
+        })?;
+        Some(key_pem)
+    } else {
+        None
+    };
     let thumbprint = sha1_thumbprint_upper(&der);
     let path = cert_path(&loc, &thumbprint);
     std::fs::create_dir_all(&loc.store_dir)
@@ -80,15 +93,7 @@ fn import_cert(args: &CertStoreImportArgs) -> Result<CommandOutput> {
             .with_context(|| format!("write certificate '{}'", path.display()))?;
         true
     };
-    let (key_path, key_imported) = if let Some(key) = &args.key {
-        let key_text = std::fs::read_to_string(key)
-            .with_context(|| format!("read private key '{}'", key.display()))?;
-        let key_pem = canonical_pkcs8_key_pem_for_cert(&key_text, &der).with_context(|| {
-            format!(
-                "parse private key '{}'; expected PEM unencrypted PKCS#8 (BEGIN PRIVATE KEY)",
-                key.display()
-            )
-        })?;
+    let (key_path, key_imported) = if let Some(key_pem) = validated_key_pem {
         let key_path = key_path(&loc, &thumbprint);
         let imported = write_key_if_needed(&key_path, key_pem.as_bytes())?;
         (Some(key_path), imported)
@@ -203,11 +208,18 @@ fn export_cert(args: &CertStoreExportArgs) -> Result<CommandOutput> {
         ));
     }
     let key_out = if args.with_key {
-        Some(
-            args.key_out
-                .as_ref()
-                .ok_or_else(|| anyhow!("--key-out is required when exporting with --with-key"))?,
-        )
+        let out = args
+            .key_out
+            .as_ref()
+            .ok_or_else(|| anyhow!("--key-out is required when exporting with --with-key"))?;
+        if same_path(&args.out, out) {
+            return Err(anyhow!(
+                "certificate output path '{}' and key output path '{}' must be different files",
+                args.out.display(),
+                out.display()
+            ));
+        }
+        Some(out)
     } else {
         None
     };
@@ -235,7 +247,7 @@ fn export_cert(args: &CertStoreExportArgs) -> Result<CommandOutput> {
     );
     if let Some(key_out) = key_out {
         let key_pem = read_existing_key(&key_path)?;
-        std::fs::write(key_out, key_pem)
+        write_private_key_file_with_overwrite(key_out, &key_pem, args.force)
             .with_context(|| format!("write exported private key '{}'", key_out.display()))?;
         out.push_str(&format!(
             "key_path={}\nkey_out={}\n",
@@ -354,15 +366,46 @@ fn write_key_if_needed(path: &Path, key_pem: &[u8]) -> Result<bool> {
     Ok(true)
 }
 
+fn same_path(a: &Path, b: &Path) -> bool {
+    if let (Ok(ca), Ok(cb)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        return ca == cb;
+    }
+    let abs = |p: &Path| {
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            std::env::current_dir().map_or_else(|_| p.to_path_buf(), |cwd| cwd.join(p))
+        }
+    };
+    #[cfg(windows)]
+    {
+        abs(a)
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&abs(b).to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        abs(a) == abs(b)
+    }
+}
+
 fn write_private_key_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_private_key_file_with_overwrite(path, bytes, false)
+}
+
+fn write_private_key_file_with_overwrite(path: &Path, bytes: &[u8], overwrite: bool) -> Result<()> {
     #[cfg(unix)]
     {
         use std::io::Write as _;
         use std::os::unix::fs::OpenOptionsExt as _;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).mode(0o600);
+        if overwrite {
+            opts.create(true).truncate(true);
+        } else {
+            opts.create_new(true);
+        }
+        let mut file = opts
             .open(path)
             .with_context(|| format!("write private key '{}'", path.display()))?;
         file.write_all(bytes)
@@ -372,6 +415,7 @@ fn write_private_key_file(path: &Path, bytes: &[u8]) -> Result<()> {
 
     #[cfg(not(unix))]
     {
+        let _ = overwrite;
         std::fs::write(path, bytes)
             .with_context(|| format!("write private key '{}'", path.display()))
     }

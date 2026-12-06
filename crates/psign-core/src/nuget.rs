@@ -118,6 +118,14 @@ impl NuGetHashAlgorithm {
         }
     }
 
+    pub fn digest_len(self) -> usize {
+        match self {
+            Self::Sha256 => 32,
+            Self::Sha384 => 48,
+            Self::Sha512 => 64,
+        }
+    }
+
     pub fn from_oid(oid: &str) -> Option<Self> {
         match oid {
             "2.16.840.1.101.3.4.2.1" => Some(Self::Sha256),
@@ -287,6 +295,21 @@ pub fn signed_package_unsigned_bytes(bytes: &[u8]) -> Result<Vec<u8>> {
             "{PACKAGE_SIGNATURE_FILE_NAME} must be the last local file entry"
         ));
     }
+    const LFH_SIG: [u8; 4] = [0x50, 0x4b, 0x03, 0x04];
+    if bytes.get(signature_local_offset..signature_local_offset + 4) != Some(&LFH_SIG[..]) {
+        return Err(anyhow!(
+            "{PACKAGE_SIGNATURE_FILE_NAME} local file header signature is invalid"
+        ));
+    }
+    let local_name_len = le16(bytes, signature_local_offset + 26)?;
+    let local_name = bytes
+        .get(signature_local_offset + 30..signature_local_offset + 30 + local_name_len)
+        .ok_or_else(|| anyhow!("truncated local file header for {PACKAGE_SIGNATURE_FILE_NAME}"))?;
+    if local_name != PACKAGE_SIGNATURE_FILE_NAME.as_bytes() {
+        return Err(anyhow!(
+            "local file header at signature offset does not match {PACKAGE_SIGNATURE_FILE_NAME}"
+        ));
+    }
 
     let kept_cd_size = records[signature_index].0 - cd_offset;
     let mut out = Vec::with_capacity(signature_local_offset + kept_cd_size + 22 + comment_len);
@@ -350,6 +373,9 @@ pub fn parse_signature_content(bytes: &[u8]) -> Result<NuGetSignatureContent> {
     for line in header.lines().filter(|line| !line.is_empty()) {
         let (key, value) = split_signature_content_pair(line)?;
         if key == "Version" {
+            if version.is_some() {
+                return Err(anyhow!("NuGet signature content has duplicate Version"));
+            }
             version = Some(value);
         }
     }
@@ -363,27 +389,33 @@ pub fn parse_signature_content(bytes: &[u8]) -> Result<NuGetSignatureContent> {
         None => return Err(anyhow!("NuGet signature content is missing Version")),
     }
 
+    let mut found: Option<NuGetSignatureContent> = None;
     for line in hash_section.lines().filter(|line| !line.is_empty()) {
         let (key, value) = split_signature_content_pair(line)?;
         if let Some(oid) = key.strip_suffix("-Hash")
             && let Some(hash_algorithm) = NuGetHashAlgorithm::from_oid(oid)
         {
+            if found.is_some() {
+                return Err(anyhow!(
+                    "NuGet signature content contains multiple package hash properties"
+                ));
+            }
             let package_hash = BASE64_STANDARD
                 .decode(value)
                 .context("NuGet signature content package hash is not valid base64")?;
             if package_hash.is_empty() {
                 return Err(anyhow!("NuGet signature content package hash is empty"));
             }
-            return Ok(NuGetSignatureContent {
+            found = Some(NuGetSignatureContent {
                 hash_algorithm,
                 package_hash,
             });
         }
     }
 
-    Err(anyhow!(
-        "NuGet signature content does not contain a supported package hash property"
-    ))
+    found.ok_or_else(|| {
+        anyhow!("NuGet signature content does not contain a supported package hash property")
+    })
 }
 
 pub fn verify_unsigned_package_signature_content_path(

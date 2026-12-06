@@ -13,7 +13,7 @@ namespace Devolutions.Psign.PowerShell.Cmdlets;
 
 [Cmdlet(VerbsCommon.Set, "PsignSignature", SupportsShouldProcess = true, DefaultParameterSetName = FilePathParameterSet)]
 [OutputType(typeof(PortableSignature))]
-public sealed class SetPsignSignatureCommand : PSCmdlet
+public sealed class SetPsignSignatureCommand : PSCmdlet, IDisposable
 {
     private const string FilePathParameterSet = "FilePath";
     private const string LiteralPathParameterSet = "LiteralPath";
@@ -21,6 +21,7 @@ public sealed class SetPsignSignatureCommand : PSCmdlet
     private X509Certificate2? pfxCertificate;
     private X509Certificate2? storeCertificate;
     private string? storePrivateKeyDerBase64;
+    private string? cachedCertificatePrivateKeyDerBase64;
 
     [Parameter(Mandatory = true, Position = 0, ValueFromPipeline = true, ValueFromPipelineByPropertyName = true, ParameterSetName = FilePathParameterSet, HelpMessage = "Path(s) to files to sign. Wildcards are supported.")]
     [Alias("Path")]
@@ -195,10 +196,17 @@ public sealed class SetPsignSignatureCommand : PSCmdlet
 
     protected override void EndProcessing()
     {
+        Dispose();
+    }
+
+    public void Dispose()
+    {
         pfxCertificate?.Dispose();
         pfxCertificate = null;
         storeCertificate?.Dispose();
         storeCertificate = null;
+        storePrivateKeyDerBase64 = null;
+        cachedCertificatePrivateKeyDerBase64 = null;
     }
 
     private void SignContent(string sourcePathOrExtension)
@@ -459,7 +467,7 @@ public sealed class SetPsignSignatureCommand : PSCmdlet
         else if (CertificatePath is not null)
         {
             string resolved = SessionState.Path.GetUnresolvedProviderPathFromPSPath(CertificatePath);
-            using X509Certificate2 certificate = new(resolved);
+            using X509Certificate2 certificate = CertificateKeyExport.LoadCertificateFromFile(resolved);
             ValidateCodeSigningCertificate(certificate, requirePrivateKey: false, "-CertificatePath");
         }
         else if (PfxPath is not null)
@@ -514,7 +522,7 @@ public sealed class SetPsignSignatureCommand : PSCmdlet
             }
         }
 
-        return eku.EnhancedKeyUsages.Count == 0;
+        return false;
     }
 
     private X509Certificate2? LoadPfxCertificate()
@@ -565,11 +573,25 @@ public sealed class SetPsignSignatureCommand : PSCmdlet
             return null;
         }
 
+        if (cachedCertificatePrivateKeyDerBase64 is not null)
+        {
+            return cachedCertificatePrivateKeyDerBase64;
+        }
+
         if (CertificateKeyExport.IsMlDsa(cert))
         {
             try
             {
-                return Convert.ToBase64String(CertificateKeyExport.ExportMlDsaPkcs8(cert));
+                byte[] pkcs8 = CertificateKeyExport.ExportMlDsaPkcs8(cert);
+                try
+                {
+                    cachedCertificatePrivateKeyDerBase64 = Convert.ToBase64String(pkcs8);
+                    return cachedCertificatePrivateKeyDerBase64;
+                }
+                finally
+                {
+                    CryptographicOperations.ZeroMemory(pkcs8);
+                }
             }
             catch (Exception ex) when (ex is CryptographicException or PsignException)
             {
@@ -591,7 +613,16 @@ public sealed class SetPsignSignatureCommand : PSCmdlet
         }
         try
         {
-            return Convert.ToBase64String(rsa.ExportPkcs8PrivateKey());
+            byte[] pkcs8 = rsa.ExportPkcs8PrivateKey();
+            try
+            {
+                cachedCertificatePrivateKeyDerBase64 = Convert.ToBase64String(pkcs8);
+                return cachedCertificatePrivateKeyDerBase64;
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(pkcs8);
+            }
         }
         catch (CryptographicException ex)
         {
@@ -657,19 +688,29 @@ public sealed class SetPsignSignatureCommand : PSCmdlet
         }
 
         List<string> encoded = [];
-        foreach (X509ChainElement element in chain.ChainElements)
+        try
         {
-            X509Certificate2 chainCert = element.Certificate;
-            if (StringComparer.OrdinalIgnoreCase.Equals(chainCert.Thumbprint, cert.Thumbprint))
+            foreach (X509ChainElement element in chain.ChainElements)
             {
-                continue;
+                X509Certificate2 chainCert = element.Certificate;
+                if (StringComparer.OrdinalIgnoreCase.Equals(chainCert.Thumbprint, cert.Thumbprint))
+                {
+                    continue;
+                }
+                if (IncludeChain.Equals("NotRoot", StringComparison.OrdinalIgnoreCase)
+                    && IsSelfSigned(chainCert))
+                {
+                    continue;
+                }
+                encoded.Add(Convert.ToBase64String(chainCert.Export(X509ContentType.Cert)));
             }
-            if (IncludeChain.Equals("NotRoot", StringComparison.OrdinalIgnoreCase)
-                && IsSelfSigned(chainCert))
+        }
+        finally
+        {
+            foreach (X509ChainElement element in chain.ChainElements)
             {
-                continue;
+                element.Certificate.Dispose();
             }
-            encoded.Add(Convert.ToBase64String(chainCert.Export(X509ContentType.Cert)));
         }
         return encoded.ToArray();
     }
@@ -711,7 +752,15 @@ public sealed class SetPsignSignatureCommand : PSCmdlet
         }
 
         storeCertificate = new X509Certificate2(File.ReadAllBytes(certPath));
-        storePrivateKeyDerBase64 = Convert.ToBase64String(ReadPkcs8PrivateKeyDer(keyPath));
+        byte[] keyDer = ReadPkcs8PrivateKeyDer(keyPath);
+        try
+        {
+            storePrivateKeyDerBase64 = Convert.ToBase64String(keyDer);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(keyDer);
+        }
         return storeCertificate;
     }
 

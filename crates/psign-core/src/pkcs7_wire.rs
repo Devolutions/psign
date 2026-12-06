@@ -146,7 +146,10 @@ fn dedupe_signed_data_certificate_set(content_info_der: &[u8]) -> Option<Vec<u8>
     }
     let explicit_children =
         der_tlv_children(content_info_der, explicit.value_start, explicit.value_end)?;
-    let signed_data = *explicit_children.first()?;
+    if explicit_children.len() != 1 {
+        return None;
+    }
+    let signed_data = explicit_children[0];
     if signed_data.tag != 0x30 {
         return None;
     }
@@ -156,11 +159,11 @@ fn dedupe_signed_data_certificate_set(content_info_der: &[u8]) -> Option<Vec<u8>
         signed_data.value_start,
         signed_data.value_end,
     )?;
+    // RFC 5652 §5.1: optional [0] IMPLICIT certificates is always field index 3.
     let certificates = signed_children
-        .iter()
+        .get(3)
         .copied()
-        .skip(3)
-        .find(|child| child.tag == 0xa0)?;
+        .filter(|child| child.tag == 0xa0)?;
     let certificate_children = der_tlv_children(
         content_info_der,
         certificates.value_start,

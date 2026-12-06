@@ -6,7 +6,6 @@
 
 use super::pe_digest::PeAuthenticodeHashKind;
 use anyhow::{Result, anyhow};
-use authenticode::AuthenticodeSignature;
 use digest::Digest;
 use std::path::Path;
 
@@ -319,6 +318,15 @@ pub fn cab_strip_authenticode_signature(data: &[u8]) -> Result<Vec<u8>> {
     write_u16_le(&mut out, 30, flags)?;
     let folder_count = read_u16_le(&out, 26)? as usize;
     let folder_table = cffolder_table_offset(&out, flags)?;
+    let coff_files_usize = usize::try_from(coff_files).map_err(|_| anyhow!("coffFiles"))?;
+    let folder_table_end = folder_table
+        .checked_add(folder_count.saturating_mul(8))
+        .ok_or_else(|| anyhow!("CFFOLDER table overflow"))?;
+    if folder_table_end > coff_files_usize || folder_table_end > out.len() {
+        return Err(anyhow!(
+            "signed CAB CFFOLDER table extends past coffFiles (end={folder_table_end}, coffFiles={coff_files_usize})"
+        ));
+    }
     for folder_index in 0..folder_count {
         let entry = folder_table + folder_index * 8;
         let coff_cab_start = read_u32_le(&out, entry)?
@@ -332,14 +340,21 @@ pub fn cab_strip_authenticode_signature(data: &[u8]) -> Result<Vec<u8>> {
 /// Length of the CAB signature area for a PKCS#7 blob: Windows CAB SIP signing zero-pads the
 /// PKCS#7 to an 8-byte boundary and records the padded size in the reserve header.
 pub fn cab_signature_area_len(pkcs7_len: usize) -> usize {
-    pkcs7_len.div_ceil(8) * 8
+    pkcs7_len.div_ceil(8).saturating_mul(8)
 }
 
 /// Strip any existing signature, add the Authenticode reserve header, and append a PKCS#7
 /// Authenticode signature blob (zero-padded like Windows CAB SIP signing).
 pub fn cab_append_authenticode_pkcs7_signature(data: &[u8], pkcs7: &[u8]) -> Result<Vec<u8>> {
+    if pkcs7.is_empty() {
+        return Err(anyhow!("CAB PKCS#7 signature must not be empty"));
+    }
     let unsigned = cab_strip_authenticode_signature(data)?;
-    let area = cab_signature_area_len(pkcs7.len());
+    let area = pkcs7
+        .len()
+        .checked_add(7)
+        .map(|n| (n / 8) * 8)
+        .ok_or_else(|| anyhow!("CAB signature too large"))?;
     let mut out = prepare_unsigned_cab_for_authenticode_signature(&unsigned, area)?;
     out.extend_from_slice(pkcs7);
     out.resize(out.len() + (area - pkcs7.len()), 0);
@@ -521,13 +536,11 @@ pub fn verify_cab_digest_consistency(path: &Path) -> Result<()> {
     }
     let pkcs7 = cab_signature_pkcs7_der(&data)?;
 
-    let sig = AuthenticodeSignature::from_bytes(pkcs7)
+    let (kind, embedded) = crate::pkcs7::spc_indirect_digest_and_kind(pkcs7)
         .map_err(|e| anyhow!("CAB PKCS#7 parse failed: {e}"))?;
-    let embedded = sig.digest();
-    let kind = PeAuthenticodeHashKind::from_digest_byte_len(embedded.len())?;
 
     let computed = compute_cab_authenticode_digest(&data, &ctx, kind)?;
-    if computed.as_slice() != embedded {
+    if computed.as_slice() != embedded.as_slice() {
         return Err(anyhow!(
             "CAB Authenticode digest mismatch (Rust SIP vs PKCS#7 indirect digest)"
         ));
@@ -538,6 +551,7 @@ pub fn verify_cab_digest_consistency(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use authenticode::AuthenticodeSignature;
 
     fn unsigned_sample_cab() -> Vec<u8> {
         std::fs::read(concat!(

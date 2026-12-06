@@ -214,12 +214,26 @@ public static class PortableRemove
 
     private static void WriteFile(string path, byte[] bytes, string context)
     {
+        var dir = Path.GetDirectoryName(Path.GetFullPath(path)) ?? ".";
+        var tmp = Path.Combine(dir, $".{Path.GetFileName(path)}.psign-tmp-{Guid.NewGuid():N}");
         try
         {
-            File.WriteAllBytes(path, bytes);
+            File.WriteAllBytes(tmp, bytes);
+            File.Move(tmp, path, overwrite: true);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
         {
+            try
+            {
+                if (File.Exists(tmp))
+                {
+                    File.Delete(tmp);
+                }
+            }
+            catch
+            {
+            }
+
             throw new PsignException(context, e);
         }
     }

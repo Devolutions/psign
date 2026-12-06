@@ -11,14 +11,16 @@ pub fn trust_verify_catalog_bytes(
     data: &[u8],
     opts: &TrustVerifyPeOptions,
 ) -> Result<TrustVerifyPeReport> {
-    catalog_digest::verify_catalog_digest_consistency_bytes(data)?;
+    let normalized = crate::pkcs7_wire::normalize_pkcs7_der_for_authenticode(data);
+    let slice = normalized.as_ref();
+    catalog_digest::verify_catalog_digest_consistency_bytes(slice)?;
 
     let (anchors, anchor_certs) = trust_material_for(opts)?;
-    let digest = catalog_digest::catalog_econtent_digest(data)?;
+    let digest = catalog_digest::catalog_econtent_digest(slice)?;
 
     let mut report = TrustVerifyPeReport::new(&anchors);
     verify_pkcs7_entry(
-        data,
+        slice,
         0,
         digest.as_slice(),
         Pkcs7DigestBinding::Pkcs9MessageDigest,
