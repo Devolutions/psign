@@ -79,7 +79,7 @@ rayon = "1.10"
 rsa = { version = "0.9.10", features = ["sha2"] }
 x509-cert = "0.2.5"
 zip = { version = "0.6.6", default-features = false, features = ["deflate"] }
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"], optional = true }
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "rustls"], optional = true }
 
 [target.'cfg(windows)'.dependencies]
 uuid = "1"
