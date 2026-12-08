@@ -108,8 +108,9 @@ These results were checked on Windows 11 build 26200 with the Windows SDK 10.0.2
 
 - Rust: `psign_core::composite_ml_dsa` (verification) and `psign_signing::composite_ml_dsa_key` (keys and signing).
 - C#: `Devolutions.Psign.Core.Crypto.CompositeMlDsa` and `Devolutions.Psign.Signing.Keys.CompositeMlDsaPrivateKey`.
-- picky-asn1-x509 0.15 rejects unknown algorithm OIDs. Until a release parses composite certificates, the workspace patches a vendored copy ([`third_party/picky-asn1-x509`](../third_party/picky-asn1-x509/README.psign.md)) through `[patch.crates-io]`.
-  - The patch does not apply to a `psign-core` built from crates.io: there, the picky-based chain code cannot parse certificates with composite keys or signatures.
+- picky-asn1-x509 0.15.4 and earlier releases reject unknown algorithm OIDs. Composite OID parsing landed on picky-rs master ([Devolutions/picky-rs#619](https://github.com/Devolutions/picky-rs/pull/619)) but is not released yet.
+  - Until it is, the workspace's `[patch.crates-io]` takes `picky-asn1`, `picky-asn1-der` and `picky-asn1-x509` from picky-rs master. `Cargo.lock` pins the commit.
+  - The patch does not apply to a `psign-core` built from crates.io: there, the picky-based chain code cannot parse certificates with composite keys or signatures. Replace the patch with a version bump once picky releases the change.
 
 ## Not supported
 

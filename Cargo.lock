@@ -1957,9 +1957,8 @@ dependencies = [
 
 [[package]]
 name = "picky-asn1"
-version = "0.10.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2ff038f9360b934342fb3c0a1d6e82c438a2624b51c3c6e3e6d7cf252b6f3ee3"
+version = "0.10.2"
+source = "git+https://github.com/Devolutions/picky-rs?branch=master#78756f3a54362ac0b0358fe583a5328a7a3fb4f2"
 dependencies = [
  "oid",
  "serde",
@@ -1970,9 +1969,8 @@ dependencies = [
 
 [[package]]
 name = "picky-asn1-der"
-version = "0.5.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d413165e4bf7f808b9a27cbaba657657a2921f0965db833f488c4d4be96dcd2e"
+version = "0.5.8"
+source = "git+https://github.com/Devolutions/picky-rs?branch=master#78756f3a54362ac0b0358fe583a5328a7a3fb4f2"
 dependencies = [
  "picky-asn1",
  "serde",
@@ -1981,9 +1979,10 @@ dependencies = [
 
 [[package]]
 name = "picky-asn1-x509"
-version = "0.15.4"
+version = "0.15.6"
+source = "git+https://github.com/Devolutions/picky-rs?branch=master#78756f3a54362ac0b0358fe583a5328a7a3fb4f2"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "crypto-bigint",
  "oid",
  "picky-asn1",
@@ -3156,7 +3155,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.2",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",

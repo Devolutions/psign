@@ -124,7 +124,10 @@ required-features = ["timestamp-server"]
 name = "psign-gen-msi-signature-stub"
 path = "src/bin/gen_msi_sig_stub.rs"
 
-# Temporary: picky-asn1-x509 0.15.4 plus composite ML-DSA (RFC 10073) OID parsing.
-# See third_party/picky-asn1-x509/README.psign.md.
+# Temporary: composite ML-DSA (RFC 10073) OID parsing landed on picky-rs master
+# (Devolutions/picky-rs#619) but is not released yet. Patch the whole picky ASN.1
+# family so picky-asn1-x509 and its picky-asn1 / picky-asn1-der dependencies share one source.
 [patch.crates-io]
-picky-asn1-x509 = { path = "third_party/picky-asn1-x509" }
+picky-asn1 = { git = "https://github.com/Devolutions/picky-rs", branch = "master" }
+picky-asn1-der = { git = "https://github.com/Devolutions/picky-rs", branch = "master" }
+picky-asn1-x509 = { git = "https://github.com/Devolutions/picky-rs", branch = "master" }
