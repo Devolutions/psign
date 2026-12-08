@@ -60,32 +60,41 @@ public sealed class CompositeMlDsaPrivateKey
     {
         CompositeMlDsa.EnsureSupported(algorithm);
         var seed = RandomNumberGenerator.GetBytes(32);
-        var traditional = CompositeMlDsa.Traditional(algorithm);
-        byte[] tradDer;
-        byte[] tradPublic;
-        if (traditional.IsRsa)
+        byte[]? tradDer = null;
+        try
         {
-            using var rsa = RSA.Create(traditional.ModulusBits);
-            tradDer = rsa.ExportRSAPrivateKey();
-            tradPublic = rsa.ExportRSAPublicKey();
-        }
-        else
-        {
-            var curve = traditional.Curve!.Value;
-            using var ec = ECDsa.Create(CompositeMlDsa.NamedCurve(curve));
-            var parameters = ec.ExportParameters(true);
-            try
+            var traditional = CompositeMlDsa.Traditional(algorithm);
+            byte[] tradPublic;
+            if (traditional.IsRsa)
             {
-                tradDer = EncodeEcPrivateKey(curve, parameters.D!);
-                tradPublic = UncompressedPoint(parameters.Q);
+                using var rsa = RSA.Create(traditional.ModulusBits);
+                tradDer = rsa.ExportRSAPrivateKey();
+                tradPublic = rsa.ExportRSAPublicKey();
             }
-            finally
+            else
             {
-                CryptographicOperations.ZeroMemory(parameters.D);
+                var curve = traditional.Curve!.Value;
+                using var ec = ECDsa.Create(CompositeMlDsa.NamedCurve(curve));
+                var parameters = ec.ExportParameters(true);
+                try
+                {
+                    tradDer = EncodeEcPrivateKey(curve, parameters.D!);
+                    tradPublic = UncompressedPoint(parameters.Q);
+                }
+                finally
+                {
+                    CryptographicOperations.ZeroMemory(parameters.D);
+                }
             }
-        }
 
-        return new CompositeMlDsaPrivateKey(algorithm, MlDsaPrivateKey.FromSeed(CompositeMlDsa.MlDsaSet(algorithm), seed), seed, tradDer, tradPublic);
+            return new CompositeMlDsaPrivateKey(algorithm, MlDsaPrivateKey.FromSeed(CompositeMlDsa.MlDsaSet(algorithm), seed), seed, tradDer, tradPublic);
+        }
+        catch
+        {
+            CryptographicOperations.ZeroMemory(seed);
+            CryptographicOperations.ZeroMemory(tradDer);
+            throw;
+        }
     }
 
     /// <summary>Decode the raw composite private key <c>mldsaSeed || tradSK</c> (RFC 10073 §4.2).</summary>
@@ -100,11 +109,41 @@ public sealed class CompositeMlDsaPrivateKey
 
         var seed = bytes[..32].ToArray();
         var tradDer = bytes[32..].ToArray();
-        var traditional = CompositeMlDsa.Traditional(algorithm);
-        byte[] tradPublic = traditional.IsRsa
-            ? RsaPublicKeyFromPrivateDer(algorithm, tradDer)
-            : EcPublicKeyFromPrivateDer(algorithm, traditional.Curve!.Value, tradDer);
-        return new CompositeMlDsaPrivateKey(algorithm, MlDsaPrivateKey.FromSeed(CompositeMlDsa.MlDsaSet(algorithm), seed), seed, tradDer, tradPublic);
+        try
+        {
+            var traditional = CompositeMlDsa.Traditional(algorithm);
+            byte[] tradPublic;
+            if (traditional.IsRsa)
+            {
+                tradPublic = RsaPublicKeyFromPrivateDer(algorithm, tradDer);
+            }
+            else
+            {
+                // Like Rust, keep the ECPrivateKey in its canonical form (with the curve parameters), so an
+                // input without the optional [0] parameters re-exports byte for byte the same in both stacks.
+                var curve = traditional.Curve!.Value;
+                var scalar = ReadEcPrivateKeyScalar(algorithm, curve, tradDer);
+                try
+                {
+                    tradPublic = EcPublicKeyFromScalar(algorithm, curve, scalar);
+                    var canonical = EncodeEcPrivateKey(curve, scalar);
+                    CryptographicOperations.ZeroMemory(tradDer);
+                    tradDer = canonical;
+                }
+                finally
+                {
+                    CryptographicOperations.ZeroMemory(scalar);
+                }
+            }
+
+            return new CompositeMlDsaPrivateKey(algorithm, MlDsaPrivateKey.FromSeed(CompositeMlDsa.MlDsaSet(algorithm), seed), seed, tradDer, tradPublic);
+        }
+        catch
+        {
+            CryptographicOperations.ZeroMemory(seed);
+            CryptographicOperations.ZeroMemory(tradDer);
+            throw;
+        }
     }
 
     /// <summary>Whether DER <c>PrivateKeyInfo</c> bytes declare a composite ML-DSA algorithm OID.</summary>
@@ -305,6 +344,31 @@ public sealed class CompositeMlDsaPrivateKey
     {
         var name = CompositeMlDsa.Name(algorithm);
         var traditional = CompositeMlDsa.Traditional(algorithm);
+
+        // .NET imports BER and leaves key checks to the platform (with platform-specific errors). Check the key like
+        // Rust first, so both stacks fail with the same text: strict two-prime DER with consistent n, e, d and primes,
+        // the modulus size, then CRT values that match the key (Rust recomputes them and requires the re-encoded key
+        // to equal its input).
+        var (n, e, d, p, q, dp, dq, qInv) = ReadRsaPrivateKeyIntegers(name, der);
+        if (p <= BigInteger.One || q <= BigInteger.One || p * q != n
+            || BigInteger.Remainder(e * d, p - 1) != BigInteger.One
+            || BigInteger.Remainder(e * d, q - 1) != BigInteger.One)
+        {
+            throw new PsignException($"{name} RSAPrivateKey is not a valid two-prime DER RSA private key");
+        }
+
+        long bits = n.GetBitLength();
+        if (bits != traditional.ModulusBits)
+        {
+            throw new PsignException($"{name} requires a {traditional.ModulusBits}-bit RSA modulus (got {bits} bits)");
+        }
+
+        if (dp != BigInteger.Remainder(d, p - 1) || dq != BigInteger.Remainder(d, q - 1)
+            || qInv.Sign < 0 || qInv >= p || BigInteger.Remainder(qInv * q, p) != BigInteger.One)
+        {
+            throw new PsignException($"{name} RSAPrivateKey CRT parameters do not match the key");
+        }
+
         using var rsa = RSA.Create();
         try
         {
@@ -314,24 +378,34 @@ public sealed class CompositeMlDsaPrivateKey
                 throw new PsignException($"{name} RSAPrivateKey: trailing data");
             }
         }
-        catch (CryptographicException e)
+        catch (CryptographicException ex)
         {
-            // .NET imports two-prime keys only; multi-prime keys (version 1) fail here.
-            throw new PsignException($"{name} RSAPrivateKey: {e.Message}");
-        }
-
-        int bits = CompositeMlDsa.BitLength(rsa.ExportParameters(false).Modulus);
-        if (bits != traditional.ModulusBits)
-        {
-            throw new PsignException($"{name} requires a {traditional.ModulusBits}-bit RSA modulus (got {bits} bits)");
+            throw new PsignException($"{name} RSAPrivateKey: {ex.Message}");
         }
 
         return rsa.ExportRSAPublicKey();
     }
 
-    private static byte[] EcPublicKeyFromPrivateDer(CompositeMlDsaAlgorithm algorithm, CompositeEcdsaCurve curve, byte[] der)
+    private static (BigInteger N, BigInteger E, BigInteger D, BigInteger P, BigInteger Q, BigInteger Dp, BigInteger Dq, BigInteger QInv) ReadRsaPrivateKeyIntegers(string name, byte[] der)
     {
-        var scalar = ReadEcPrivateKeyScalar(algorithm, curve, der);
+        try
+        {
+            var reader = new AsnReader(der, AsnEncodingRules.DER);
+            var seq = reader.ReadSequence();
+            reader.ThrowIfNotEmpty();
+            _ = seq.ReadInteger();
+            var result = (seq.ReadInteger(), seq.ReadInteger(), seq.ReadInteger(), seq.ReadInteger(), seq.ReadInteger(), seq.ReadInteger(), seq.ReadInteger(), seq.ReadInteger());
+            seq.ThrowIfNotEmpty();
+            return result;
+        }
+        catch (AsnContentException)
+        {
+            throw new PsignException($"{name} RSAPrivateKey is not a valid two-prime DER RSA private key");
+        }
+    }
+
+    private static byte[] EcPublicKeyFromScalar(CompositeMlDsaAlgorithm algorithm, CompositeEcdsaCurve curve, byte[] scalar)
+    {
         try
         {
             using var ec = ECDsa.Create(new ECParameters { Curve = CompositeMlDsa.NamedCurve(curve), D = scalar });
@@ -340,10 +414,6 @@ public sealed class CompositeMlDsaPrivateKey
         catch (Exception e) when (e is CryptographicException or PlatformNotSupportedException)
         {
             throw new PsignException($"{CompositeMlDsa.Name(algorithm)} ECDSA private key is out of range");
-        }
-        finally
-        {
-            CryptographicOperations.ZeroMemory(scalar);
         }
     }
 

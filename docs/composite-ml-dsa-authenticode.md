@@ -60,6 +60,7 @@ psign recognizes the other five RFC 10073 OIDs but rejects them as unsupported:
 - **Private keys** (RFC 10073 §4.2):
   - The raw key is `mldsaSeed || tradSK`: the 32-byte ML-DSA seed, then a two-prime DER `RSAPrivateKey`, or a DER `ECPrivateKey` (version 1, named-curve `parameters`, no `publicKey`).
   - PKCS#8 carries the composite OID with absent parameters and those bytes as `privateKey`. An optional PKCS#8 `publicKey` must match the key.
+  - psign requires strict DER and rejects RSA keys whose CRT values (`exponent1`, `exponent2`, `coefficient`) do not match the key. An `ECPrivateKey` without the optional curve `parameters` is accepted and re-encoded with them, in both Rust and C#.
   - PKCS#12 key bags use the same PBES2 scheme as pure ML-DSA keys.
 - **Determinism**:
   - The ML-DSA component and RSASSA-PKCS1-v1_5 are deterministic in both stacks. Rust and C# therefore produce byte-identical signatures for the PKCS#1 v1.5 composites.
@@ -101,6 +102,7 @@ These results were checked on Windows 11 build 26200 with the Windows SDK 10.0.2
   - every Authenticode format, and every supported leaf algorithm under a composite root;
   - the digest rule, tamper and wrong-root detection, and mixed chains;
   - cert-store signing, XMLDSig rejection, and native `signtool` interop on Windows.
+- Composite-signed CRLs and OCSP responses, the RFC 10082 `digestAlgorithm` check on the verifier side, and the RSASSA-PSS salt length (exactly the hash length) have negative tests in both Rust and C#.
 - `dotnet/src/Devolutions.Psign.Tests/Core/CompositeMlDsaTests.cs` runs the same vectors against the C# port.
 - `Cli/CompositeMlDsaRustDifferentialTests.cs` checks that test PKI, PFX files and signatures interoperate in both directions with the Rust tool. It also checks byte-identical PKCS#1 v1.5 composite outputs and matching error text.
 

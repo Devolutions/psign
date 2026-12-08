@@ -677,7 +677,7 @@ public static class OnlineTrust
     internal static void VerifyCrlSignature(ParsedCrl crl, CertificateInfo issuer) =>
         VerifyOnlineSignature(crl.SignatureHash, crl.TbsTlv, crl.Signature, issuer, "CRL");
 
-    private static void VerifyOnlineSignature(OnlineSignatureAlgorithm algorithm, byte[] signedTlv, byte[] signature, CertificateInfo issuer, string label)
+    internal static void VerifyOnlineSignature(OnlineSignatureAlgorithm algorithm, byte[] signedTlv, byte[] signature, CertificateInfo issuer, string label)
     {
         if (algorithm.MlDsa is { } set)
         {

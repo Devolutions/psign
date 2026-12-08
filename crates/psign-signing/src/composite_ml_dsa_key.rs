@@ -135,14 +135,18 @@ impl TraditionalPrivateKey {
     }
 
     fn from_der(composite: CompositeMlDsaAlgorithm, der_bytes: &[u8]) -> Result<Self> {
-        use rsa::pkcs1::DecodeRsaPrivateKey as _;
+        use rsa::pkcs1::{DecodeRsaPrivateKey as _, EncodeRsaPrivateKey as _};
         use rsa::traits::{PrivateKeyParts as _, PublicKeyParts as _};
 
         match composite.traditional() {
             CompositeTraditional::RsaPss { modulus_bits, .. }
             | CompositeTraditional::RsaPkcs1v15 { modulus_bits, .. } => {
-                let key = RsaPrivateKey::from_pkcs1_der(der_bytes)
-                    .map_err(|e| anyhow!("{} RSAPrivateKey: {e}", composite.name()))?;
+                let key = RsaPrivateKey::from_pkcs1_der(der_bytes).map_err(|_| {
+                    anyhow!(
+                        "{} RSAPrivateKey is not a valid two-prime DER RSA private key",
+                        composite.name()
+                    )
+                })?;
                 if key.primes().len() != 2 {
                     bail!(
                         "{} RSAPrivateKey must have exactly two primes",
@@ -154,6 +158,18 @@ impl TraditionalPrivateKey {
                         "{} requires a {modulus_bits}-bit RSA modulus (got {} bits)",
                         composite.name(),
                         key.n().bits()
+                    );
+                }
+                // `from_pkcs1_der` validates n, e, d and the primes but recomputes the CRT values
+                // instead of reading them: re-encoding must give back the input, so inconsistent
+                // exponent1 / exponent2 / coefficient are rejected too.
+                let canonical = key
+                    .to_pkcs1_der()
+                    .map_err(|e| anyhow!("encode {} RSAPrivateKey: {e}", composite.name()))?;
+                if canonical.as_bytes() != der_bytes {
+                    bail!(
+                        "{} RSAPrivateKey CRT parameters do not match the key",
+                        composite.name()
                     );
                 }
                 Ok(Self::Rsa(Box::new(key)))
@@ -658,5 +674,68 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("publicKey"), "{err:#}");
+    }
+
+    #[test]
+    fn rejects_inconsistent_rsa_private_keys() {
+        let alg = CompositeMlDsaAlgorithm::MlDsa44Rsa2048Pkcs15Sha256;
+        let key = CompositeMlDsaPrivateKey::generate(alg).unwrap();
+        let bytes = key.private_key_bytes().unwrap();
+        let rsa_der = &bytes[32..];
+        let tampered = |edit: &dyn Fn(&mut rsa::pkcs1::RsaPrivateKey<'_>)| {
+            let mut parsed = rsa::pkcs1::RsaPrivateKey::from_der(rsa_der).unwrap();
+            edit(&mut parsed);
+            let mut sk = bytes[..32].to_vec();
+            sk.extend_from_slice(&parsed.to_der().unwrap());
+            CompositeMlDsaPrivateKey::from_private_key_bytes(alg, &sk)
+                .expect_err("tampered RSAPrivateKey must be rejected")
+                .to_string()
+        };
+
+        // d no longer inverts e modulo p-1 and q-1.
+        let err = tampered(&|k| k.private_exponent = k.public_exponent);
+        assert_eq!(
+            err,
+            "MLDSA44-RSA2048-PKCS15-SHA256 RSAPrivateKey is not a valid two-prime DER RSA private key"
+        );
+        // BER (a non-minimal length) is not DER.
+        assert_eq!(rsa_der[1], 0x82);
+        let mut sk = bytes[..32].to_vec();
+        sk.extend_from_slice(&[0x30, 0x83, 0x00]);
+        sk.extend_from_slice(&rsa_der[2..]);
+        let err = CompositeMlDsaPrivateKey::from_private_key_bytes(alg, &sk)
+            .expect_err("BER RSAPrivateKey must be rejected")
+            .to_string();
+        assert_eq!(
+            err,
+            "MLDSA44-RSA2048-PKCS15-SHA256 RSAPrivateKey is not a valid two-prime DER RSA private key"
+        );
+        // The CRT exponents are swapped, so the stored dP / dQ do not match d.
+        let err = tampered(&|k| std::mem::swap(&mut k.exponent1, &mut k.exponent2));
+        assert_eq!(
+            err,
+            "MLDSA44-RSA2048-PKCS15-SHA256 RSAPrivateKey CRT parameters do not match the key"
+        );
+    }
+
+    #[test]
+    fn ec_private_keys_without_parameters_re_encode_with_the_curve() {
+        let alg = CompositeMlDsaAlgorithm::MlDsa65EcdsaP256Sha512;
+        let key = CompositeMlDsaPrivateKey::generate(alg).unwrap();
+        let bytes = key.private_key_bytes().unwrap();
+        let parsed = EcPrivateKeyDer::from_der(&bytes[32..]).unwrap();
+        let bare = EcPrivateKeyDer {
+            parameters: None,
+            ..parsed
+        }
+        .to_der()
+        .unwrap();
+        let mut sk = bytes[..32].to_vec();
+        sk.extend_from_slice(&bare);
+        let reloaded = CompositeMlDsaPrivateKey::from_private_key_bytes(alg, &sk).unwrap();
+        assert_eq!(
+            reloaded.private_key_bytes().unwrap().as_slice(),
+            bytes.as_slice()
+        );
     }
 }

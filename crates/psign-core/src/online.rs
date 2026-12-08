@@ -1364,4 +1364,156 @@ mod tests {
         let urls = parse_http_uri_general_names(&ext).expect("parse CDP URLs");
         assert_eq!(urls, vec!["http://127.0.0.1:1/crl.der"]);
     }
+
+    /// RFC 10073 Appendix E composite vector: (issuer certificate, raw private key `seed || tradSK`).
+    fn composite_vector(tc_id: &str) -> (Vec<u8>, Vec<u8>) {
+        use base64::Engine as _;
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/composite-ml-dsa/rfc10073-test-vectors.json");
+        let json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&p).expect("read composite vectors")).unwrap();
+        let test = json["tests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["tcId"] == tc_id)
+            .unwrap_or_else(|| panic!("vector {tc_id}"));
+        let b64 = |name: &str| {
+            base64::engine::general_purpose::STANDARD
+                .decode(test[name].as_str().unwrap())
+                .unwrap()
+        };
+        (b64("x5c"), b64("sk"))
+    }
+
+    /// Sign with `id-MLDSA44-ECDSA-P256-SHA256` from its raw RFC 10073 private key (ML-DSA with the label
+    /// as context, ECDSA P-256 over `M'`), with an empty application context as for CRL and OCSP.
+    fn composite_mldsa44_p256_sign(sk: &[u8], message: &[u8]) -> Vec<u8> {
+        use p256::ecdsa::signature::Signer as _;
+        let alg = crate::composite_ml_dsa::CompositeMlDsaAlgorithm::MlDsa44EcdsaP256Sha256;
+        let m_prime = crate::composite_ml_dsa::message_representative(alg, message, &[]).unwrap();
+        let seed: [u8; 32] = sk[..32].try_into().unwrap();
+        let ml_dsa_key =
+            ml_dsa::SigningKey::<ml_dsa::MlDsa44>::from_seed(&ml_dsa::Seed::from(seed));
+        let ml_dsa_sig = ml_dsa_key
+            .expanded_key()
+            .sign_deterministic(&m_prime, alg.label().as_bytes())
+            .unwrap()
+            .encode()
+            .to_vec();
+        // ECPrivateKey { version 1, privateKey OCTET STRING (32), [0] curve }.
+        let ec = &sk[32..];
+        assert_eq!(&ec[2..7], &[0x02, 0x01, 0x01, 0x04, 0x20]);
+        let ec_key = p256::ecdsa::SigningKey::from_slice(&ec[7..39]).unwrap();
+        let ec_sig: p256::ecdsa::Signature = ec_key.sign(&m_prime);
+        [ml_dsa_sig, ec_sig.to_der().as_bytes().to_vec()].concat()
+    }
+
+    fn push_tlv_long(out: &mut Vec<u8>, tag: u8, body: &[u8]) {
+        out.push(tag);
+        match body.len() {
+            len @ 0..=0x7f => out.push(len as u8),
+            len @ 0x80..=0xff => out.extend_from_slice(&[0x81, len as u8]),
+            len => out.extend_from_slice(&[0x82, (len >> 8) as u8, len as u8]),
+        }
+        out.extend_from_slice(body);
+    }
+
+    fn composite_signed_crl(algorithm_tlv: &[u8], sk: &[u8]) -> Vec<u8> {
+        let mut tbs = Vec::new();
+        tbs.extend_from_slice(&[0x02, 0x01, 0x01]);
+        tbs.extend_from_slice(algorithm_tlv);
+        tbs.extend_from_slice(&[0x30, 0x00]);
+        push_tlv(&mut tbs, 0x17, b"240101000000Z");
+        push_tlv(&mut tbs, 0x17, b"250101000000Z");
+        let mut tbs_tlv = Vec::new();
+        push_tlv(&mut tbs_tlv, 0x30, &tbs);
+        let mut bits = vec![0u8];
+        bits.extend_from_slice(&composite_mldsa44_p256_sign(sk, &tbs_tlv));
+        let mut body = tbs_tlv;
+        body.extend_from_slice(algorithm_tlv);
+        push_tlv_long(&mut body, 0x03, &bits);
+        let mut crl = Vec::new();
+        push_tlv_long(&mut crl, 0x30, &body);
+        crl
+    }
+
+    #[test]
+    fn verifies_composite_ml_dsa_crl_and_ocsp_signatures() {
+        let alg = crate::composite_ml_dsa::CompositeMlDsaAlgorithm::MlDsa44EcdsaP256Sha256;
+        let (issuer_der, sk) = composite_vector("id-MLDSA44-ECDSA-P256-SHA256");
+        let issuer = parse_cert_bytes(&issuer_der).expect("composite issuer certificate");
+        let algorithm_tlv = alg.algorithm_identifier().to_der().unwrap();
+
+        let crl_der = composite_signed_crl(&algorithm_tlv, &sk);
+        let parse = || parse_certificate_list_der(&crl_der).expect("parse composite CRL");
+        let crl = parse();
+        assert_eq!(
+            crl.signature_hash,
+            OnlineSignatureAlgorithm::CompositeMlDsa(alg)
+        );
+        verify_crl_signature(&crl, &issuer).expect("composite CRL signature");
+
+        // Tampered TBSCertList and tampered ECDSA component.
+        let mut tampered = parse();
+        let last = tampered.tbs_tlv.len() - 1;
+        tampered.tbs_tlv[last] ^= 0x01;
+        assert!(verify_crl_signature(&tampered, &issuer).is_err());
+        let mut tampered = parse();
+        let last = tampered.signature.len() - 3;
+        tampered.signature[last] ^= 0x01;
+        assert!(verify_crl_signature(&tampered, &issuer).is_err());
+
+        // An issuer with another composite key does not verify it.
+        let (other_der, _) = composite_vector("id-MLDSA65-ECDSA-P256-SHA512");
+        let other = parse_cert_bytes(&other_der).expect("other composite issuer");
+        let err = verify_crl_signature(&crl, &other).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("CRL signature verification failed"),
+            "{err:#}"
+        );
+
+        // Composite AlgorithmIdentifier parameters must be absent.
+        let mut with_null = algorithm_tlv.clone();
+        with_null[1] += 2;
+        with_null.extend_from_slice(&[0x05, 0x00]);
+        assert_eq!(
+            OnlineSignatureAlgorithm::from_algorithm_identifier_tlv(&with_null),
+            None
+        );
+        let err = parse_certificate_list_der(&composite_signed_crl(&with_null, &sk))
+            .err()
+            .expect("composite parameters rejected");
+        assert!(
+            err.to_string()
+                .contains("unsupported CRL signature algorithm"),
+            "{err:#}"
+        );
+
+        // OCSP responses go through the same signature check over the DER ResponseData.
+        let response_data = b"\x30\x03\x02\x01\x00";
+        let signature = composite_mldsa44_p256_sign(&sk, response_data);
+        verify_online_signature(
+            OnlineSignatureAlgorithm::CompositeMlDsa(alg),
+            response_data,
+            &signature,
+            &issuer,
+            "OCSP",
+        )
+        .expect("composite OCSP signature");
+        let err = verify_online_signature(
+            OnlineSignatureAlgorithm::CompositeMlDsa(alg),
+            b"\x30\x03\x02\x01\x01",
+            &signature,
+            &issuer,
+            "OCSP",
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("OCSP signature verification failed"),
+            "{err:#}"
+        );
+    }
 }

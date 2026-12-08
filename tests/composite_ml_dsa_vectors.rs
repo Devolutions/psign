@@ -135,3 +135,45 @@ fn supported_vector_certificates_verify_their_self_signature() {
             .unwrap_or_else(|e| panic!("{alg} picky x5c: {e:#}"));
     }
 }
+
+/// RFC 10073 fixes the RSASSA-PSS salt length to the hash length: a composite signature whose PSS
+/// component uses another salt length is rejected even though its ML-DSA component is valid.
+#[test]
+fn rsa_pss_component_requires_hash_length_salt() {
+    use rsa::pkcs1::DecodeRsaPrivateKey as _;
+    use rsa::signature::{RandomizedSigner as _, SignatureEncoding as _};
+
+    let v = vectors();
+    let alg = CompositeMlDsaAlgorithm::MlDsa44Rsa2048PssSha256;
+    let test = v
+        .tests
+        .iter()
+        .find(|t| algorithm(t) == alg)
+        .expect("PSS vector");
+    let pk = b64(&test["pk"]);
+    let s = b64(&test["s"]);
+    let rsa_key = rsa::RsaPrivateKey::from_pkcs1_der(&b64(&test["sk"])[32..]).unwrap();
+    let ml_dsa_sig = &s[..alg.ml_dsa_parameter_set().signature_len()];
+    let m_prime = composite_ml_dsa::message_representative(alg, &v.message, &[]).unwrap();
+
+    let with_salt = |salt_len: usize| {
+        let signer =
+            rsa::pss::SigningKey::<sha2::Sha256>::new_with_salt_len(rsa_key.clone(), salt_len);
+        let rsa_sig = signer
+            .sign_with_rng(&mut rand::rngs::OsRng, &m_prime)
+            .to_vec();
+        [ml_dsa_sig, rsa_sig.as_slice()].concat()
+    };
+
+    composite_ml_dsa::verify(alg, &pk, &v.message, &with_salt(32), &[])
+        .expect("hLen salt verifies");
+    for salt_len in [0, 20, 64] {
+        let err = composite_ml_dsa::verify(alg, &pk, &v.message, &with_salt(salt_len), &[])
+            .expect_err("non-hLen PSS salt must be rejected");
+        assert!(
+            err.to_string()
+                .contains("RSA signature verification failed"),
+            "salt {salt_len}: {err:#}"
+        );
+    }
+}

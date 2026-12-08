@@ -278,6 +278,55 @@ fn composite_signature_rejects_wrong_root_and_tampering() {
     }
 }
 
+/// Verifier side of RFC 10082: a composite `SignerInfo` whose `digestAlgorithm` is not the composite
+/// pre-hash is rejected. psign refuses to sign that way, so the test signs with SHA-512 and rewrites
+/// the `SignerInfo.digestAlgorithm` OID (the last SHA-512 OID in the PKCS#7, after the certificates)
+/// to SHA-256. The file-level verifier would stop earlier, at the SpcIndirectData digest algorithm
+/// check, so the CMS signature check is called directly.
+#[test]
+fn composite_verifier_rejects_a_signer_info_digest_other_than_the_prehash() {
+    const SHA512_OID: &[u8] = &[
+        0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03,
+    ];
+    const SIGNED_DATA_OID: &[u8] = &[
+        0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02,
+    ];
+    let temp = tempfile::tempdir().expect("tempdir");
+    let dir = temp.path();
+    let root = generate_root(dir, "mldsa65-ecdsa-p256-sha512");
+    let leaf = issue_leaf(dir, &root, "mldsa65-ecdsa-p256-sha512");
+    let pe = copy_fixture(dir, "rfc10082", "generated-unsigned/pe/tiny32-pe-alias.exe");
+    sign_portable(&leaf, "sha512", &pe).success();
+
+    // The embedded PKCS#7 ContentInfo: SEQUENCE (30 82 LL LL) { id-signedData, ... }.
+    let bytes = std::fs::read(&pe).expect("read signed PE");
+    let oid_at = bytes
+        .windows(SIGNED_DATA_OID.len())
+        .position(|w| w == SIGNED_DATA_OID)
+        .expect("PKCS#7 ContentInfo");
+    let start = oid_at - 4;
+    assert_eq!(&bytes[start..start + 2], &[0x30, 0x82]);
+    let len = usize::from(bytes[start + 2]) << 8 | usize::from(bytes[start + 3]);
+    let mut pkcs7 = bytes[start..start + 4 + len].to_vec();
+
+    let sd = psign_core::pkcs7::parse_pkcs7_signed_data_der(&pkcs7).expect("parse SignedData");
+    psign_core::pkcs7::verify_signed_data_ml_dsa_signature(&sd, 0)
+        .expect("SHA-512 signer verifies");
+
+    let last = pkcs7
+        .windows(SHA512_OID.len())
+        .rposition(|w| w == SHA512_OID)
+        .expect("SignerInfo.digestAlgorithm");
+    pkcs7[last + SHA512_OID.len() - 1] = 0x01; // id-sha256
+    let sd =
+        psign_core::pkcs7::parse_pkcs7_signed_data_der(&pkcs7).expect("parse patched SignedData");
+    let err = psign_core::pkcs7::verify_signed_data_ml_dsa_signature(&sd, 0).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "MLDSA65-ECDSA-P256-SHA512 SignerInfo digestAlgorithm must be SHA-512 (RFC 10082); got 2.16.840.1.101.3.4.2.1"
+    );
+}
+
 #[test]
 fn mixed_rsa_ml_dsa_and_composite_chains_verify() {
     let temp = tempfile::tempdir().expect("tempdir");
