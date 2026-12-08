@@ -1982,8 +1982,6 @@ dependencies = [
 [[package]]
 name = "picky-asn1-x509"
 version = "0.15.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "859d4117bd1b1dc5646359ee7243c50c5000c0920ea2d1fb120335a2f4c684b8"
 dependencies = [
  "base64 0.22.1",
  "crypto-bigint",
@@ -2213,6 +2211,9 @@ dependencies = [
  "flate2",
  "ml-dsa",
  "object",
+ "p256",
+ "p384",
+ "p521",
  "picky",
  "picky-asn1-x509",
  "quick-xml",
@@ -2256,6 +2257,9 @@ dependencies = [
  "flate2",
  "ml-dsa",
  "mockito",
+ "p256",
+ "p384",
+ "p521",
  "pbkdf2 0.12.2",
  "picky",
  "picky-asn1",

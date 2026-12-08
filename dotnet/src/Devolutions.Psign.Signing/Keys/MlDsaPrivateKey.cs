@@ -237,8 +237,14 @@ public sealed class MlDsaPrivateKey
     public byte[] SubjectPublicKeyInfoDer() => MlDsaX509.SubjectPublicKeyInfoDer(ParameterSet, _publicKey);
 
     /// <summary>Pure ML-DSA signature (deterministic variant, empty context) over <paramref name="message"/>.</summary>
-    public byte[] Sign(ReadOnlySpan<byte> message) =>
-        MlDsa.SignWithValidatedExpandedKey(ParameterSet, _expanded, message, ReadOnlySpan<byte>.Empty, deterministic: true);
+    public byte[] Sign(ReadOnlySpan<byte> message) => SignWithContext(message, ReadOnlySpan<byte>.Empty);
+
+    /// <summary>
+    /// ML-DSA signature (deterministic variant) over <paramref name="message"/> with a FIPS 204 context string (composite
+    /// ML-DSA signs with its <c>Label</c>; see <see cref="CompositeMlDsaPrivateKey"/>).
+    /// </summary>
+    public byte[] SignWithContext(ReadOnlySpan<byte> message, ReadOnlySpan<byte> context) =>
+        MlDsa.SignWithValidatedExpandedKey(ParameterSet, _expanded, message, context, deterministic: true);
 
     /// <summary>Whether <paramref name="cert"/>'s subject public key is this key's public key.</summary>
     public bool MatchesCertificate(CertificateInfo cert)
@@ -412,10 +418,10 @@ public sealed class MlDsaPrivateKey
         throw new PsignException($"unsupported {name} private key encoding ({octets.Length} bytes)");
     }
 
-    private readonly record struct PrivateKeyInfoParts(string AlgorithmOid, bool HasParameters, byte[] PrivateKey, byte[]? PublicKey);
+    internal readonly record struct PrivateKeyInfoParts(string AlgorithmOid, bool HasParameters, byte[] PrivateKey, byte[]? PublicKey);
 
     /// <summary>Strict DER decode of <c>OneAsymmetricKey</c> (RFC 5958): version 0/1, algorithm, privateKey, [0] attributes, [1] publicKey.</summary>
-    private static bool TryDecodePrivateKeyInfo(ReadOnlySpan<byte> der, out PrivateKeyInfoParts parts)
+    internal static bool TryDecodePrivateKeyInfo(ReadOnlySpan<byte> der, out PrivateKeyInfoParts parts)
     {
         parts = default;
         try
@@ -477,7 +483,7 @@ public sealed class MlDsaPrivateKey
         }
     }
 
-    private static bool TryGetUtf8(ReadOnlySpan<byte> bytes, out string text)
+    internal static bool TryGetUtf8(ReadOnlySpan<byte> bytes, out string text)
     {
         try
         {
@@ -492,7 +498,7 @@ public sealed class MlDsaPrivateKey
     }
 
     /// <summary>DER inside the first <c>-----BEGIN PRIVATE KEY-----</c> block, or <c>null</c> when there is none.</summary>
-    private static byte[]? PemPrivateKeyDer(string text)
+    internal static byte[]? PemPrivateKeyDer(string text)
     {
         const string begin = "-----BEGIN PRIVATE KEY-----";
         const string end = "-----END PRIVATE KEY-----";

@@ -1034,13 +1034,16 @@ internal static class SigningCommands
         });
     }
 
-    /// <summary>Rust <c>--key-algorithm</c> (<c>value_parser = ["rsa", "ml-dsa-44", "ml-dsa-65", "ml-dsa-87"]</c>).</summary>
+    /// <summary>
+    /// Rust <c>--key-algorithm</c> (<c>TEST_PKI_KEY_ALGORITHMS</c>: RSA, pure ML-DSA, then the supported composite ML-DSA
+    /// algorithms).
+    /// </summary>
     private static void AddKeyAlgorithmOption(CommandSpec c) =>
         c.Choice(
             "key-algorithm",
-            ["rsa", "ml-dsa-44", "ml-dsa-65", "ml-dsa-87"],
+            TestPkiKeyAlgorithm.All.Select(a => a.Name).ToArray(),
             "rsa",
-            "Key algorithm: `rsa` (uses `--key-bits`) or pure ML-DSA (`ml-dsa-44`, `ml-dsa-65`, `ml-dsa-87`; FIPS 204).");
+            "Key algorithm: `rsa` (uses `--key-bits`), pure ML-DSA (`ml-dsa-44`, `ml-dsa-65`, `ml-dsa-87`; FIPS 204), or composite ML-DSA (RFC 10073, for example `mldsa65-ecdsa-p256-sha512`).");
 
     private static void EnsureTestPkiOutputs(ParsedCommand p, string command)
     {

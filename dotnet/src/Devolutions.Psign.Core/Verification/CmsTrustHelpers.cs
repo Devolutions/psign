@@ -17,8 +17,18 @@ internal enum CmsSignerKeyKind
     /// <summary>Pure ML-DSA signer (RFC 9882).</summary>
     MlDsa,
 
+    /// <summary>Composite ML-DSA signer (RFC 10082).</summary>
+    CompositeMlDsa,
+
     /// <summary>Anything else (ECDSA, EdDSA, ...).</summary>
     Other,
+}
+
+/// <summary>Helpers on <see cref="CmsSignerKeyKind"/>.</summary>
+internal static class CmsSignerKeyKindExtensions
+{
+    /// <summary>Rust <c>CmsSignerKeyKind::is_ml_dsa</c>: pure or composite ML-DSA (verified by psign rather than picky).</summary>
+    public static bool IsMlDsa(this CmsSignerKeyKind kind) => kind is CmsSignerKeyKind.MlDsa or CmsSignerKeyKind.CompositeMlDsa;
 }
 
 /// <summary>
@@ -320,7 +330,8 @@ internal static class CmsTrustHelpers
 
     /// <summary>
     /// <c>signed_data_signer_key_kind</c>: classify the signer of <c>SignerInfo</c> at <paramref name="signerIndex"/> by its
-    /// <c>signatureAlgorithm</c> and certificate public key (an ML-DSA <c>signatureAlgorithm</c> alone selects ML-DSA).
+    /// <c>signatureAlgorithm</c> and certificate public key (a pure or composite ML-DSA <c>signatureAlgorithm</c> alone
+    /// selects that kind). <c>Set</c> is the pure ML-DSA parameter set (<c>null</c> for composite and other signers).
     /// </summary>
     public static (CmsSignerKeyKind Kind, MlDsaParameterSet? Set) SignerKeyKind(CmsSignedData sd, int signerIndex)
     {
@@ -330,24 +341,34 @@ internal static class CmsTrustHelpers
             return (CmsSignerKeyKind.MlDsa, sigSet);
         }
 
+        if (CompositeMlDsa.IsCompositeOid(si.SignatureAlgorithm.Oid))
+        {
+            return (CmsSignerKeyKind.CompositeMlDsa, null);
+        }
+
         var cert = CertificateForSigner(sd, si);
         if (MlDsaX509.SpkiParameterSet(cert.SubjectPublicKeyInfo) is { } keySet)
         {
             return (CmsSignerKeyKind.MlDsa, keySet);
         }
 
+        if (CompositeMlDsa.SpkiAlgorithm(cert.SubjectPublicKeyInfo) is not null)
+        {
+            return (CmsSignerKeyKind.CompositeMlDsa, null);
+        }
+
         return cert.PublicKeyAlgorithm.Oid == Oids.RsaEncryption ? (CmsSignerKeyKind.Rsa, null) : (CmsSignerKeyKind.Other, null);
     }
 
     /// <summary>
-    /// <c>pkcs7_der_has_ml_dsa_signer</c>: whether the DER PKCS#7 / CMS <c>ContentInfo(SignedData)</c> has an ML-DSA primary
-    /// signer (<c>false</c> rather than an error when the blob cannot be decoded).
+    /// <c>pkcs7_der_has_ml_dsa_signer</c>: whether the DER PKCS#7 / CMS <c>ContentInfo(SignedData)</c> has a pure or
+    /// composite ML-DSA primary signer (<c>false</c> rather than an error when the blob cannot be decoded).
     /// </summary>
     public static bool Pkcs7DerHasMlDsaSigner(ReadOnlySpan<byte> pkcs7Der)
     {
         try
         {
-            return SignerKeyKind(ParsePkcs7SignedDataDer(pkcs7Der), 0).Kind == CmsSignerKeyKind.MlDsa;
+            return SignerKeyKind(ParsePkcs7SignedDataDer(pkcs7Der), 0).Kind.IsMlDsa();
         }
         catch (Exception e) when (e is PsignException or System.Formats.Asn1.AsnContentException or FormatException or CryptographicException)
         {
@@ -374,13 +395,13 @@ internal static class CmsTrustHelpers
     /// against <c>SpcIndirectData.messageDigest</c>, check PKCS#9 <c>messageDigest</c> against the encapsulated content
     /// hashed with <c>SignerInfo.digestAlgorithm</c>, then verify the signature with the signer certificate key. RSA
     /// signers with SHA-256 keep the RSA / SHA-256 rules (<see cref="VerifyAuthenticodeIndirectDigestAndRsaSha256"/>); RSA
-    /// signers with SHA-384/512 and pure ML-DSA-44/65/87 signers (RFC 9882) hash the encapsulated content with
-    /// <c>SignerInfo.digestAlgorithm</c>.
+    /// signers with SHA-384/512, pure ML-DSA-44/65/87 signers (RFC 9882) and composite ML-DSA signers (RFC 10082) hash the
+    /// encapsulated content with <c>SignerInfo.digestAlgorithm</c>.
     /// </summary>
     public static void VerifyAuthenticodeIndirectDigestAndSignature(CmsSignedData sd, int signerIndex, ReadOnlySpan<byte> expectedSubjectDigest)
     {
         var kind = SignerKeyKind(sd, signerIndex).Kind;
-        if (kind != CmsSignerKeyKind.MlDsa && !RsaSignerUsesSha384OrSha512(sd, signerIndex, kind))
+        if (!kind.IsMlDsa() && !RsaSignerUsesSha384OrSha512(sd, signerIndex, kind))
         {
             VerifyAuthenticodeIndirectDigestAndRsaSha256(sd, signerIndex, expectedSubjectDigest);
             return;
@@ -400,14 +421,14 @@ internal static class CmsTrustHelpers
     /// <summary>
     /// <c>verify_signed_data_pkcs9_message_digest_and_signature</c>: match PKCS#9 <c>messageDigest</c> against
     /// <paramref name="expectedContentDigest"/>, then verify the <c>SignerInfo</c> signature (RSA PKCS#1 v1.5 with
-    /// SHA-256/384/512, or pure ML-DSA).
+    /// SHA-256/384/512, or pure or composite ML-DSA).
     /// </summary>
     public static void VerifyPkcs9MessageDigestAndSignature(CmsSignedData sd, int signerIndex, ReadOnlySpan<byte> expectedContentDigest)
     {
         var kind = SignerKeyKind(sd, signerIndex).Kind;
         VerifySignerInfoContentTypeAttribute(sd, SignerInfoAt(sd, signerIndex));
         bool rsaSha384OrSha512 = RsaSignerUsesSha384OrSha512(sd, signerIndex, kind);
-        if (kind != CmsSignerKeyKind.MlDsa && !rsaSha384OrSha512)
+        if (!kind.IsMlDsa() && !rsaSha384OrSha512)
         {
             VerifyPkcs9MessageDigestAndRsaSha256(sd, signerIndex, expectedContentDigest);
             return;
@@ -479,13 +500,25 @@ internal static class CmsTrustHelpers
     }
 
     /// <summary>
-    /// <c>verify_signed_data_ml_dsa_signature</c>: verify a pure ML-DSA <c>SignerInfo.signature</c> (RFC 9882). The message
-    /// is the DER <c>SignedAttributes</c> when present (always for Authenticode), otherwise the encapsulated content
-    /// octets (only for <c>id-data</c> content); <c>SignerInfo.digestAlgorithm</c> must be SHA-256, SHA-384, or SHA-512.
+    /// <c>verify_signed_data_ml_dsa_signature</c>: verify a pure ML-DSA (RFC 9882) or composite ML-DSA (RFC 10082)
+    /// <c>SignerInfo.signature</c>. The message is the DER <c>SignedAttributes</c> when present (always for Authenticode),
+    /// otherwise the encapsulated content octets (only for <c>id-data</c> content); <c>SignerInfo.digestAlgorithm</c> must
+    /// be SHA-256, SHA-384, or SHA-512 for pure ML-DSA and the composite pre-hash for composite ML-DSA.
     /// </summary>
     public static void VerifyMlDsaSignature(CmsSignedData sd, int signerIndex)
     {
         var si = SignerInfoAt(sd, signerIndex);
+        if (CompositeMlDsa.FromOid(si.SignatureAlgorithm.Oid) is { } composite)
+        {
+            CompositeMlDsa.EnsureSupported(composite);
+            var preHash = CompositeMlDsa.PreHash(composite);
+            if (si.DigestAlgorithm.Oid != CompositeMlDsa.PreHashDigestOid(preHash))
+            {
+                throw new PsignException(
+                    $"{CompositeMlDsa.Name(composite)} SignerInfo digestAlgorithm must be {CompositeMlDsa.PreHashName(preHash)} (RFC 10082); got {si.DigestAlgorithm.Oid}");
+            }
+        }
+
         int expectedVersion = si.SidIsIssuerAndSerialNumber ? 1 : 3;
         if (si.Version != expectedVersion)
         {
@@ -540,7 +573,7 @@ internal static class CmsTrustHelpers
 
         try
         {
-            MlDsaX509.VerifyWithSpki(cert.SubjectPublicKeyInfo, si.SignatureAlgorithm, message, si.Signature);
+            CompositeMlDsa.VerifyPqWithSpki(cert.SubjectPublicKeyInfo, si.SignatureAlgorithm, message, si.Signature);
         }
         catch (PsignException e)
         {

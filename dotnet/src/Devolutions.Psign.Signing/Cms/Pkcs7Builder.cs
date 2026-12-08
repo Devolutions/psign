@@ -114,6 +114,47 @@ public sealed class MlDsaMessageSigner : IMessageSigner
         throw new PsignException($"{MlDsaX509.Name(Key.ParameterSet)} keys sign the full message (pure ML-DSA); they cannot sign a precomputed digest");
 }
 
+/// <summary>
+/// Local composite ML-DSA signer (RFC 10073 / RFC 10082; Rust <c>LocalSigningKey::CompositeMlDsa</c>). The signature covers
+/// the DER signed attributes with an empty application context, <c>SignerInfo.signatureAlgorithm</c> is the
+/// <c>id-MLDSA*-*</c> OID with absent parameters, and the CMS <c>digestAlgorithm</c> must be the composite pre-hash.
+/// </summary>
+public sealed class CompositeMlDsaMessageSigner : IMessageSigner
+{
+    public CompositeMlDsaMessageSigner(CompositeMlDsaPrivateKey key) => Key = key;
+
+    /// <summary>The composite ML-DSA private key.</summary>
+    public CompositeMlDsaPrivateKey Key { get; }
+
+    public AlgorithmIdentifier SignatureAlgorithm => Key.SignatureAlgorithm;
+
+    public byte[] SignMessage(byte[] message) => Key.Sign(message);
+
+    /// <summary>Composite ML-DSA signs the full message; it cannot sign a precomputed digest.</summary>
+    public byte[] SignDigest(byte[] digest, AuthenticodeHashKind hash) =>
+        throw new PsignException($"{CompositeMlDsa.Name(Key.Algorithm)} keys sign the full message (composite ML-DSA); they cannot sign a precomputed digest");
+
+    /// <summary>
+    /// Throw unless <paramref name="digest"/> is the composite pre-hash (RFC 10082 ties the CMS <c>digestAlgorithm</c> to it;
+    /// Rust <c>MessageSigner::ensure_digest</c>).
+    /// </summary>
+    public void EnsureDigest(AuthenticodeHashKind digest) => EnsureDigest(Key.Algorithm, digest);
+
+    /// <inheritdoc cref="EnsureDigest(AuthenticodeHashKind)"/>
+    public static void EnsureDigest(CompositeMlDsaAlgorithm algorithm, AuthenticodeHashKind digest)
+    {
+        var name = CompositeMlDsa.Name(algorithm);
+        var required = CompositeMlDsa.PreHashDigest(algorithm)
+            ?? throw new PsignException($"{name} (SHAKE256 pre-hash) is not supported");
+        if (digest != required)
+        {
+            var cli = required == AuthenticodeHashKind.Sha256 ? "sha256" : "sha512";
+            throw new PsignException(
+                $"{name} signatures require the {CompositeMlDsa.PreHashName(CompositeMlDsa.PreHash(algorithm))} file digest (RFC 10082 ties the CMS digestAlgorithm to the composite pre-hash); sign with --digest {cli} (signtool /fd {cli})");
+        }
+    }
+}
+
 /// <summary>Message signer that returns a precomputed signature with its <c>SignerInfo.signatureAlgorithm</c>.</summary>
 public sealed class PrecomputedMessageSigner : IMessageSigner
 {
@@ -287,6 +328,7 @@ public static class Pkcs7Builder
         var der = SignedAttributesDer(attrs);
         if (MessageSignerOf(signer) is { } messageSigner)
         {
+            (messageSigner as CompositeMlDsaMessageSigner)?.EnsureDigest(kind);
             return (messageSigner.SignMessage(der), messageSigner.SignatureAlgorithm);
         }
 
@@ -327,17 +369,74 @@ public static class Pkcs7Builder
 
     /// <summary>
     /// DER <c>SignedAttributes</c> an Authenticode signer signs for <paramref name="indirect"/> (Rust
-    /// <c>authenticode_signed_attrs_der</c>): RSA signers sign a digest of these octets, pure ML-DSA signers (RFC 9882) the
-    /// octets themselves.
+    /// <c>authenticode_signed_attrs_der</c>): RSA signers sign a digest of these octets, pure ML-DSA signers (RFC 9882) and
+    /// composite ML-DSA signers (RFC 10082) the octets themselves.
     /// </summary>
     public static byte[] AuthenticodeSignedAttributesDer(SpcIndirectDataContent indirect, AuthenticodeHashKind kind) =>
         SignedAttributesDer(AuthenticodeSignedAttributes(indirect, kind));
 
+    /// <summary>Rust <c>validate_composite_ml_dsa_cms_builder_inputs</c>; <c>false</c> when neither side is composite.</summary>
+    private static bool ValidateCompositeMlDsaBuilderInputs(
+        CertificateInfo signerCert,
+        byte[] signature,
+        AlgorithmIdentifier signatureAlgorithm,
+        AuthenticodeHashKind kind)
+    {
+        if (CompositeMlDsa.AlgorithmOf(signatureAlgorithm) is not { } sigAlg)
+        {
+            if (CompositeMlDsa.SpkiAlgorithm(signerCert.SubjectPublicKeyInfo) is { } certAlg)
+            {
+                throw new PsignException(
+                    $"signer certificate carries a composite {CompositeMlDsa.Name(certAlg)} key but CMS signatureAlgorithm is {signatureAlgorithm.Oid}");
+            }
+
+            return false;
+        }
+
+        CompositeMlDsa.EnsureSupported(sigAlg);
+        CompositeMlDsaAlgorithm keyAlg;
+        try
+        {
+            (keyAlg, _) = CompositeMlDsa.SpkiPublicKey(signerCert.SubjectPublicKeyInfo);
+        }
+        catch (PsignException e)
+        {
+            throw new PsignException($"CMS composite ML-DSA signer certificate: {e.Message}", e);
+        }
+
+        if (keyAlg != sigAlg)
+        {
+            throw new PsignException(
+                $"CMS signatureAlgorithm {CompositeMlDsa.Name(sigAlg)} does not match signer certificate {CompositeMlDsa.Name(keyAlg)} key");
+        }
+
+        var preHash = CompositeMlDsa.PreHash(sigAlg);
+        var digestOid = kind.Oid();
+        if (digestOid != CompositeMlDsa.PreHashDigestOid(preHash))
+        {
+            throw new PsignException(
+                $"{CompositeMlDsa.Name(sigAlg)} requires {CompositeMlDsa.PreHashName(preHash)} as the CMS digestAlgorithm (RFC 10082); got {digestOid}");
+        }
+
+        if (signature.Length <= MlDsa.SignatureSize(CompositeMlDsa.MlDsaSet(sigAlg)))
+        {
+            throw new PsignException($"{CompositeMlDsa.Name(sigAlg)} CMS signature is too short ({signature.Length} bytes)");
+        }
+
+        return true;
+    }
+
     private static void ValidateMlDsaBuilderInputs(
         CertificateInfo signerCert,
         byte[] signature,
-        AlgorithmIdentifier signatureAlgorithm)
+        AlgorithmIdentifier signatureAlgorithm,
+        AuthenticodeHashKind kind)
     {
+        if (ValidateCompositeMlDsaBuilderInputs(signerCert, signature, signatureAlgorithm, kind))
+        {
+            return;
+        }
+
         if (MlDsaX509.AlgorithmParameterSet(signatureAlgorithm) is not { } sigSet)
         {
             if (MlDsaX509.SpkiParameterSet(signerCert.SubjectPublicKeyInfo) is { } certSet)
@@ -387,7 +486,7 @@ public static class Pkcs7Builder
         RequireSigningDigest(kind);
         var attrs = AuthenticodeSignedAttributes(indirect, kind);
         var (signature, signatureAlgorithm) = SignAttributes(signer, attrs, kind, AuthenticodeRsaSignatureAlgorithm());
-        ValidateMlDsaBuilderInputs(signerCert, signature, signatureAlgorithm);
+        ValidateMlDsaBuilderInputs(signerCert, signature, signatureAlgorithm, kind);
         var signerInfo = new CmsSignerInfo(
             1,
             CmsSignerInfo.IssuerAndSerialSid(signerCert),
@@ -458,7 +557,7 @@ public static class Pkcs7Builder
         RequireSigningDigest(kind);
         var attrs = signedAttributes ?? SignedAttributes(econtentType, econtentDer, kind, Pkcs7SignedAttributeProfile.Basic, null);
         var (signature, signatureAlgorithm) = SignAttributes(signer, attrs, kind, RsaDigestSignatureAlgorithm(kind));
-        ValidateMlDsaBuilderInputs(signerCert, signature, signatureAlgorithm);
+        ValidateMlDsaBuilderInputs(signerCert, signature, signatureAlgorithm, kind);
         var signerInfo = new CmsSignerInfo(
             1,
             CmsSignerInfo.IssuerAndSerialSid(signerCert),

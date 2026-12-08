@@ -123,3 +123,8 @@ required-features = ["timestamp-server"]
 [[bin]]
 name = "psign-gen-msi-signature-stub"
 path = "src/bin/gen_msi_sig_stub.rs"
+
+# Temporary: picky-asn1-x509 0.15.4 plus composite ML-DSA (RFC 10073) OID parsing.
+# See third_party/picky-asn1-x509/README.psign.md.
+[patch.crates-io]
+picky-asn1-x509 = { path = "third_party/picky-asn1-x509" }

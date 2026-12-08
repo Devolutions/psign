@@ -11,16 +11,17 @@ public static class SignatureVerifier
     /// <summary>
     /// Verify <paramref name="signature"/> over <paramref name="data"/> with the algorithm from
     /// <paramref name="signatureAlgorithm"/>. Supports RSA PKCS#1 v1.5 (with explicit sha*WithRSA or bare rsaEncryption
-    /// plus <paramref name="digestHint"/>), RSA-PSS, ECDSA, and pure ML-DSA-44/65/87 (RFC 9881: the key and signature
-    /// algorithm must name the same parameter set, parameters absent, empty context string).
+    /// plus <paramref name="digestHint"/>), RSA-PSS, ECDSA, pure ML-DSA-44/65/87 (RFC 9881: the key and signature
+    /// algorithm must name the same parameter set, parameters absent, empty context string), and composite ML-DSA
+    /// (RFC 10073, same rules).
     /// </summary>
     public static bool Verify(byte[] spkiDer, AlgorithmIdentifier signatureAlgorithm, ReadOnlySpan<byte> data, ReadOnlySpan<byte> signature, AuthenticodeHashKind? digestHint = null)
     {
         try
         {
-            if (MlDsaX509.IsMlDsaOid(signatureAlgorithm.Oid) || MlDsaX509.SpkiParameterSet(spkiDer) is not null)
+            if (CompositeMlDsa.IsPqSignatureOid(signatureAlgorithm.Oid) || CompositeMlDsa.IsPqSpki(spkiDer))
             {
-                MlDsaX509.VerifyWithSpki(spkiDer, signatureAlgorithm, data, signature);
+                CompositeMlDsa.VerifyPqWithSpki(spkiDer, signatureAlgorithm, data, signature);
                 return true;
             }
 

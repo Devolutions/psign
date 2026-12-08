@@ -34,7 +34,7 @@ Split digest (`/dg`, `/ds`, …), sealing (`/seal`, `/itos`, …), biometric/enc
 
 ## Signature algorithms
 
-Portable signing and verification cover RSA PKCS#1 v1.5 and pure ML-DSA-44/65/87 ([`ml-dsa-authenticode.md`](ml-dsa-authenticode.md)). Remaining algorithm gaps: ECDSA local signing, HashML-DSA / composite ML-DSA, ML-DSA XMLDSig (VSIX, ClickOnce, App Installer — no standard `SignatureMethod`), and ML-DSA through Azure Key Vault / Artifact Signing (digest-signing services cannot produce pure ML-DSA signatures).
+Portable signing and verification cover RSA PKCS#1 v1.5, pure ML-DSA-44/65/87 ([`ml-dsa-authenticode.md`](ml-dsa-authenticode.md)) and composite ML-DSA with RSA or NIST-curve ECDSA ([`composite-ml-dsa-authenticode.md`](composite-ml-dsa-authenticode.md)). Remaining algorithm gaps: ECDSA local signing, HashML-DSA, the Ed25519, Ed448 and Brainpool composites, ML-DSA and composite XMLDSig (VSIX, ClickOnce, App Installer — no standard `SignatureMethod`), and ML-DSA or composite signing through Azure Key Vault / Artifact Signing (digest-signing services cannot produce these signatures).
 
 ## Portable package signing (not SIP)
 

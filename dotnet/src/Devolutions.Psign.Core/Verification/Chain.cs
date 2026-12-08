@@ -258,8 +258,11 @@ public static class TrustChain
         return root;
     }
 
-    /// <summary>Whether <paramref name="cert"/> is signed with ML-DSA (its <c>signatureAlgorithm</c> is an <c>id-ml-dsa-*</c> OID).</summary>
-    public static bool CertIsMlDsaSigned(CertificateInfo cert) => MlDsaX509.IsMlDsaOid(cert.SignatureAlgorithm.Oid);
+    /// <summary>
+    /// Whether <paramref name="cert"/> is signed with pure or composite ML-DSA (its <c>signatureAlgorithm</c> is an
+    /// <c>id-ml-dsa-*</c> or RFC 10073 <c>id-MLDSA*-*</c> OID), which psign verifies itself instead of the picky port.
+    /// </summary>
+    public static bool CertIsMlDsaSigned(CertificateInfo cert) => CompositeMlDsa.IsPqSignatureOid(cert.SignatureAlgorithm.Oid);
 
     /// <summary>
     /// Verify <paramref name="leaf"/> against its issuer <paramref name="chain"/> (leaf's issuer first, root last) at
@@ -378,8 +381,9 @@ public static class TrustChain
     }
 
     /// <summary>
-    /// Verify <paramref name="cert"/>'s signature with <paramref name="issuer"/>'s public key (ML-DSA through
-    /// <see cref="MlDsaX509"/>, other algorithms through the picky port); Rust <c>chain::verify_cert_signature</c>.
+    /// Verify <paramref name="cert"/>'s signature with <paramref name="issuer"/>'s public key (pure ML-DSA through
+    /// <see cref="MlDsaX509"/>, composite ML-DSA through <see cref="CompositeMlDsa"/>, other algorithms through the picky
+    /// port); Rust <c>chain::verify_cert_signature</c>.
     /// </summary>
     public static void VerifyCertSignature(CertificateInfo cert, CertificateInfo issuer)
     {
@@ -389,11 +393,11 @@ public static class TrustChain
             throw new PsignException($"certificate {subject} signatureAlgorithm does not match tbsCertificate.signature");
         }
 
-        if (MlDsaX509.IsMlDsaOid(cert.SignatureAlgorithm.Oid))
+        if (CompositeMlDsa.IsPqSignatureOid(cert.SignatureAlgorithm.Oid))
         {
             try
             {
-                MlDsaX509.VerifyWithSpki(issuer.SubjectPublicKeyInfo, cert.SignatureAlgorithm, cert.TbsCertificate, cert.Signature);
+                CompositeMlDsa.VerifyPqWithSpki(issuer.SubjectPublicKeyInfo, cert.SignatureAlgorithm, cert.TbsCertificate, cert.Signature);
             }
             catch (PsignException e)
             {

@@ -67,6 +67,8 @@ enum OnlineSignatureAlgorithm {
     RsaPkcs1v15(RsaPkcs1v15Hash),
     /// Pure ML-DSA (RFC 9881), as produced by ML-DSA certification authorities and OCSP responders.
     MlDsa(crate::ml_dsa::MlDsaParameterSet),
+    /// Composite ML-DSA (RFC 10073).
+    CompositeMlDsa(crate::composite_ml_dsa::CompositeMlDsaAlgorithm),
 }
 
 impl OnlineSignatureAlgorithm {
@@ -75,6 +77,9 @@ impl OnlineSignatureAlgorithm {
             return Some(Self::RsaPkcs1v15(hash));
         }
         let alg = x509_cert::spki::AlgorithmIdentifierOwned::from_der(tlv).ok()?;
+        if let Some(composite) = crate::composite_ml_dsa::algorithm_of(&alg).ok().flatten() {
+            return Some(Self::CompositeMlDsa(composite));
+        }
         crate::ml_dsa::algorithm_parameter_set(&alg)
             .ok()
             .flatten()
@@ -646,6 +651,15 @@ fn verify_online_signature(
             return crate::ml_dsa::verify_with_spki(
                 &issuer.tbs_certificate.subject_public_key_info,
                 &set.algorithm_identifier(),
+                signed_tlv,
+                signature,
+            )
+            .map_err(|e| anyhow!("{label} signature verification failed: {e}"));
+        }
+        OnlineSignatureAlgorithm::CompositeMlDsa(composite) => {
+            return crate::composite_ml_dsa::verify_with_spki(
+                &issuer.tbs_certificate.subject_public_key_info,
+                &composite.algorithm_identifier(),
                 signed_tlv,
                 signature,
             )

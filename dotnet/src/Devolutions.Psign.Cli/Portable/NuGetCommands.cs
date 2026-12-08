@@ -108,6 +108,12 @@ internal static class NuGetCommands
                         $"{Core.Crypto.MlDsaX509.Name(mlDsaSet)} keys sign the full DER signed attributes (pure ML-DSA); prehash signing is not supported for ML-DSA certificates");
                 }
 
+                if (Core.Crypto.CompositeMlDsa.SpkiAlgorithm(signerCert.SubjectPublicKeyInfo) is { } composite)
+                {
+                    throw new PsignException(
+                        $"{Core.Crypto.CompositeMlDsa.Name(composite)} keys sign the full DER signed attributes (composite ML-DSA); prehash signing is not supported for composite ML-DSA certificates");
+                }
+
                 var prehash = Pkcs7IdData.RemotePrehash(content, alg.ToHashKind(), Pkcs7SignedAttributeProfile.NuGetAuthorWithoutSigningTime, signerCert);
                 Output.Digest(p.Required("encoding"), prehash, p.Value("output"));
                 return 0;

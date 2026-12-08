@@ -219,7 +219,11 @@ public class MlDsaSigningTests
         Assert.Equal(TestPkiKeyAlgorithm.Rsa, TestPkiKeyAlgorithm.Parse("RSA"));
         Assert.Equal("ml-dsa-65", TestPkiKeyAlgorithm.Parse("ml-dsa-65").Name);
         Assert.Equal(
-            "unsupported key algorithm 'ed25519'; supported values are rsa, ml-dsa-44, ml-dsa-65, ml-dsa-87",
+            "unsupported key algorithm 'ed25519'; supported values are rsa, ml-dsa-44, ml-dsa-65, ml-dsa-87, "
+            + "mldsa44-rsa2048-pss-sha256, mldsa44-rsa2048-pkcs15-sha256, mldsa44-ecdsa-p256-sha256, "
+            + "mldsa65-rsa3072-pss-sha512, mldsa65-rsa3072-pkcs15-sha512, mldsa65-rsa4096-pss-sha512, "
+            + "mldsa65-rsa4096-pkcs15-sha512, mldsa65-ecdsa-p256-sha512, mldsa65-ecdsa-p384-sha512, "
+            + "mldsa87-ecdsa-p384-sha512, mldsa87-rsa3072-pss-sha512, mldsa87-rsa4096-pss-sha512, mldsa87-ecdsa-p521-sha512",
             Assert.Throws<PsignException>(() => TestPkiKeyAlgorithm.Parse(" ed25519 ")).Message);
     }
 
