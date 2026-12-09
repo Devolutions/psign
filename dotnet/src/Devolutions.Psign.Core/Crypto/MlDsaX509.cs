@@ -119,14 +119,21 @@ public static class MlDsaX509
     }
 
     /// <summary>Verify a pure ML-DSA signature (empty context string) over <paramref name="message"/>.</summary>
-    public static void Verify(MlDsaParameterSet set, ReadOnlySpan<byte> publicKey, ReadOnlySpan<byte> message, ReadOnlySpan<byte> signature)
+    public static void Verify(MlDsaParameterSet set, ReadOnlySpan<byte> publicKey, ReadOnlySpan<byte> message, ReadOnlySpan<byte> signature) =>
+        VerifyWithContext(set, publicKey, message, signature, default);
+
+    /// <summary>
+    /// Verify an ML-DSA signature over <paramref name="message"/> with a FIPS 204 context string (composite ML-DSA uses its
+    /// <c>Label</c>; see <see cref="CompositeMlDsa"/>).
+    /// </summary>
+    public static void VerifyWithContext(MlDsaParameterSet set, ReadOnlySpan<byte> publicKey, ReadOnlySpan<byte> message, ReadOnlySpan<byte> signature, ReadOnlySpan<byte> context)
     {
         if (publicKey.Length != MlDsa.PublicKeySize(set))
         {
             throw new PsignException($"{Name(set)}: public key has invalid length {publicKey.Length}");
         }
 
-        if (!MlDsa.Verify(set, publicKey, message, signature))
+        if (!MlDsa.Verify(set, publicKey, message, signature, context))
         {
             throw new PsignException($"{Name(set)} signature verification failed");
         }
@@ -226,12 +233,15 @@ public static class MlDsaX509
         return new MlDsaSignedStructureParts(tbs, signatureAlgorithm, signature);
     }
 
-    /// <summary>Whether a DER certificate is signed with ML-DSA (its <c>signatureAlgorithm</c> is an ML-DSA OID).</summary>
+    /// <summary>
+    /// Whether a DER certificate is signed with pure or composite ML-DSA (its <c>signatureAlgorithm</c> is an ML-DSA or
+    /// composite ML-DSA OID).
+    /// </summary>
     public static bool CertificateDerIsMlDsaSigned(ReadOnlySpan<byte> certDer)
     {
         try
         {
-            return IsMlDsaOid(SplitSignedStructure(certDer).SignatureAlgorithm.Oid);
+            return CompositeMlDsa.IsPqSignatureOid(SplitSignedStructure(certDer).SignatureAlgorithm.Oid);
         }
         catch (PsignException)
         {
@@ -240,13 +250,13 @@ public static class MlDsaX509
     }
 
     /// <summary>
-    /// Verify an ML-DSA-signed X.509 structure (<c>Certificate</c>, <c>CertificateList</c>, ...) given in DER with the
-    /// issuer's DER <c>SubjectPublicKeyInfo</c>.
+    /// Verify a pure or composite ML-DSA-signed X.509 structure (<c>Certificate</c>, <c>CertificateList</c>, ...) given in
+    /// DER with the issuer's DER <c>SubjectPublicKeyInfo</c>.
     /// </summary>
     public static void VerifySignedStructure(ReadOnlySpan<byte> signedDer, ReadOnlySpan<byte> issuerSpkiDer)
     {
         var parts = SplitSignedStructure(signedDer);
-        VerifyWithSpki(issuerSpkiDer, parts.SignatureAlgorithm, parts.Tbs, parts.Signature);
+        CompositeMlDsa.VerifyPqWithSpki(issuerSpkiDer, parts.SignatureAlgorithm, parts.Tbs, parts.Signature);
     }
 
     private static void CheckPublicKeyLength(MlDsaParameterSet set, int length)
@@ -267,7 +277,7 @@ public static class MlDsaX509
         return new AlgorithmIdentifier(oid, parameters);
     }
 
-    private static (AlgorithmIdentifier? Algorithm, byte[]? Key, int UnusedBits) TrySplitSpki(ReadOnlySpan<byte> spkiDer)
+    internal static (AlgorithmIdentifier? Algorithm, byte[]? Key, int UnusedBits) TrySplitSpki(ReadOnlySpan<byte> spkiDer)
     {
         try
         {

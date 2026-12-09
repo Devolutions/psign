@@ -94,8 +94,12 @@ fn expanded_to_bytes<P: MlDsaParams>(key: &ExpandedSigningKey<P>) -> Vec<u8> {
     key.to_expanded().to_vec()
 }
 
-fn sign_typed<P: MlDsaParams>(key: &ExpandedSigningKey<P>, message: &[u8]) -> Result<Vec<u8>> {
-    key.sign_deterministic(message, &[])
+fn sign_typed<P: MlDsaParams>(
+    key: &ExpandedSigningKey<P>,
+    message: &[u8],
+    ctx: &[u8],
+) -> Result<Vec<u8>> {
+    key.sign_deterministic(message, ctx)
         .map(|sig| sig.encode().to_vec())
         .map_err(|e| anyhow!("ML-DSA sign: {e}"))
 }
@@ -133,11 +137,11 @@ impl ExpandedKey {
         }
     }
 
-    fn sign(&self, message: &[u8]) -> Result<Vec<u8>> {
+    fn sign(&self, message: &[u8], ctx: &[u8]) -> Result<Vec<u8>> {
         match self {
-            Self::MlDsa44(k) => sign_typed(k, message),
-            Self::MlDsa65(k) => sign_typed(k, message),
-            Self::MlDsa87(k) => sign_typed(k, message),
+            Self::MlDsa44(k) => sign_typed(k, message, ctx),
+            Self::MlDsa65(k) => sign_typed(k, message, ctx),
+            Self::MlDsa87(k) => sign_typed(k, message, ctx),
         }
     }
 }
@@ -361,7 +365,20 @@ impl MlDsaPrivateKey {
 
     /// Pure ML-DSA signature (deterministic variant, empty context) over `message`.
     pub fn sign(&self, message: &[u8]) -> Result<Vec<u8>> {
-        self.key.sign(message)
+        self.key.sign(message, &[])
+    }
+
+    /// Pure ML-DSA signature (deterministic variant) over `message` with the FIPS 204 context
+    /// string `ctx` (at most 255 bytes). Composite ML-DSA signs with its `Label` as the context.
+    pub fn sign_with_context(&self, message: &[u8], ctx: &[u8]) -> Result<Vec<u8>> {
+        if ctx.len() > 255 {
+            bail!(
+                "{} context must be at most 255 bytes (got {})",
+                self.set.name(),
+                ctx.len()
+            );
+        }
+        self.key.sign(message, ctx)
     }
 
     /// Whether `cert`'s subject public key is this key's public key.
@@ -440,7 +457,7 @@ pub fn pkcs8_ml_dsa_oid(der_bytes: &[u8]) -> Option<ObjectIdentifier> {
         .filter(psign_core::ml_dsa::is_ml_dsa_oid)
 }
 
-fn pem_private_key_der(text: &str) -> Result<Option<Zeroizing<Vec<u8>>>> {
+pub(crate) fn pem_private_key_der(text: &str) -> Result<Option<Zeroizing<Vec<u8>>>> {
     use base64::Engine as _;
     const BEGIN: &str = "-----BEGIN PRIVATE KEY-----";
     const END: &str = "-----END PRIVATE KEY-----";

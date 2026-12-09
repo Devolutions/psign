@@ -81,6 +81,11 @@ public sealed class SignerIdentity : IDisposable
             return new SignerIdentity(certificate, chain.ToList(), new MlDsaMessageSigner(mlDsa), new OwnedMaterialCleaner(key));
         }
 
+        if (key.CompositeMlDsaKey is { } composite)
+        {
+            return new SignerIdentity(certificate, chain.ToList(), new CompositeMlDsaMessageSigner(composite), new OwnedMaterialCleaner(key));
+        }
+
         var rsa = key.CreateRsa();
         key.ClearSecrets();
         return new SignerIdentity(certificate, chain.ToList(), new RsaDigestSigner(rsa), rsa);
@@ -93,7 +98,7 @@ public sealed class SignerIdentity : IDisposable
 
     /// <summary>
     /// Signer identity from a parsed certificate and PKCS#8 key; verifies the key matches the certificate. ML-DSA keys get
-    /// an <see cref="MlDsaMessageSigner"/>.
+    /// an <see cref="MlDsaMessageSigner"/>, composite ML-DSA keys a <see cref="CompositeMlDsaMessageSigner"/>.
     /// </summary>
     public static SignerIdentity FromKey(CertificateInfo certificate, IEnumerable<CertificateInfo> chain, PrivateKeyMaterial key)
     {
@@ -101,6 +106,11 @@ public sealed class SignerIdentity : IDisposable
         if (key.MlDsaKey is { } mlDsa)
         {
             return new SignerIdentity(certificate, chain.ToList(), new MlDsaMessageSigner(mlDsa));
+        }
+
+        if (key.CompositeMlDsaKey is { } composite)
+        {
+            return new SignerIdentity(certificate, chain.ToList(), new CompositeMlDsaMessageSigner(composite));
         }
 
         var rsa = key.CreateRsa();

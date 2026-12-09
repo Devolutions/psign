@@ -9,6 +9,7 @@ pub mod artifact_signing;
 #[cfg(feature = "azure-kv")]
 pub mod azure_kv;
 pub mod cert_store;
+pub mod composite_ml_dsa_key;
 pub mod ml_dsa_key;
 pub mod pe_sign;
 pub mod pkcs12;
@@ -1558,16 +1559,20 @@ struct LocalSigningProvider {
     chain: Vec<x509_cert::Certificate>,
 }
 
-/// Local signing key: RSA (PKCS#1 v1.5) or pure ML-DSA-44/65/87 (FIPS 204; RFC 9882 in CMS).
+/// Local signing key: RSA (PKCS#1 v1.5), pure ML-DSA-44/65/87 (FIPS 204; RFC 9882 in CMS), or
+/// composite ML-DSA (RFC 10073; RFC 10082 in CMS).
 ///
 /// ML-DSA signers sign the DER `SignedAttributes` directly (pure mode, empty context,
 /// deterministic), set `SignerInfo.signatureAlgorithm` to `id-ml-dsa-*` with absent parameters, and
-/// keep the Authenticode SHA-2 `digestAlgorithm`.
+/// keep the Authenticode SHA-2 `digestAlgorithm`. Composite signers also sign the DER
+/// `SignedAttributes` directly, with an `id-MLDSA*-*` `signatureAlgorithm`, and require the composite
+/// pre-hash (SHA-256 or SHA-512) as `digestAlgorithm`.
 #[derive(Clone)]
 #[non_exhaustive]
 pub enum LocalSigningKey {
     Rsa(Box<rsa::RsaPrivateKey>),
     MlDsa(Box<crate::ml_dsa_key::MlDsaPrivateKey>),
+    CompositeMlDsa(Box<crate::composite_ml_dsa_key::CompositeMlDsaPrivateKey>),
 }
 
 impl std::fmt::Debug for LocalSigningKey {
@@ -1575,7 +1580,65 @@ impl std::fmt::Debug for LocalSigningKey {
         match self {
             Self::Rsa(_) => f.write_str("LocalSigningKey::Rsa(<redacted>)"),
             Self::MlDsa(key) => f.debug_tuple("LocalSigningKey::MlDsa").field(key).finish(),
+            Self::CompositeMlDsa(key) => f
+                .debug_tuple("LocalSigningKey::CompositeMlDsa")
+                .field(key)
+                .finish(),
         }
+    }
+}
+
+/// A local key that signs whole messages (pure or composite ML-DSA) rather than RSA digests.
+enum MessageSigner<'a> {
+    MlDsa(&'a crate::ml_dsa_key::MlDsaPrivateKey),
+    CompositeMlDsa(&'a crate::composite_ml_dsa_key::CompositeMlDsaPrivateKey),
+}
+
+impl MessageSigner<'_> {
+    fn sign(&self, message: &[u8]) -> Result<Vec<u8>> {
+        match self {
+            Self::MlDsa(key) => key.sign(message),
+            Self::CompositeMlDsa(key) => key.sign(message),
+        }
+    }
+
+    fn algorithm_identifier(&self) -> x509_cert::spki::AlgorithmIdentifierOwned {
+        match self {
+            Self::MlDsa(key) => key.parameter_set().algorithm_identifier(),
+            Self::CompositeMlDsa(key) => key.algorithm().algorithm_identifier(),
+        }
+    }
+
+    /// Composite signers require `digest_algorithm` to be the composite pre-hash (RFC 10082).
+    fn ensure_digest(&self, digest_algorithm: AuthenticodeSigningDigest) -> Result<()> {
+        let Self::CompositeMlDsa(key) = self else {
+            return Ok(());
+        };
+        let alg = key.algorithm();
+        let required = match alg.prehash() {
+            psign_core::composite_ml_dsa::CompositePreHash::Sha256 => {
+                AuthenticodeSigningDigest::Sha256
+            }
+            psign_core::composite_ml_dsa::CompositePreHash::Sha512 => {
+                AuthenticodeSigningDigest::Sha512
+            }
+            psign_core::composite_ml_dsa::CompositePreHash::Shake256 => {
+                bail!("{} (SHAKE256 pre-hash) is not supported", alg.name())
+            }
+        };
+        if digest_algorithm != required {
+            let name = if required == AuthenticodeSigningDigest::Sha256 {
+                "sha256"
+            } else {
+                "sha512"
+            };
+            bail!(
+                "{} signatures require the {} file digest (RFC 10082 ties the CMS digestAlgorithm to the composite pre-hash); sign with --digest {name} (signtool /fd {name})",
+                alg.name(),
+                alg.prehash().name(),
+            );
+        }
+        Ok(())
     }
 }
 
@@ -1595,18 +1658,63 @@ impl LocalSigningKey {
             key.ensure_matches_certificate(signer_cert)?;
             return Ok(Self::MlDsa(Box::new(key)));
         }
+        if let Some(key) =
+            crate::composite_ml_dsa_key::CompositeMlDsaPrivateKey::from_pem_or_der(key_bytes)
+                .context("parse composite ML-DSA private key")?
+        {
+            key.ensure_matches_certificate(signer_cert)?;
+            return Ok(Self::CompositeMlDsa(Box::new(key)));
+        }
         if psign_core::ml_dsa::certificate_parameter_set(signer_cert).is_some() {
             bail!("signer certificate has an ML-DSA public key but the private key is not ML-DSA");
+        }
+        if let Some(alg) = psign_core::composite_ml_dsa::certificate_algorithm(signer_cert) {
+            bail!(
+                "signer certificate has a composite {} public key but the private key is not composite ML-DSA",
+                alg.name()
+            );
         }
         rdp::parse_rsa_private_key(key_bytes)
             .context("parse RSA private key")
             .map(|key| Self::Rsa(Box::new(key)))
     }
 
-    /// Whether this is an ML-DSA key.
+    /// Whether this is a pure or composite ML-DSA key (signs whole messages, not RSA digests).
     #[must_use]
     pub fn is_ml_dsa(&self) -> bool {
-        matches!(self, Self::MlDsa(_))
+        matches!(self, Self::MlDsa(_) | Self::CompositeMlDsa(_))
+    }
+
+    /// Whether this is a composite ML-DSA key.
+    #[must_use]
+    pub fn is_composite_ml_dsa(&self) -> bool {
+        matches!(self, Self::CompositeMlDsa(_))
+    }
+
+    /// The file / CMS digest this key requires, if it constrains it: composite ML-DSA keys need
+    /// their pre-hash (RFC 10082); other keys accept SHA-256, SHA-384 and SHA-512.
+    #[must_use]
+    pub fn required_digest(&self) -> Option<AuthenticodeSigningDigest> {
+        match self {
+            Self::CompositeMlDsa(key) => match key.algorithm().prehash() {
+                psign_core::composite_ml_dsa::CompositePreHash::Sha256 => {
+                    Some(AuthenticodeSigningDigest::Sha256)
+                }
+                psign_core::composite_ml_dsa::CompositePreHash::Sha512 => {
+                    Some(AuthenticodeSigningDigest::Sha512)
+                }
+                psign_core::composite_ml_dsa::CompositePreHash::Shake256 => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn message_signer(&self) -> Option<MessageSigner<'_>> {
+        match self {
+            Self::Rsa(_) => None,
+            Self::MlDsa(key) => Some(MessageSigner::MlDsa(key)),
+            Self::CompositeMlDsa(key) => Some(MessageSigner::CompositeMlDsa(key)),
+        }
     }
 
     /// RSA key, or an error naming `format` when this key is ML-DSA (for RSA-only formats such as
@@ -1621,6 +1729,10 @@ impl LocalSigningKey {
             Self::MlDsa(key) => bail!(
                 "{format} signing requires an RSA key; {} keys are supported for Authenticode, catalog, NuGet, MSIX, and CMS signatures",
                 key.parameter_set()
+            ),
+            Self::CompositeMlDsa(key) => bail!(
+                "{format} signing requires an RSA key; composite {} keys are supported for Authenticode, catalog, NuGet, MSIX, and CMS signatures",
+                key.algorithm()
             ),
         }
     }
@@ -1645,24 +1757,26 @@ impl LocalSigningKey {
                 chain_certs,
                 (**key).clone(),
             ),
-            Self::MlDsa(key) => {
+            Self::MlDsa(_) | Self::CompositeMlDsa(_) => {
+                let signer = self.message_signer().expect("message signer");
+                signer.ensure_digest(digest_algorithm)?;
                 let attrs_der = pkcs7::authenticode_signed_attrs_der(&indirect, digest_algorithm)?;
-                let signature = key.sign(&attrs_der)?;
+                let signature = signer.sign(&attrs_der)?;
                 pkcs7::create_authenticode_pkcs7_der_with_signature(
                     indirect,
                     digest_algorithm,
                     signer_cert,
                     chain_certs,
                     &signature,
-                    key.parameter_set().algorithm_identifier(),
+                    signer.algorithm_identifier(),
                 )
             }
         }
     }
 
     /// Sign DER CMS `SignedAttributes` (the `SET OF Attribute` encoding) and return the
-    /// `SignerInfo.signature` value: RSA PKCS#1 v1.5 over the `digest_algorithm` hash, or pure
-    /// ML-DSA over the attribute bytes.
+    /// `SignerInfo.signature` value: RSA PKCS#1 v1.5 over the `digest_algorithm` hash, or pure or
+    /// composite ML-DSA over the attribute bytes.
     ///
     /// # Errors
     ///
@@ -1678,7 +1792,11 @@ impl LocalSigningKey {
                 signed_attrs_der,
                 key,
             ),
-            Self::MlDsa(key) => key.sign(signed_attrs_der),
+            Self::MlDsa(_) | Self::CompositeMlDsa(_) => {
+                let signer = self.message_signer().expect("message signer");
+                signer.ensure_digest(digest_algorithm)?;
+                signer.sign(signed_attrs_der)
+            }
         }
     }
 
@@ -1697,10 +1815,12 @@ impl LocalSigningKey {
             Self::Rsa(_) => {
                 pkcs7::create_pkcs7_signed_data_der_with_signed_attrs_and_rsa_signature(input)
             }
-            Self::MlDsa(key) => {
+            Self::MlDsa(_) | Self::CompositeMlDsa(_) => {
+                let signer = self.message_signer().expect("message signer");
+                signer.ensure_digest(input.digest_algorithm)?;
                 pkcs7::create_pkcs7_signed_data_der_with_signed_attrs_and_signature(
                     input,
-                    key.parameter_set().algorithm_identifier(),
+                    signer.algorithm_identifier(),
                 )
             }
         }
@@ -1723,7 +1843,9 @@ impl LocalSigningKey {
     ) -> Result<Vec<u8>> {
         let key = match self {
             Self::Rsa(key) => key,
-            Self::MlDsa(key) => {
+            Self::MlDsa(_) | Self::CompositeMlDsa(_) => {
+                let signer = self.message_signer().expect("message signer");
+                signer.ensure_digest(digest_algorithm)?;
                 let signed_attrs = pkcs7::pkcs7_signed_attrs(
                     econtent_type,
                     econtent_der,
@@ -1731,7 +1853,7 @@ impl LocalSigningKey {
                     pkcs7::Pkcs7SignedAttributeProfile::Basic,
                     None,
                 )?;
-                let signature = key.sign(&pkcs7::pkcs7_signed_attrs_der(&signed_attrs)?)?;
+                let signature = signer.sign(&pkcs7::pkcs7_signed_attrs_der(&signed_attrs)?)?;
                 return pkcs7::create_pkcs7_signed_data_der_with_signed_attrs_and_signature(
                     pkcs7::Pkcs7SignedDataDerInput {
                         econtent_type,
@@ -1743,7 +1865,7 @@ impl LocalSigningKey {
                         content_mode,
                         signed_attrs,
                     },
-                    key.parameter_set().algorithm_identifier(),
+                    signer.algorithm_identifier(),
                 );
             }
         };
@@ -1773,10 +1895,11 @@ fn parse_local_private_key(
     LocalSigningKey::from_pem_or_der(key_bytes, signer_cert)
 }
 
-/// XML digital signatures (VSIX, ClickOnce, App Installer) have no ML-DSA `SignatureMethod`.
+/// XML digital signatures (VSIX, ClickOnce, App Installer) have no pure or composite ML-DSA
+/// `SignatureMethod`.
 fn ml_dsa_xml_signature_unsupported() -> anyhow::Error {
     anyhow::anyhow!(
-        "ML-DSA keys cannot produce XML digital signatures (VSIX, ClickOnce, App Installer): XMLDSig defines no ML-DSA SignatureMethod; use an RSA certificate for these formats"
+        "ML-DSA and composite ML-DSA keys cannot produce XML digital signatures (VSIX, ClickOnce, App Installer): XMLDSig defines no ML-DSA SignatureMethod; use an RSA certificate for these formats"
     )
 }
 
@@ -1887,10 +2010,14 @@ impl SigningProvider {
                         )?,
                         None,
                     ),
-                    LocalSigningKey::MlDsa(key) => (
-                        key.sign(&attrs_der)?,
-                        Some(key.parameter_set().algorithm_identifier()),
-                    ),
+                    LocalSigningKey::MlDsa(_) | LocalSigningKey::CompositeMlDsa(_) => {
+                        let signer = local.private_key.message_signer().expect("message signer");
+                        signer.ensure_digest(digest_algorithm)?;
+                        (
+                            signer.sign(&attrs_der)?,
+                            Some(signer.algorithm_identifier()),
+                        )
+                    }
                 };
                 let input = pkcs7::Pkcs7SignedDataDerInput {
                     econtent_type: id_data,

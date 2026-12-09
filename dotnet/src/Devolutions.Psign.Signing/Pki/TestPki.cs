@@ -30,33 +30,54 @@ public sealed record TlsServerCertSpec(
 /// <summary>
 /// Public-key algorithm of a generated test certificate key (Rust <c>TestPkiKeyAlgorithm</c>). RSA (the default) uses the
 /// spec's <c>KeyBits</c>; ML-DSA keys are pure FIPS 204 keys whose size is fixed by the parameter set (ML-DSA-44, -65,
-/// -87). Certificates issued by an ML-DSA CA are signed with <c>id-ml-dsa-*</c> (RFC 9881, absent parameters); those
-/// issued by an RSA CA keep <c>sha256WithRSAEncryption</c>.
+/// -87); composite ML-DSA keys (RFC 10073) pair an ML-DSA key with an RSA or ECDSA key fixed by the algorithm.
+/// Certificates issued by an ML-DSA or composite CA are signed with <c>id-ml-dsa-*</c> / <c>id-MLDSA*-*</c> (absent
+/// parameters); those issued by an RSA CA keep <c>sha256WithRSAEncryption</c>.
 /// </summary>
 public readonly record struct TestPkiKeyAlgorithm
 {
-    private TestPkiKeyAlgorithm(MlDsaParameterSet? mlDsa) => MlDsa = mlDsa;
+    private TestPkiKeyAlgorithm(MlDsaParameterSet? mlDsa, CompositeMlDsaAlgorithm? composite)
+    {
+        MlDsa = mlDsa;
+        Composite = composite;
+    }
 
-    /// <summary>The ML-DSA parameter set, or <c>null</c> for RSA.</summary>
+    /// <summary>The pure ML-DSA parameter set, or <c>null</c> for RSA and composite ML-DSA.</summary>
     public MlDsaParameterSet? MlDsa { get; }
+
+    /// <summary>The composite ML-DSA algorithm, or <c>null</c> for RSA and pure ML-DSA.</summary>
+    public CompositeMlDsaAlgorithm? Composite { get; }
 
     /// <summary>RSA with the spec's key size (2048, 3072, or 4096).</summary>
     public static TestPkiKeyAlgorithm Rsa => default;
 
-    /// <summary>Every supported algorithm, in CLI listing order.</summary>
+    /// <summary>
+    /// Every supported algorithm, in CLI listing order: RSA, pure ML-DSA, then the supported composite ML-DSA algorithms
+    /// (Rust <c>TestPkiKeyAlgorithm::all</c>).
+    /// </summary>
     public static IReadOnlyList<TestPkiKeyAlgorithm> All { get; } =
-        [Rsa, FromMlDsa(MlDsaParameterSet.MlDsa44), FromMlDsa(MlDsaParameterSet.MlDsa65), FromMlDsa(MlDsaParameterSet.MlDsa87)];
+        [
+            Rsa,
+            FromMlDsa(MlDsaParameterSet.MlDsa44),
+            FromMlDsa(MlDsaParameterSet.MlDsa65),
+            FromMlDsa(MlDsaParameterSet.MlDsa87),
+            .. CompositeMlDsa.Supported.Select(FromComposite),
+        ];
 
     /// <summary>Whether this is RSA.</summary>
-    public bool IsRsa => MlDsa is null;
+    public bool IsRsa => MlDsa is null && Composite is null;
 
-    /// <summary>Canonical lower-case name (<c>rsa</c>, <c>ml-dsa-44</c>, <c>ml-dsa-65</c>, <c>ml-dsa-87</c>).</summary>
-    public string Name => MlDsa switch
+    /// <summary>
+    /// Canonical lower-case name (<c>rsa</c>, <c>ml-dsa-44</c>, <c>ml-dsa-65</c>, <c>ml-dsa-87</c>, or a composite name such
+    /// as <c>mldsa65-ecdsa-p256-sha512</c>).
+    /// </summary>
+    public string Name => (MlDsa, Composite) switch
     {
-        null => "rsa",
-        MlDsaParameterSet.MlDsa44 => "ml-dsa-44",
-        MlDsaParameterSet.MlDsa65 => "ml-dsa-65",
-        MlDsaParameterSet.MlDsa87 => "ml-dsa-87",
+        (_, { } composite) => CompositeMlDsa.CliName(composite),
+        (null, null) => "rsa",
+        (MlDsaParameterSet.MlDsa44, _) => "ml-dsa-44",
+        (MlDsaParameterSet.MlDsa65, _) => "ml-dsa-65",
+        (MlDsaParameterSet.MlDsa87, _) => "ml-dsa-87",
         _ => throw new ArgumentOutOfRangeException(nameof(MlDsa)),
     };
 
@@ -64,34 +85,48 @@ public readonly record struct TestPkiKeyAlgorithm
     public static TestPkiKeyAlgorithm FromMlDsa(MlDsaParameterSet set)
     {
         _ = MlDsaX509.Name(set);
-        return new(set);
+        return new(set, null);
     }
 
-    /// <summary>Parse <c>rsa</c> or an ML-DSA name (see <see cref="MlDsaX509.FromName"/>); Rust <c>FromStr</c>.</summary>
+    /// <summary>Composite ML-DSA <paramref name="algorithm"/> (must be supported by psign).</summary>
+    public static TestPkiKeyAlgorithm FromComposite(CompositeMlDsaAlgorithm algorithm)
+    {
+        CompositeMlDsa.EnsureSupported(algorithm);
+        return new(null, algorithm);
+    }
+
+    /// <summary>
+    /// Parse <c>rsa</c>, an ML-DSA name (see <see cref="MlDsaX509.FromName"/>) or a supported composite name (see
+    /// <see cref="CompositeMlDsa.FromName"/>); Rust <c>FromStr</c>.
+    /// </summary>
     public static TestPkiKeyAlgorithm Parse(string value)
     {
-        if (value is null)
-        {
-            throw new PsignException("unsupported key algorithm ''; supported values are rsa, ml-dsa-44, ml-dsa-65, ml-dsa-87");
-        }
-
-        var trimmed = value.Trim();
+        var trimmed = value?.Trim() ?? string.Empty;
         if (trimmed.Equals("rsa", StringComparison.OrdinalIgnoreCase))
         {
             return Rsa;
         }
 
-        return MlDsaX509.FromName(trimmed) is { } set
-            ? FromMlDsa(set)
-            : throw new PsignException($"unsupported key algorithm '{trimmed}'; supported values are rsa, ml-dsa-44, ml-dsa-65, ml-dsa-87");
+        if (MlDsaX509.FromName(trimmed) is { } set)
+        {
+            return FromMlDsa(set);
+        }
+
+        if (CompositeMlDsa.FromName(trimmed) is { } composite)
+        {
+            return FromComposite(composite);
+        }
+
+        throw new PsignException($"unsupported key algorithm '{trimmed}'; supported values are {string.Join(", ", All.Select(a => a.Name))}");
     }
 
-    /// <summary>Algorithm of PKCS#8 key material (RSA or ML-DSA).</summary>
+    /// <summary>Algorithm of PKCS#8 key material (RSA, ML-DSA or composite ML-DSA).</summary>
     public static TestPkiKeyAlgorithm Of(PrivateKeyMaterial key) => key.Algorithm switch
     {
         PrivateKeyAlgorithm.MlDsa => FromMlDsa(key.MlDsaKey!.ParameterSet),
+        PrivateKeyAlgorithm.CompositeMlDsa => FromComposite(key.CompositeMlDsaKey!.Algorithm),
         PrivateKeyAlgorithm.Rsa => Rsa,
-        _ => throw new PsignException($"unsupported test PKI private key algorithm {key.AlgorithmOid} (expected RSA or ML-DSA)"),
+        _ => throw new PsignException($"unsupported test PKI private key algorithm {key.AlgorithmOid} (expected RSA, ML-DSA or composite ML-DSA)"),
     };
 
     public override string ToString() => Name;
@@ -293,10 +328,27 @@ public static class TestPki
             throw new PsignException("parse CA ML-DSA private key", e);
         }
 
+        CompositeMlDsaPrivateKey? composite = null;
+        if (mlDsa is null)
+        {
+            try
+            {
+                composite = CompositeMlDsaPrivateKey.FromPemOrDer(keyBytes);
+            }
+            catch (PsignException e)
+            {
+                throw new PsignException("parse CA composite ML-DSA private key", e);
+            }
+        }
+
         PrivateKeyMaterial key;
         if (mlDsa is not null)
         {
             key = PrivateKeyMaterial.FromMlDsa(mlDsa);
+        }
+        else if (composite is not null)
+        {
+            key = PrivateKeyMaterial.FromCompositeMlDsa(composite);
         }
         else
         {
@@ -368,11 +420,11 @@ public static class TestPki
         }
     }
 
-    /// <summary>CA material from an already-parsed RSA or ML-DSA key (used by <see cref="GeneratedCertMaterial.AsIssuer"/>).</summary>
+    /// <summary>CA material from an already-parsed RSA, ML-DSA or composite ML-DSA key (used by <see cref="GeneratedCertMaterial.AsIssuer"/>).</summary>
     internal static CaIssuerMaterial BuildCaIssuerMaterial(byte[] certDer, PrivateKeyMaterial key, List<byte[]> extraChain)
     {
         var cert = ParseCaCertificate(certDer);
-        if (key.Algorithm is not (PrivateKeyAlgorithm.Rsa or PrivateKeyAlgorithm.MlDsa))
+        if (key.Algorithm is not (PrivateKeyAlgorithm.Rsa or PrivateKeyAlgorithm.MlDsa or PrivateKeyAlgorithm.CompositeMlDsa))
         {
             throw new PsignException("parse CA RSA private key", new PsignException($"private key algorithm {key.AlgorithmOid} is not RSA"));
         }
@@ -636,6 +688,12 @@ public static class TestPki
             return (PrivateKeyMaterial.FromMlDsa(mlDsa), mlDsa.SubjectPublicKeyInfoDer());
         }
 
+        if (algorithm.Composite is { } composite)
+        {
+            var key = CompositeMlDsaPrivateKey.Generate(composite);
+            return (PrivateKeyMaterial.FromCompositeMlDsa(key), key.SubjectPublicKeyInfoDer());
+        }
+
         ValidateKeyBits(keyBits);
         using var rsa = RSA.Create(keyBits);
         return (PrivateKeyMaterial.FromRsa(rsa), rsa.ExportSubjectPublicKeyInfo());
@@ -763,10 +821,14 @@ public static class TestPki
             throw new PsignException("certificate not_after must be strictly after not_before");
         }
 
-        // Certificate signatureAlgorithm follows the issuer key: sha256WithRSAEncryption (NULL) or id-ml-dsa-* (absent).
+        // Certificate signatureAlgorithm follows the issuer key: sha256WithRSAEncryption (NULL), id-ml-dsa-* or
+        // id-MLDSA*-* (absent).
         var mlDsa = issuerKey.MlDsaKey;
+        var composite = issuerKey.CompositeMlDsaKey;
         var sigAlg = mlDsa is not null
             ? mlDsa.SignatureAlgorithm.Encode()
+            : composite is not null
+            ? composite.SignatureAlgorithm.Encode()
             : Der.EncodeSequence(Der.EncodeOid(OidSha256WithRsa), Der.Null);
         var tbs = Der.EncodeSequence(
             Der.EncodeTlv(0xA0, [0x02, 0x01, 0x02]),
@@ -781,6 +843,10 @@ public static class TestPki
         if (mlDsa is not null)
         {
             signature = mlDsa.Sign(tbs);
+        }
+        else if (composite is not null)
+        {
+            signature = composite.Sign(tbs);
         }
         else
         {

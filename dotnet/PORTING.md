@@ -52,6 +52,13 @@ files 1:1 (for example `msi_digest.rs` → `Core/Msi/MsiDigest.cs`).
   RFC 9882 ML-DSA over the DER `signedAttrs`; RSA SHA-256 signers keep the `...RsaSha256` rules and texts, RSA SHA-384/512
   signers take the ML-DSA route with an RSA PKCS#1 v1.5 SHA-384/512 check, like Rust `rsa_signer_uses_sha384_or_sha512`), and chain checks through `Verification/TrustChain`
   (`VerifyCertChainAt`, `VerifySelfIssuedAnchorAt`, `VerifyCertSignature`, `CertIsMlDsaSigned`). Do not add per-format RSA-only signature checks.
+- Composite ML-DSA (RFC 10073 / RFC 10082, Rust `psign_core::composite_ml_dsa`):
+  - `Crypto/CompositeMlDsa` holds the algorithm table, OIDs, labels, pre-hash, `MessageRepresentative` and
+    `VerifyWithSpki`. `CompositePublicKey` parses keys strictly and verifies both the ML-DSA and the RSA/ECDSA component.
+  - Signature dispatch goes through `CompositeMlDsa.IsPqSignatureOid`, `IsPqSpki` and `VerifyPqWithSpki`, which cover
+    pure and composite ML-DSA.
+  - `CmsSignerKeyKind.CompositeMlDsa` counts as ML-DSA (`IsMlDsa()`). `VerifyMlDsaSignature` requires the composite
+    pre-hash as the CMS `digestAlgorithm`.
 - `Pe/PeFile` (offsets, sections, cert table, Authenticode digest ranges), `Pe/PeAuthenticode` (digest, consistency, nth PKCS#7), `Pe/PeEmbed` (checksum, `WIN_CERTIFICATE`, prepare/append/replace/remove).
 - ZIP (Rust `zip` 0.6.6 + `miniz_oxide` 0.8.9 emulation, all under `Core/Zip`): `ZipCrateArchive` / `ZipCrateEntry` /
   `ZipFormatException` (reader: `ByName` / `RequireByName` for metadata, `ByIndex` / `OpenByName` / `TryOpenByName` for
@@ -83,10 +90,14 @@ files 1:1 (for example `msi_digest.rs` → `Core/Msi/MsiDigest.cs`).
   `Signing/CertStore/PortableCertStore.CanonicalPkcs8KeyForCertificate` canonicalizes a stored key (RSA or ML-DSA).
 - Signing: `Signing/Cms/Pkcs7Builder` (Authenticode + generic CMS producers, signed attribute profiles, timestamp-token attachment), `IDigestSigner`, `RsaDigestSigner`, `PrecomputedDigestSigner`, `Signing/Cms/Rfc3161TimestampAttribute` (which unsigned attribute carries an RFC 3161 token).
   Signers that sign the DER signed attributes themselves implement `IMessageSigner` (`MlDsaMessageSigner`,
-  `PrecomputedMessageSigner`); `Pkcs7Builder` then writes their `SignatureAlgorithm` (`id-ml-dsa-*`, absent parameters)
+  `CompositeMlDsaMessageSigner`, `PrecomputedMessageSigner`); `Pkcs7Builder` then writes their `SignatureAlgorithm`
+  (`id-ml-dsa-*` or the composite OID, absent parameters)
   and keeps the SHA-2 `digestAlgorithm` (`AuthenticodeSignedAttributesDer` + `CreateAuthenticodeWithSignature` for split
-  flows). Test PKI key choice is `Signing/Pki/TestPkiKeyAlgorithm` (`Rsa`, `FromMlDsa`, `Parse`); ML-DSA CAs load through
-  `TestPki.LoadTestCaIssuerFromPfx` / `LoadTestCaIssuerFromCertAndKey`, and ML-DSA PKCS#12 key bags use a 16-byte PBES2
+  flows). Composite signers also check that the file digest equals the composite pre-hash (`EnsureDigest`). Composite keys
+  are `Signing/Keys/CompositeMlDsaPrivateKey`: the ML-DSA seed plus the RSA or EC key, in the RFC 10073 raw and PKCS#8
+  forms. Test PKI key choice is
+  `Signing/Pki/TestPkiKeyAlgorithm` (`Rsa`, `FromMlDsa`, `FromComposite`, `Parse`); ML-DSA and composite CAs load through
+  `TestPki.LoadTestCaIssuerFromPfx` / `LoadTestCaIssuerFromCertAndKey`, and ML-DSA and composite PKCS#12 key bags use a 16-byte PBES2
   salt like Rust.
 - Tests: `RustTool` (`Run` / `RunOk` / `RunBytes`, UTF-8 decoding, optional env overrides such as `RustTool.NoAutoTrust`),
   `Cli/CliHarness` (in-process managed CLI vs Rust CLI), `LocalHttpServer` (loopback mock for TSA / Key Vault / Artifact
@@ -102,6 +113,9 @@ files 1:1 (for example `msi_digest.rs` → `Core/Msi/MsiDigest.cs`).
   `cargo build -p psign --bin psign-tool` at the repo root.
   `Tests/Cli/FormatSigningRustDifferentialTests.cs` signs and re-signs every portable format with RSA and ML-DSA PFX files
   through both CLIs and compares the bytes.
+  Composite ML-DSA + RSASSA-PKCS1-v1_5 signatures are byte-identical too. Composite ECDSA (randomized in .NET,
+  RFC 6979 in Rust) and RSASSA-PSS (random salt) signatures are not, so
+  `Tests/Cli/CompositeMlDsaRustDifferentialTests.cs` cross-verifies them in both directions instead.
 - Port the Rust unit tests that exercise fixtures under `tests/fixtures`. Use `Fixtures.Bytes("relative/path")`.
 - Prefer BCL crypto (`RSA`, `ECDsa`, `IncrementalHash`, `X509Certificate2`, `CertificateRequest`). Never rely on the OS
   certificate store or `X509Chain` with the system trust: portable trust uses explicit anchors only.

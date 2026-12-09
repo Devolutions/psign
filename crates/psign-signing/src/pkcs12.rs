@@ -46,19 +46,26 @@ enum PfxKey {
     Picky(Box<PrivateKey>),
     /// ML-DSA keys are not modeled by picky; they are recovered from the raw key bags.
     MlDsa(Box<crate::ml_dsa_key::MlDsaPrivateKey>),
+    /// Composite ML-DSA keys (RFC 10073), also recovered from the raw key bags.
+    CompositeMlDsa(Box<crate::composite_ml_dsa_key::CompositeMlDsaPrivateKey>),
 }
 
 impl PfxKey {
     fn matches_cert(&self, cert_der: &[u8]) -> bool {
+        use der::Decode as _;
         match self {
             Self::Picky(key) => key_matches_cert(cert_der, key).is_ok(),
-            Self::MlDsa(key) => {
-                use der::Decode as _;
-                x509_cert::Certificate::from_der(cert_der)
-                    .map(|cert| key.matches_certificate(&cert))
-                    .unwrap_or(false)
-            }
+            Self::MlDsa(key) => x509_cert::Certificate::from_der(cert_der)
+                .map(|cert| key.matches_certificate(&cert))
+                .unwrap_or(false),
+            Self::CompositeMlDsa(key) => x509_cert::Certificate::from_der(cert_der)
+                .map(|cert| key.matches_certificate(&cert))
+                .unwrap_or(false),
         }
+    }
+
+    fn is_raw_bag_key(&self) -> bool {
+        matches!(self, Self::MlDsa(_) | Self::CompositeMlDsa(_))
     }
 }
 
@@ -76,9 +83,9 @@ pub fn parse_pfx_identity(bytes: &[u8], password: &str) -> Result<ParsedPfxIdent
         match Pfx::from_der(bytes, &crypto_context, &parsing_params) {
             Ok(pfx) => (pfx, false, None),
             Err(strict_error) => {
-                // picky rejects key bags it cannot model (ML-DSA). Re-parse keeping such bags raw and
-                // recover ML-DSA keys from them in a single pass; report the original error if none
-                // are present, or propagate any ML-DSA decryption/parse error directly.
+                // picky rejects key bags it cannot model (pure and composite ML-DSA). Re-parse keeping
+                // such bags raw and recover the keys from them in a single pass; report the original
+                // error if none are present, or propagate any decryption/parse error directly.
                 let lenient = Pkcs12ParsingParams {
                     skip_soft_parsing_errors: true,
                     ..Pkcs12ParsingParams::default()
@@ -94,7 +101,7 @@ pub fn parse_pfx_identity(bytes: &[u8], password: &str) -> Result<ParsedPfxIdent
     for safe_contents in pfx.safe_contents() {
         collect_pfx_bags(safe_contents.kind(), password, &mut certs, &mut keys)?;
     }
-    if used_lenient_fallback && !keys.iter().any(|k| matches!(k.key, PfxKey::MlDsa(_))) {
+    if used_lenient_fallback && !keys.iter().any(|k| k.key.is_raw_bag_key()) {
         return Err(strict_error
             .expect("strict error present on lenient fallback")
             .into());
@@ -152,11 +159,12 @@ fn find_matching_pfx_pair(certs: &[PfxCertEntry], keys: &[PfxKeyEntry]) -> Optio
 
 const MAX_SAFE_BAG_DEPTH: usize = 16;
 
-/// Recover an ML-DSA key from a raw ASN.1 `SafeBag` (`keyBag` or `pkcs8ShroudedKeyBag`).
+/// Recover a pure or composite ML-DSA key from a raw ASN.1 `SafeBag` (`keyBag` or
+/// `pkcs8ShroudedKeyBag`).
 fn ml_dsa_key_from_raw_asn1_bag(
     bag: &picky_asn1_x509::pkcs12::SafeBag,
     password: &str,
-) -> Result<Option<crate::ml_dsa_key::MlDsaPrivateKey>> {
+) -> Result<Option<PfxKey>> {
     use picky_asn1_x509::pkcs12::SafeBagKind as SafeBagKindAsn1;
     let pkcs8 = match &bag.kind {
         SafeBagKindAsn1::Key(raw) => zeroize::Zeroizing::new(raw.0.clone()),
@@ -168,10 +176,15 @@ fn ml_dsa_key_from_raw_asn1_bag(
         }
         _ => return Ok(None),
     };
-    if !crate::ml_dsa_key::MlDsaPrivateKey::is_ml_dsa_pkcs8_der(&pkcs8) {
-        return Ok(None);
+    if crate::ml_dsa_key::MlDsaPrivateKey::is_ml_dsa_pkcs8_der(&pkcs8) {
+        return crate::ml_dsa_key::MlDsaPrivateKey::from_pkcs8_der(&pkcs8)
+            .map(|key| Some(PfxKey::MlDsa(Box::new(key))));
     }
-    crate::ml_dsa_key::MlDsaPrivateKey::from_pkcs8_der(&pkcs8).map(Some)
+    if crate::composite_ml_dsa_key::CompositeMlDsaPrivateKey::is_composite_pkcs8_der(&pkcs8) {
+        return crate::composite_ml_dsa_key::CompositeMlDsaPrivateKey::from_pkcs8_der(&pkcs8)
+            .map(|key| Some(PfxKey::CompositeMlDsa(Box::new(key))));
+    }
+    Ok(None)
 }
 
 fn collect_raw_asn1_safe_bag(
@@ -207,10 +220,14 @@ fn collect_raw_asn1_safe_bag(
         }
         SafeBagKindAsn1::Key(_) | SafeBagKindAsn1::EncryptedKey(_) => {
             if let Some(key) = ml_dsa_key_from_raw_asn1_bag(bag, password)? {
-                let pem = key.to_pkcs8_pem()?.to_string();
+                let pem = match &key {
+                    PfxKey::MlDsa(key) => key.to_pkcs8_pem()?.to_string(),
+                    PfxKey::CompositeMlDsa(key) => key.to_pkcs8_pem()?.to_string(),
+                    PfxKey::Picky(_) => unreachable!("raw bags hold ML-DSA keys"),
+                };
                 keys.push(PfxKeyEntry {
                     pem,
-                    key: PfxKey::MlDsa(Box::new(key)),
+                    key,
                     local_key_id,
                 });
             }

@@ -18,28 +18,39 @@ public enum PrivateKeyAlgorithm
 
     /// <summary>Pure ML-DSA-44/65/87 (FIPS 204, RFC 9881 <c>id-ml-dsa-*</c>).</summary>
     MlDsa,
+
+    /// <summary>Composite ML-DSA (RFC 10073 <c>id-MLDSA*-*</c>).</summary>
+    CompositeMlDsa,
 }
 
 /// <summary>
 /// An unencrypted PKCS#8 private key in the canonical form psign writes (Rust <c>picky::key::PrivateKey</c>
 /// <c>to_pem_str</c>): attributes are dropped and RSA keys use <c>rsaEncryption</c> with <c>NULL</c> parameters. ML-DSA keys
 /// are re-encoded like Rust <c>MlDsaPrivateKey::to_pkcs8_der</c> (RFC 9881 <c>seed</c> form when the seed is known,
-/// otherwise <c>expandedKey</c>; no public key).
+/// otherwise <c>expandedKey</c>; no public key). Composite ML-DSA keys are re-encoded like Rust
+/// <c>CompositeMlDsaPrivateKey::to_pkcs8_der</c> (<c>mldsaSeed || tradSK</c>; no public key).
 /// </summary>
 public sealed class PrivateKeyMaterial
 {
     private readonly byte[] _privateKeyOctets;
 
-    private PrivateKeyMaterial(byte[] pkcs8Der, string algorithmOid, byte[] privateKeyOctets, MlDsaPrivateKey? mlDsa = null)
+    private PrivateKeyMaterial(byte[] pkcs8Der, string algorithmOid, byte[] privateKeyOctets, MlDsaPrivateKey? mlDsa = null, CompositeMlDsaPrivateKey? composite = null)
     {
         Pkcs8Der = pkcs8Der;
         AlgorithmOid = algorithmOid;
         _privateKeyOctets = privateKeyOctets;
         MlDsaKey = mlDsa;
+        CompositeMlDsaKey = composite;
     }
 
     /// <summary>The parsed ML-DSA key when <see cref="Algorithm"/> is <see cref="PrivateKeyAlgorithm.MlDsa"/>.</summary>
     public MlDsaPrivateKey? MlDsaKey { get; }
+
+    /// <summary>The parsed composite ML-DSA key when <see cref="Algorithm"/> is <see cref="PrivateKeyAlgorithm.CompositeMlDsa"/>.</summary>
+    public CompositeMlDsaPrivateKey? CompositeMlDsaKey { get; }
+
+    /// <summary>Whether this is a pure or composite ML-DSA key (signs the DER signed attributes itself).</summary>
+    public bool IsPostQuantum => MlDsaKey is not null || CompositeMlDsaKey is not null;
 
     /// <summary>Canonical PKCS#8 <c>PrivateKeyInfo</c> DER.</summary>
     public byte[] Pkcs8Der { get; }
@@ -50,6 +61,7 @@ public sealed class PrivateKeyMaterial
         CryptographicOperations.ZeroMemory(Pkcs8Der);
         CryptographicOperations.ZeroMemory(_privateKeyOctets);
         MlDsaKey?.ClearSecrets();
+        CompositeMlDsaKey?.ClearSecrets();
     }
 
     /// <summary><c>privateKeyAlgorithm</c> OID.</summary>
@@ -58,6 +70,8 @@ public sealed class PrivateKeyMaterial
     /// <summary>Algorithm family.</summary>
     public PrivateKeyAlgorithm Algorithm => MlDsaKey is not null
         ? PrivateKeyAlgorithm.MlDsa
+        : CompositeMlDsaKey is not null
+        ? PrivateKeyAlgorithm.CompositeMlDsa
         : AlgorithmOid switch
         {
             KeyOids.RsaEncryption => PrivateKeyAlgorithm.Rsa,
@@ -72,15 +86,28 @@ public sealed class PrivateKeyMaterial
         return new PrivateKeyMaterial(der, MlDsa.GetOid(key.ParameterSet), [], key);
     }
 
+    /// <summary>Wrap a composite ML-DSA key (canonical PKCS#8 from <see cref="CompositeMlDsaPrivateKey.ToPkcs8Der"/>).</summary>
+    public static PrivateKeyMaterial FromCompositeMlDsa(CompositeMlDsaPrivateKey key)
+    {
+        var der = key.ToPkcs8Der();
+        return new PrivateKeyMaterial(der, CompositeMlDsa.Oid(key.Algorithm), [], composite: key);
+    }
+
     /// <summary>
     /// Parse an unencrypted PKCS#8 <c>PrivateKeyInfo</c> and canonicalize it. <c>id-ml-dsa-*</c> keys are decoded and
-    /// validated with <see cref="MlDsaPrivateKey.FromPkcs8Der"/>.
+    /// validated with <see cref="MlDsaPrivateKey.FromPkcs8Der"/>, composite <c>id-MLDSA*-*</c> keys with
+    /// <see cref="CompositeMlDsaPrivateKey.FromPkcs8Der"/>.
     /// </summary>
     public static PrivateKeyMaterial FromPkcs8Der(ReadOnlySpan<byte> der)
     {
         if (MlDsaPrivateKey.IsMlDsaPkcs8Der(der))
         {
             return FromMlDsa(MlDsaPrivateKey.FromPkcs8Der(der));
+        }
+
+        if (CompositeMlDsaPrivateKey.IsCompositePkcs8Der(der))
+        {
+            return FromCompositeMlDsa(CompositeMlDsaPrivateKey.FromPkcs8Der(der));
         }
 
         try
@@ -230,8 +257,9 @@ public sealed class PrivateKeyMaterial
     }
 
     /// <summary>
-    /// Signer for this key: RSA PKCS#1 v1.5 (<see cref="RsaDigestSigner"/>) or pure ML-DSA
-    /// (<see cref="MlDsaMessageSigner"/>, which signs the DER signed attributes).
+    /// Signer for this key: RSA PKCS#1 v1.5 (<see cref="RsaDigestSigner"/>), pure ML-DSA
+    /// (<see cref="MlDsaMessageSigner"/>) or composite ML-DSA (<see cref="CompositeMlDsaMessageSigner"/>); the ML-DSA
+    /// signers sign the DER signed attributes.
     /// </summary>
     public IDigestSigner CreateDigestSigner()
     {
@@ -240,9 +268,14 @@ public sealed class PrivateKeyMaterial
             return new MlDsaMessageSigner(mlDsa);
         }
 
+        if (CompositeMlDsaKey is { } composite)
+        {
+            return new CompositeMlDsaMessageSigner(composite);
+        }
+
         if (Algorithm != PrivateKeyAlgorithm.Rsa)
         {
-            throw new PsignException($"portable signing supports RSA and ML-DSA private keys only (got {AlgorithmOid})");
+            throw new PsignException($"portable signing supports RSA, ML-DSA and composite ML-DSA private keys only (got {AlgorithmOid})");
         }
 
         return new RsaDigestSigner(CreateRsa(), ownsKey: true);
@@ -257,6 +290,9 @@ public sealed class PrivateKeyMaterial
             {
                 case PrivateKeyAlgorithm.MlDsa:
                     return MlDsaKey!.MatchesCertificate(cert);
+
+                case PrivateKeyAlgorithm.CompositeMlDsa:
+                    return CompositeMlDsaKey!.MatchesCertificate(cert);
 
                 case PrivateKeyAlgorithm.Rsa:
                     {
@@ -307,6 +343,12 @@ public sealed class PrivateKeyMaterial
         if (MlDsaKey is { } mlDsa)
         {
             mlDsa.EnsureMatchesCertificate(cert);
+            return;
+        }
+
+        if (CompositeMlDsaKey is { } composite)
+        {
+            composite.EnsureMatchesCertificate(cert);
             return;
         }
 

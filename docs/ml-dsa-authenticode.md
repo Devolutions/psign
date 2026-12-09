@@ -10,7 +10,8 @@ sets that Active Directory Certificate Services offers for code signing
 | ML-DSA-65 | `2.16.840.1.101.3.4.3.18` | 3 | 1952 B | 3309 B |
 | ML-DSA-87 | `2.16.840.1.101.3.4.3.19` | 5 | 2592 B | 4627 B |
 
-Only pure ML-DSA is supported, as in AD CS. HashML-DSA and composite ML-DSA are not.
+This document covers pure ML-DSA, as in AD CS. Composite ML-DSA (ML-DSA paired with RSA or ECDSA) is described in
+[`composite-ml-dsa-authenticode.md`](composite-ml-dsa-authenticode.md). HashML-DSA is not supported.
 
 ## Encoding
 

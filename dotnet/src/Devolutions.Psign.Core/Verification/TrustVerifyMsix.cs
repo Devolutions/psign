@@ -186,7 +186,7 @@ public static class TrustVerifyMsix
             throw new PsignException("MSIX signing certificate lacks code-signing extended key usage");
         }
 
-        if (CmsTrustHelpers.SignerKeyKind(sd, 0).Kind == CmsSignerKeyKind.MlDsa)
+        if (CmsTrustHelpers.SignerKeyKind(sd, 0).Kind.IsMlDsa())
         {
             try
             {

@@ -6,6 +6,7 @@
 use std::net::IpAddr;
 use std::time::{Duration, SystemTime};
 
+use crate::composite_ml_dsa_key::CompositeMlDsaPrivateKey;
 use crate::ml_dsa_key::MlDsaPrivateKey;
 pub use crate::pkcs12::{ParsedPfxIdentity, parse_pfx_identity};
 use anyhow::{Context, Result, anyhow, bail};
@@ -21,6 +22,7 @@ use picky::pkcs12::{
     Pkcs12HashAlgorithm, Pkcs12MacAlgorithmHmac, SafeBag, SafeContents,
 };
 use picky::x509::Cert as PickyCert;
+pub use psign_core::composite_ml_dsa::CompositeMlDsaAlgorithm;
 pub use psign_core::ml_dsa::MlDsaParameterSet;
 use psign_core::rdp;
 use rand::RngCore as _;
@@ -101,10 +103,13 @@ pub enum TestPkiKeyAlgorithm {
     Rsa,
     /// Pure ML-DSA with the given parameter set.
     MlDsa(MlDsaParameterSet),
+    /// Composite ML-DSA (RFC 10073); only [`CompositeMlDsaAlgorithm::SUPPORTED`] algorithms.
+    CompositeMlDsa(CompositeMlDsaAlgorithm),
 }
 
 impl TestPkiKeyAlgorithm {
-    /// Every supported algorithm, in CLI listing order.
+    /// RSA and the pure ML-DSA parameter sets, in CLI listing order (see [`Self::all`] for the
+    /// composite algorithms too).
     pub const ALL: [Self; 4] = [
         Self::Rsa,
         Self::MlDsa(MlDsaParameterSet::MlDsa44),
@@ -112,7 +117,18 @@ impl TestPkiKeyAlgorithm {
         Self::MlDsa(MlDsaParameterSet::MlDsa87),
     ];
 
-    /// Canonical lower-case name (`rsa`, `ml-dsa-44`, `ml-dsa-65`, `ml-dsa-87`).
+    /// Every supported algorithm, in CLI listing order: RSA, pure ML-DSA, then the supported
+    /// composite ML-DSA algorithms.
+    pub fn all() -> impl Iterator<Item = Self> {
+        Self::ALL.into_iter().chain(
+            CompositeMlDsaAlgorithm::SUPPORTED
+                .into_iter()
+                .map(Self::CompositeMlDsa),
+        )
+    }
+
+    /// Canonical lower-case name (`rsa`, `ml-dsa-44`, `ml-dsa-65`, `ml-dsa-87`, or a composite name
+    /// such as `mldsa65-ecdsa-p256-sha512`).
     #[must_use]
     pub fn name(self) -> &'static str {
         match self {
@@ -120,6 +136,7 @@ impl TestPkiKeyAlgorithm {
             Self::MlDsa(MlDsaParameterSet::MlDsa44) => "ml-dsa-44",
             Self::MlDsa(MlDsaParameterSet::MlDsa65) => "ml-dsa-65",
             Self::MlDsa(MlDsaParameterSet::MlDsa87) => "ml-dsa-87",
+            Self::CompositeMlDsa(alg) => alg.cli_name(),
         }
     }
 }
@@ -138,22 +155,28 @@ impl std::str::FromStr for TestPkiKeyAlgorithm {
         if trimmed.eq_ignore_ascii_case("rsa") {
             return Ok(Self::Rsa);
         }
-        MlDsaParameterSet::from_name(trimmed)
-            .map(Self::MlDsa)
-            .ok_or_else(|| {
-                anyhow!(
-                    "unsupported key algorithm '{trimmed}'; supported values are rsa, ml-dsa-44, ml-dsa-65, ml-dsa-87"
-                )
-            })
+        if let Some(set) = MlDsaParameterSet::from_name(trimmed) {
+            return Ok(Self::MlDsa(set));
+        }
+        if let Some(alg) = CompositeMlDsaAlgorithm::from_name(trimmed) {
+            alg.ensure_supported()?;
+            return Ok(Self::CompositeMlDsa(alg));
+        }
+        let names: Vec<&str> = Self::all().map(Self::name).collect();
+        Err(anyhow!(
+            "unsupported key algorithm '{trimmed}'; supported values are {}",
+            names.join(", ")
+        ))
     }
 }
 
-/// Private key of a test CA issuer: RSA or pure ML-DSA.
+/// Private key of a test CA issuer: RSA, pure ML-DSA, or composite ML-DSA.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum TestPkiPrivateKey {
     Rsa(Box<RsaPrivateKey>),
     MlDsa(Box<MlDsaPrivateKey>),
+    CompositeMlDsa(Box<CompositeMlDsaPrivateKey>),
 }
 
 impl TestPkiPrivateKey {
@@ -168,6 +191,9 @@ impl TestPkiPrivateKey {
             TestPkiKeyAlgorithm::MlDsa(set) => {
                 Ok(Self::MlDsa(Box::new(MlDsaPrivateKey::generate(set))))
             }
+            TestPkiKeyAlgorithm::CompositeMlDsa(alg) => CompositeMlDsaPrivateKey::generate(alg)
+                .with_context(|| format!("generate {role} composite {alg} key"))
+                .map(|key| Self::CompositeMlDsa(Box::new(key))),
         }
     }
 
@@ -177,6 +203,7 @@ impl TestPkiPrivateKey {
         match self {
             Self::Rsa(_) => TestPkiKeyAlgorithm::Rsa,
             Self::MlDsa(key) => TestPkiKeyAlgorithm::MlDsa(key.parameter_set()),
+            Self::CompositeMlDsa(key) => TestPkiKeyAlgorithm::CompositeMlDsa(key.algorithm()),
         }
     }
 
@@ -187,6 +214,7 @@ impl TestPkiPrivateKey {
             )
             .context("encode RSA SubjectPublicKeyInfo"),
             Self::MlDsa(key) => key.subject_public_key_info(),
+            Self::CompositeMlDsa(key) => key.subject_public_key_info(),
         }
     }
 
@@ -195,6 +223,7 @@ impl TestPkiPrivateKey {
         match self {
             Self::Rsa(_) => sha256_with_rsa_alg_id(),
             Self::MlDsa(key) => key.parameter_set().algorithm_identifier(),
+            Self::CompositeMlDsa(key) => key.algorithm().algorithm_identifier(),
         }
     }
 
@@ -204,6 +233,7 @@ impl TestPkiPrivateKey {
                 .sign(message)
                 .to_vec()),
             Self::MlDsa(key) => key.sign(message),
+            Self::CompositeMlDsa(key) => key.sign(message),
         }
     }
 
@@ -214,6 +244,7 @@ impl TestPkiPrivateKey {
                 .context("encode RSA private key PKCS#8 PEM")?
                 .to_string()),
             Self::MlDsa(key) => Ok(key.to_pkcs8_pem()?.to_string()),
+            Self::CompositeMlDsa(key) => Ok(key.to_pkcs8_pem()?.to_string()),
         }
     }
 }
@@ -747,6 +778,18 @@ fn build_test_ca_issuer(
             extra_chain_certs_der,
         });
     }
+    if let Some(key) = CompositeMlDsaPrivateKey::from_pem_or_der(key_bytes)
+        .context("parse CA composite ML-DSA private key")?
+    {
+        key.ensure_matches_certificate(&cert)
+            .context("verify CA private key matches CA certificate")?;
+        return Ok(TestCaIssuer {
+            cert,
+            cert_der,
+            private_key: TestPkiPrivateKey::CompositeMlDsa(Box::new(key)),
+            extra_chain_certs_der,
+        });
+    }
     let private_key = rdp::parse_rsa_private_key(key_bytes).context("parse CA RSA private key")?;
     let key_pem = private_key
         .to_pkcs8_pem(LineEnding::LF)
@@ -1071,14 +1114,31 @@ pub fn issue_tls_server_cert(
 pub fn encode_pfx_der(material: &GeneratedCertMaterial, password: &str) -> Result<Vec<u8>> {
     let leaf_cert =
         PickyCert::from_der(&material.cert_der).context("parse generated certificate for PFX")?;
-    let ml_dsa_key = MlDsaPrivateKey::from_pem_or_der(material.private_key_pem.as_bytes())
-        .context("parse generated ML-DSA private key for PFX")?;
-    let private_key = match &ml_dsa_key {
+    // Pure and composite ML-DSA keys are not modeled by picky: keep their PKCS#8 DER.
+    let ml_dsa_key = match MlDsaPrivateKey::from_pem_or_der(material.private_key_pem.as_bytes())
+        .context("parse generated ML-DSA private key for PFX")?
+    {
         Some(key) => {
             key.ensure_matches_certificate(&material.cert)
                 .context("verify generated ML-DSA key matches certificate for PFX")?;
-            None
+            Some(key.to_pkcs8_der()?)
         }
+        None => {
+            match CompositeMlDsaPrivateKey::from_pem_or_der(material.private_key_pem.as_bytes())
+                .context("parse generated composite ML-DSA private key for PFX")?
+            {
+                Some(key) => {
+                    key.ensure_matches_certificate(&material.cert).context(
+                        "verify generated composite ML-DSA key matches certificate for PFX",
+                    )?;
+                    Some(key.to_pkcs8_der()?)
+                }
+                None => None,
+            }
+        }
+    };
+    let private_key = match &ml_dsa_key {
+        Some(_) => None,
         None => {
             let key = PrivateKey::from_pem_str(&material.private_key_pem)
                 .context("parse generated PKCS#8 private key for PFX")?;
@@ -1135,14 +1195,12 @@ pub fn encode_pfx_der(material: &GeneratedCertMaterial, password: &str) -> Resul
             SafeBag::new_encrypted_key(private_key, key_attributes, key_encryption, &context)
                 .context("encrypt PFX private key SafeBag")?
         }
-        (None, Some(ml_dsa_key)) => {
+        (None, Some(ml_dsa_pkcs8)) => {
             // picky cannot model ML-DSA keys: emit the same PBES2 (PBKDF2-HMAC-SHA256,
             // AES-256-CBC) pkcs8ShroudedKeyBag ourselves.
-            let encrypted = crate::pkcs8_pbe::encrypt_private_key_info_pbes2_aes256(
-                &ml_dsa_key.to_pkcs8_der()?,
-                password,
-            )
-            .context("encrypt PFX ML-DSA private key")?;
+            let encrypted =
+                crate::pkcs8_pbe::encrypt_private_key_info_pbes2_aes256(&ml_dsa_pkcs8, password)
+                    .context("encrypt PFX ML-DSA private key")?;
             let shrouded_key_bag_oid =
                 picky::oid::ObjectIdentifier::try_from("1.2.840.113549.1.12.10.1.2")
                     .map_err(|e| anyhow!("pkcs8ShroudedKeyBag OID: {e:?}"))?;

@@ -236,6 +236,12 @@ pub fn canonical_pkcs8_key_pem_for_cert(pem: &str, cert_der: &[u8]) -> Result<St
         key.ensure_matches_certificate(&cert)?;
         return Ok(key.to_pkcs8_pem()?.to_string());
     }
+    if crate::composite_ml_dsa_key::CompositeMlDsaPrivateKey::is_composite_pkcs8_der(&der) {
+        let key = crate::composite_ml_dsa_key::CompositeMlDsaPrivateKey::from_pkcs8_der(&der)?;
+        let cert = Certificate::from_der(cert_der).context("parse certificate for key matching")?;
+        key.ensure_matches_certificate(&cert)?;
+        return Ok(key.to_pkcs8_pem()?.to_string());
+    }
     let key =
         PrivateKey::from_pkcs8(der.as_slice()).context("parse unencrypted PKCS#8 private key")?;
     ensure_key_matches_cert(cert_der, &key)?;

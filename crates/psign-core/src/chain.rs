@@ -258,10 +258,12 @@ pub fn verify_certificate_chain_to_anchors(
     Ok(root)
 }
 
-/// Whether `cert` is signed with ML-DSA (its `signatureAlgorithm` is an `id-ml-dsa-*` OID).
+/// Whether `cert` is signed with pure or composite ML-DSA (its `signatureAlgorithm` is an
+/// `id-ml-dsa-*` or RFC 10073 `id-MLDSA*-*` OID), which psign verifies itself instead of picky.
 pub fn cert_is_ml_dsa_signed(cert: &Cert) -> bool {
     let oid: String = cert.signature_algorithm().oid().clone().into();
     crate::ml_dsa::MlDsaParameterSet::from_oid_str(&oid).is_some()
+        || crate::composite_ml_dsa::CompositeMlDsaAlgorithm::from_oid_str(&oid).is_some()
 }
 
 /// Verify `leaf` against its issuer `chain` (leaf's issuer first, root last) at `instant`: validity
@@ -269,8 +271,9 @@ pub fn cert_is_ml_dsa_signed(cert: &Cert) -> bool {
 /// every certificate signature.
 ///
 /// Equivalent to picky's `leaf.verifier().chain(chain).exact_date(instant).verify()` — which is used
-/// unchanged when no certificate is ML-DSA-signed — with ML-DSA-44/65/87 certificate signatures
-/// (RFC 9881) verified through [`crate::ml_dsa`] since picky has no ML-DSA verifier.
+/// unchanged when no certificate is ML-DSA-signed — with ML-DSA-44/65/87 (RFC 9881) and composite
+/// ML-DSA (RFC 10073) certificate signatures verified through [`crate::ml_dsa`] and
+/// [`crate::composite_ml_dsa`] since picky has no ML-DSA verifier.
 fn check_cert_sig_alg_matches_tbs(cert: &Cert) -> Result<()> {
     use der::Decode as _;
     let cert_der = cert
@@ -378,7 +381,7 @@ fn check_ca_key_cert_sign(parent: &Cert) -> Result<()> {
 }
 
 /// Verify a self-issued certificate that is itself the trust anchor: its validity period at `instant`
-/// and its self-signature (ML-DSA through [`crate::ml_dsa`], other algorithms through picky).
+/// and its self-signature (pure and composite ML-DSA through psign, other algorithms through picky).
 pub fn verify_self_issued_anchor_at(
     cert: &Cert,
     instant: &picky::x509::date::UtcDate,
@@ -405,8 +408,8 @@ fn check_cert_validity_at(cert: &Cert, instant: &picky::x509::date::UtcDate) -> 
     Ok(())
 }
 
-/// Verify `cert`'s signature with `issuer`'s public key (ML-DSA through [`crate::ml_dsa`], other
-/// algorithms through picky).
+/// Verify `cert`'s signature with `issuer`'s public key (pure ML-DSA through [`crate::ml_dsa`],
+/// composite ML-DSA through [`crate::composite_ml_dsa`], other algorithms through picky).
 pub fn verify_cert_signature(cert: &Cert, issuer: &Cert) -> Result<()> {
     use der::Decode as _;
     let cert_der = cert
@@ -421,13 +424,13 @@ pub fn verify_cert_signature(cert: &Cert, issuer: &Cert) -> Result<()> {
             cert.subject_name()
         ));
     }
-    if crate::ml_dsa::is_ml_dsa_oid(&parts.signature_algorithm.oid) {
+    if crate::composite_ml_dsa::is_pq_signature_oid(&parts.signature_algorithm.oid) {
         let issuer_der = issuer
             .to_der()
             .map_err(|e| anyhow!("encode issuer certificate {}: {e}", issuer.subject_name()))?;
         let issuer_x509 = x509_cert::Certificate::from_der(&issuer_der)
             .map_err(|e| anyhow!("decode issuer certificate {}: {e}", issuer.subject_name()))?;
-        return crate::ml_dsa::verify_with_spki(
+        return crate::composite_ml_dsa::verify_pq_with_spki(
             &issuer_x509.tbs_certificate.subject_public_key_info,
             &parts.signature_algorithm,
             parts.tbs,

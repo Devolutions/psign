@@ -56,6 +56,10 @@ PowerShell, ZIP, NuGet, MSIX and catalog vectors, native `signtool.exe` ML-DSA s
 pwsh -NoProfile -File .\scripts\ci\build-ml-dsa-authenticode-fixtures.ps1
 ```
 
+Composite ML-DSA test vectors live under `tests/fixtures/composite-ml-dsa/`. `rfc10073-test-vectors.json` holds the
+official RFC 10073 Appendix E vectors for all 18 composite algorithms: keys, self-signed certificates and signatures.
+See its `README.md` for the source and license. Composite Authenticode tests generate their PKI at run time.
+
 MSIX/AppX edge-case fixtures live under `tests/fixtures/msix-edge-cases/`:
 
 - `unsigned/` and `signed/` cover SHA-384 and SHA-512 block maps, `/nc` stored

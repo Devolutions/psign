@@ -749,7 +749,8 @@ pub fn create_authenticode_pkcs7_der_with_rsa_signature(
 /// DER `SignedAttributes` (`SET OF Attribute`) that an Authenticode signer signs for `indirect`.
 ///
 /// RSA signers sign a digest of these octets ([`authenticode_remote_rsa_signed_attrs_digest`]);
-/// pure ML-DSA signers (RFC 9882) sign the octets themselves with an empty context string.
+/// pure ML-DSA signers (RFC 9882) and composite ML-DSA signers (RFC 10082) sign the octets themselves
+/// with an empty context string.
 pub fn authenticode_signed_attrs_der(
     indirect: &SpcIndirectDataContent,
     digest_algorithm: AuthenticodeSigningDigest,
@@ -758,11 +759,65 @@ pub fn authenticode_signed_attrs_der(
     signed_attributes_der(&attrs)
 }
 
+fn validate_composite_ml_dsa_cms_builder_inputs(
+    signer_cert: &Certificate,
+    signature: &[u8],
+    signature_algorithm: &AlgorithmIdentifierOwned,
+    digest_oid: ObjectIdentifier,
+) -> Result<bool> {
+    let Some(sig_alg) = crate::composite_ml_dsa::algorithm_of(signature_algorithm)? else {
+        if let Some(cert_alg) = crate::composite_ml_dsa::certificate_algorithm(signer_cert) {
+            return Err(anyhow!(
+                "signer certificate carries a composite {} key but CMS signatureAlgorithm is {}",
+                cert_alg.name(),
+                signature_algorithm.oid
+            ));
+        }
+        return Ok(false);
+    };
+    sig_alg.ensure_supported()?;
+    let (cert_alg, _) = crate::composite_ml_dsa::spki_public_key(
+        &signer_cert.tbs_certificate.subject_public_key_info,
+    )
+    .map_err(|e| anyhow!("CMS composite ML-DSA signer certificate: {e}"))?;
+    if cert_alg != sig_alg {
+        return Err(anyhow!(
+            "CMS signatureAlgorithm {} does not match signer certificate {} key",
+            sig_alg.name(),
+            cert_alg.name()
+        ));
+    }
+    if digest_oid != sig_alg.prehash().digest_oid() {
+        return Err(anyhow!(
+            "{} requires {} as the CMS digestAlgorithm (RFC 10082); got {digest_oid}",
+            sig_alg.name(),
+            sig_alg.prehash().name()
+        ));
+    }
+    if signature.len() <= sig_alg.ml_dsa_parameter_set().signature_len() {
+        return Err(anyhow!(
+            "{} CMS signature is too short ({} bytes)",
+            sig_alg.name(),
+            signature.len()
+        ));
+    }
+    Ok(true)
+}
+
 fn validate_ml_dsa_cms_builder_inputs(
     signer_cert: &Certificate,
     signature: &[u8],
     signature_algorithm: &AlgorithmIdentifierOwned,
+    digest_oid: ObjectIdentifier,
 ) -> Result<()> {
+    if validate_composite_ml_dsa_cms_builder_inputs(
+        signer_cert,
+        signature,
+        signature_algorithm,
+        digest_oid,
+    )? {
+        return Ok(());
+    }
     let Some(sig_set) = crate::ml_dsa::algorithm_parameter_set(signature_algorithm)? else {
         if let Some(cert_set) = crate::ml_dsa::certificate_parameter_set(signer_cert) {
             return Err(anyhow!(
@@ -805,7 +860,12 @@ pub fn create_authenticode_pkcs7_der_with_signature(
     signature: &[u8],
     signature_algorithm: AlgorithmIdentifierOwned,
 ) -> Result<Vec<u8>> {
-    validate_ml_dsa_cms_builder_inputs(&signer_cert, signature, &signature_algorithm)?;
+    validate_ml_dsa_cms_builder_inputs(
+        &signer_cert,
+        signature,
+        &signature_algorithm,
+        digest_algorithm.authenticode_digest_algorithm().oid,
+    )?;
     let encrypted_digest = signature;
     let attrs = authenticode_signed_attrs(&indirect, digest_algorithm)?;
     let signer_id = SignerIdentifier::IssuerAndSerialNumber(IssuerAndSerialNumber {
@@ -965,6 +1025,8 @@ pub fn create_pkcs7_signed_data_der_with_signed_attrs_and_rsa_signature(
 ///
 /// For ML-DSA (RFC 9882) `input.encrypted_digest` holds the pure ML-DSA signature of the DER
 /// `SignedAttributes` and `signature_algorithm` is the `id-ml-dsa-*` identifier with absent parameters.
+/// Composite ML-DSA (RFC 10082) works the same way with an `id-MLDSA*-*` identifier, and
+/// `input.digest_algorithm` must be the composite pre-hash.
 pub fn create_pkcs7_signed_data_der_with_signed_attrs_and_signature(
     input: Pkcs7SignedDataDerInput<'_>,
     signature_algorithm: AlgorithmIdentifierOwned,
@@ -973,6 +1035,7 @@ pub fn create_pkcs7_signed_data_der_with_signed_attrs_and_signature(
         &input.signer_cert,
         input.encrypted_digest,
         &signature_algorithm,
+        input.digest_algorithm.digest_algorithm().oid,
     )?;
     let signer_id = SignerIdentifier::IssuerAndSerialNumber(IssuerAndSerialNumber {
         issuer: input.signer_cert.tbs_certificate.issuer.clone(),
@@ -1844,12 +1907,21 @@ pub enum CmsSignerKeyKind {
     Rsa,
     /// Pure ML-DSA signer certificate (RFC 9882).
     MlDsa(crate::ml_dsa::MlDsaParameterSet),
+    /// Composite ML-DSA signer certificate (RFC 10082).
+    CompositeMlDsa(crate::composite_ml_dsa::CompositeMlDsaAlgorithm),
     /// Anything else (ECDSA, EdDSA, …) — left to picky.
     Other,
 }
 
+impl CmsSignerKeyKind {
+    /// Whether the signer is pure or composite ML-DSA (verified by psign rather than picky).
+    pub fn is_ml_dsa(self) -> bool {
+        matches!(self, Self::MlDsa(_) | Self::CompositeMlDsa(_))
+    }
+}
+
 /// Classify the signer of **`SignerInfo`** at **`signer_index`** by its `signatureAlgorithm` and
-/// certificate public key (an ML-DSA `signatureAlgorithm` alone selects ML-DSA).
+/// certificate public key (a pure or composite ML-DSA `signatureAlgorithm` alone selects that kind).
 pub fn signed_data_signer_key_kind(
     sd: &SignedData,
     signer_index: usize,
@@ -1858,10 +1930,18 @@ pub fn signed_data_signer_key_kind(
     if let Some(set) = crate::ml_dsa::MlDsaParameterSet::from_oid(&si.signature_algorithm.oid) {
         return Ok(CmsSignerKeyKind::MlDsa(set));
     }
+    if let Some(composite) =
+        crate::composite_ml_dsa::CompositeMlDsaAlgorithm::from_oid(&si.signature_algorithm.oid)
+    {
+        return Ok(CmsSignerKeyKind::CompositeMlDsa(composite));
+    }
     let cert = signed_data_certificate_for_signer_identifier(sd, &si.sid)?;
     let spki = &cert.tbs_certificate.subject_public_key_info;
     if let Some(set) = crate::ml_dsa::spki_parameter_set(spki) {
         return Ok(CmsSignerKeyKind::MlDsa(set));
+    }
+    if let Some(composite) = crate::composite_ml_dsa::spki_algorithm(spki) {
+        return Ok(CmsSignerKeyKind::CompositeMlDsa(composite));
     }
     if spki.algorithm.oid == RSA_ENCRYPTION_OID {
         return Ok(CmsSignerKeyKind::Rsa);
@@ -1869,13 +1949,14 @@ pub fn signed_data_signer_key_kind(
     Ok(CmsSignerKeyKind::Other)
 }
 
-/// Whether the DER PKCS#7 / CMS `ContentInfo(SignedData)` has an ML-DSA primary signer.
+/// Whether the DER PKCS#7 / CMS `ContentInfo(SignedData)` has a pure or composite ML-DSA primary
+/// signer (which psign verifies itself; picky has no ML-DSA verifier).
 ///
 /// Returns `false` (rather than an error) when the blob cannot be decoded with the `cms` crate.
 pub fn pkcs7_der_has_ml_dsa_signer(pkcs7_der: &[u8]) -> bool {
     parse_pkcs7_signed_data_der(pkcs7_der)
         .and_then(|sd| signed_data_signer_key_kind(&sd, 0))
-        .map(|kind| matches!(kind, CmsSignerKeyKind::MlDsa(_)))
+        .map(CmsSignerKeyKind::is_ml_dsa)
         .unwrap_or(false)
 }
 
@@ -1898,17 +1979,15 @@ fn signer_info_at(sd: &SignedData, signer_index: usize) -> Result<&SignerInfo> {
 ///
 /// RSA signers with SHA-256 keep the rules of
 /// [`verify_signed_data_authenticode_indirect_digest_and_rsa_sha256_pkcs1v15_signature`]; RSA signers
-/// with SHA-384/512 and pure ML-DSA-44/65/87 signers (RFC 9882) hash the encapsulated content with
-/// **`SignerInfo.digestAlgorithm`** (SHA-256/384/512).
+/// with SHA-384/512, pure ML-DSA-44/65/87 signers (RFC 9882) and composite ML-DSA signers (RFC 10082)
+/// hash the encapsulated content with **`SignerInfo.digestAlgorithm`** (SHA-256/384/512).
 pub fn verify_signed_data_authenticode_indirect_digest_and_signature(
     sd: &SignedData,
     signer_index: usize,
     expected_subject_digest: &[u8],
 ) -> Result<()> {
     let kind = signed_data_signer_key_kind(sd, signer_index)?;
-    if matches!(kind, CmsSignerKeyKind::MlDsa(_))
-        || rsa_signer_uses_sha384_or_sha512(sd, signer_index, kind)?
-    {
+    if kind.is_ml_dsa() || rsa_signer_uses_sha384_or_sha512(sd, signer_index, kind)? {
         let indirect = signed_data_checked_spc_indirect_message_digest(sd, signer_index)?;
         if indirect.as_slice() != expected_subject_digest {
             return Err(anyhow!(
@@ -1934,7 +2013,7 @@ pub fn verify_signed_data_authenticode_indirect_digest_and_signature(
 }
 
 /// Match PKCS#9 **`messageDigest`** against `expected_content_digest`, then verify the **`SignerInfo`**
-/// signature (RSA PKCS#1 v1.5 with SHA-256/384/512, or pure ML-DSA).
+/// signature (RSA PKCS#1 v1.5 with SHA-256/384/512, or pure or composite ML-DSA).
 pub fn verify_signed_data_pkcs9_message_digest_and_signature(
     sd: &SignedData,
     signer_index: usize,
@@ -1943,7 +2022,7 @@ pub fn verify_signed_data_pkcs9_message_digest_and_signature(
     let kind = signed_data_signer_key_kind(sd, signer_index)?;
     verify_signer_info_content_type_attribute(sd, signer_info_at(sd, signer_index)?)?;
     match kind {
-        CmsSignerKeyKind::MlDsa(_) => {
+        CmsSignerKeyKind::MlDsa(_) | CmsSignerKeyKind::CompositeMlDsa(_) => {
             let si = signer_info_at(sd, signer_index)?;
             let md = signer_info_pkcs9_message_digest_octets(si)?;
             if md.as_slice() != expected_content_digest {
@@ -2019,11 +2098,25 @@ fn verify_signed_data_rsa_sha384_or_sha512_pkcs1v15_signature(
     }
 }
 
-/// Verify a pure ML-DSA **`SignerInfo.signature`** (RFC 9882): the message is the DER
-/// **`SignedAttributes`** when present (always the case for Authenticode), otherwise the encapsulated
-/// content octets. **`SignerInfo.digestAlgorithm`** must be SHA-256, SHA-384, or SHA-512.
+/// Verify a pure ML-DSA (RFC 9882) or composite ML-DSA (RFC 10082) **`SignerInfo.signature`**: the
+/// message is the DER **`SignedAttributes`** when present (always the case for Authenticode),
+/// otherwise the encapsulated content octets. **`SignerInfo.digestAlgorithm`** must be SHA-256,
+/// SHA-384, or SHA-512 for pure ML-DSA, and the composite pre-hash for composite ML-DSA.
 pub fn verify_signed_data_ml_dsa_signature(sd: &SignedData, signer_index: usize) -> Result<()> {
     let si = signer_info_at(sd, signer_index)?;
+    let composite =
+        crate::composite_ml_dsa::CompositeMlDsaAlgorithm::from_oid(&si.signature_algorithm.oid);
+    if let Some(composite) = composite {
+        composite.ensure_supported()?;
+        if si.digest_alg.oid != composite.prehash().digest_oid() {
+            return Err(anyhow!(
+                "{} SignerInfo digestAlgorithm must be {} (RFC 10082); got {}",
+                composite.name(),
+                composite.prehash().name(),
+                si.digest_alg.oid
+            ));
+        }
+    }
     let expected_version = match si.sid {
         SignerIdentifier::IssuerAndSerialNumber(_) => CmsVersion::V1,
         SignerIdentifier::SubjectKeyIdentifier(_) => CmsVersion::V3,
@@ -2081,7 +2174,7 @@ pub fn verify_signed_data_ml_dsa_signature(sd: &SignedData, signer_index: usize)
             any.value().to_vec()
         }
     };
-    crate::ml_dsa::verify_with_spki(
+    crate::composite_ml_dsa::verify_pq_with_spki(
         &cert.tbs_certificate.subject_public_key_info,
         &si.signature_algorithm,
         &message,

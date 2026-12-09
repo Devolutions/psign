@@ -2128,6 +2128,37 @@ fn print_trust_ok(prefix: &str, report: &TrustVerifyPeReport) {
     );
 }
 
+/// `--key-algorithm` values of the test PKI commands: RSA, pure ML-DSA (FIPS 204), and the composite
+/// ML-DSA algorithms psign implements (RFC 10073). Matches `TestPkiKeyAlgorithm::all()`.
+const TEST_PKI_KEY_ALGORITHMS: [&str; 17] = [
+    "rsa",
+    "ml-dsa-44",
+    "ml-dsa-65",
+    "ml-dsa-87",
+    "mldsa44-rsa2048-pss-sha256",
+    "mldsa44-rsa2048-pkcs15-sha256",
+    "mldsa44-ecdsa-p256-sha256",
+    "mldsa65-rsa3072-pss-sha512",
+    "mldsa65-rsa3072-pkcs15-sha512",
+    "mldsa65-rsa4096-pss-sha512",
+    "mldsa65-rsa4096-pkcs15-sha512",
+    "mldsa65-ecdsa-p256-sha512",
+    "mldsa65-ecdsa-p384-sha512",
+    "mldsa87-ecdsa-p384-sha512",
+    "mldsa87-rsa3072-pss-sha512",
+    "mldsa87-rsa4096-pss-sha512",
+    "mldsa87-ecdsa-p521-sha512",
+];
+
+#[cfg(test)]
+#[test]
+fn test_pki_key_algorithm_values_match_library() {
+    let names: Vec<&str> = psign_signing::test_pki::TestPkiKeyAlgorithm::all()
+        .map(psign_signing::test_pki::TestPkiKeyAlgorithm::name)
+        .collect();
+    assert_eq!(names, TEST_PKI_KEY_ALGORITHMS);
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Print lowercase hex of the PE/WinMD **Authenticode image digest** (unsigned PE is OK).
@@ -3154,11 +3185,12 @@ enum Command {
         /// RSA key size in bits (2048, 3072, or 4096).
         #[arg(long, default_value_t = 2048)]
         key_bits: usize,
-        /// Key algorithm: `rsa` (uses `--key-bits`) or pure ML-DSA (`ml-dsa-44`, `ml-dsa-65`, `ml-dsa-87`; FIPS 204).
+        /// Key algorithm: `rsa` (uses `--key-bits`), pure ML-DSA (`ml-dsa-44`, `ml-dsa-65`, `ml-dsa-87`;
+        /// FIPS 204), or composite ML-DSA (RFC 10073, for example `mldsa65-ecdsa-p256-sha512`).
         #[arg(
             long,
             default_value = "rsa",
-            value_parser = ["rsa", "ml-dsa-44", "ml-dsa-65", "ml-dsa-87"]
+            value_parser = clap::builder::PossibleValuesParser::new(TEST_PKI_KEY_ALGORITHMS)
         )]
         key_algorithm: String,
         #[command(flatten)]
@@ -3179,11 +3211,12 @@ enum Command {
         /// RSA key size in bits (2048, 3072, or 4096).
         #[arg(long, default_value_t = 2048)]
         key_bits: usize,
-        /// Key algorithm: `rsa` (uses `--key-bits`) or pure ML-DSA (`ml-dsa-44`, `ml-dsa-65`, `ml-dsa-87`; FIPS 204).
+        /// Key algorithm: `rsa` (uses `--key-bits`), pure ML-DSA (`ml-dsa-44`, `ml-dsa-65`, `ml-dsa-87`;
+        /// FIPS 204), or composite ML-DSA (RFC 10073, for example `mldsa65-ecdsa-p256-sha512`).
         #[arg(
             long,
             default_value = "rsa",
-            value_parser = ["rsa", "ml-dsa-44", "ml-dsa-65", "ml-dsa-87"]
+            value_parser = clap::builder::PossibleValuesParser::new(TEST_PKI_KEY_ALGORITHMS)
         )]
         key_algorithm: String,
         /// Additional Extended Key Usage OID to include alongside Code Signing (`1.3.6.1.5.5.7.3.3`).
@@ -6163,6 +6196,12 @@ where
                 return Err(anyhow!(
                     "{} keys sign the full DER signed attributes (pure ML-DSA); prehash signing is not supported for ML-DSA certificates",
                     set.name()
+                ));
+            }
+            if let Some(alg) = psign_core::composite_ml_dsa::certificate_algorithm(&signer_cert) {
+                return Err(anyhow!(
+                    "{} keys sign the full DER signed attributes (composite ML-DSA); prehash signing is not supported for composite ML-DSA certificates",
+                    alg.name()
                 ));
             }
             let prehash = pkcs7_id_data_remote_prehash(

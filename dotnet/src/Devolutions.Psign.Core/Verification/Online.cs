@@ -36,13 +36,16 @@ public static class OnlineTrust
 
     /// <summary>
     /// Signature algorithm accepted for CRL and OCSP response signatures (Rust <c>OnlineSignatureAlgorithm</c>):
-    /// <c>sha{256,384,512}WithRSAEncryption</c> (<see cref="Rsa"/>) or pure ML-DSA (<see cref="MlDsa"/>, RFC 9881).
+    /// <c>sha{256,384,512}WithRSAEncryption</c> (<see cref="Rsa"/>), pure ML-DSA (<see cref="MlDsa"/>, RFC 9881) or
+    /// composite ML-DSA (<see cref="Composite"/>, RFC 10073).
     /// </summary>
-    internal readonly record struct OnlineSignatureAlgorithm(RsaPkcs1v15Hash? Rsa, MlDsaParameterSet? MlDsa)
+    internal readonly record struct OnlineSignatureAlgorithm(RsaPkcs1v15Hash? Rsa, MlDsaParameterSet? MlDsa, CompositeMlDsaAlgorithm? Composite = null)
     {
         public static OnlineSignatureAlgorithm RsaPkcs1v15(RsaPkcs1v15Hash hash) => new(hash, null);
 
         public static OnlineSignatureAlgorithm MlDsaSet(MlDsaParameterSet set) => new(null, set);
+
+        public static OnlineSignatureAlgorithm CompositeMlDsa(CompositeMlDsaAlgorithm alg) => new(null, null, alg);
     }
 
     /// <summary><c>OnlineSignatureAlgorithm::from_algorithm_identifier_tlv</c>.</summary>
@@ -62,7 +65,12 @@ public static class OnlineTrust
             byte[]? parameters = seq.HasData ? seq.ReadEncodedValue().ToArray() : null;
             seq.ThrowIfNotEmpty();
             var alg = new AlgorithmIdentifier(oid, parameters);
-            return MlDsaX509.AlgorithmParameterSet(alg) is { } set ? OnlineSignatureAlgorithm.MlDsaSet(set) : null;
+            if (MlDsaX509.AlgorithmParameterSet(alg) is { } set)
+            {
+                return OnlineSignatureAlgorithm.MlDsaSet(set);
+            }
+
+            return Core.Crypto.CompositeMlDsa.AlgorithmOf(alg) is { } composite ? OnlineSignatureAlgorithm.CompositeMlDsa(composite) : null;
         }
         catch (Exception e) when (e is PsignException or System.Formats.Asn1.AsnContentException)
         {
@@ -669,13 +677,27 @@ public static class OnlineTrust
     internal static void VerifyCrlSignature(ParsedCrl crl, CertificateInfo issuer) =>
         VerifyOnlineSignature(crl.SignatureHash, crl.TbsTlv, crl.Signature, issuer, "CRL");
 
-    private static void VerifyOnlineSignature(OnlineSignatureAlgorithm algorithm, byte[] signedTlv, byte[] signature, CertificateInfo issuer, string label)
+    internal static void VerifyOnlineSignature(OnlineSignatureAlgorithm algorithm, byte[] signedTlv, byte[] signature, CertificateInfo issuer, string label)
     {
         if (algorithm.MlDsa is { } set)
         {
             try
             {
                 MlDsaX509.VerifyWithSpki(issuer.SubjectPublicKeyInfo, MlDsaX509.AlgorithmIdentifier(set), signedTlv, signature);
+            }
+            catch (PsignException e)
+            {
+                throw new PsignException($"{label} signature verification failed: {e.Message}");
+            }
+
+            return;
+        }
+
+        if (algorithm.Composite is { } composite)
+        {
+            try
+            {
+                Core.Crypto.CompositeMlDsa.VerifyWithSpki(issuer.SubjectPublicKeyInfo, Core.Crypto.CompositeMlDsa.AlgorithmIdentifier(composite), signedTlv, signature);
             }
             catch (PsignException e)
             {

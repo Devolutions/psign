@@ -3,7 +3,8 @@
 //!
 //! Scope matches Active Directory Certificate Services (Windows Server 2025, KB5087539): the three
 //! **pure** ML-DSA parameter sets **ML-DSA-44**, **ML-DSA-65**, and **ML-DSA-87**. Pre-hash
-//! (HashML-DSA) and composite variants are not part of that profile and are rejected.
+//! (HashML-DSA) is not part of that profile and is rejected; composite ML-DSA (RFC 10073) lives in
+//! [`crate::composite_ml_dsa`].
 //!
 //! Encodings follow RFC 9881 (X.509: `id-ml-dsa-*` OIDs with **absent** parameters and the raw
 //! FIPS 204 `pkEncode` output in `subjectPublicKey`) and RFC 9882 (CMS: `SignerInfo.signatureAlgorithm`
@@ -219,10 +220,29 @@ pub fn verify(
     message: &[u8],
     signature: &[u8],
 ) -> Result<()> {
+    verify_with_context(set, public_key, message, signature, &[])
+}
+
+/// Verify a pure ML-DSA signature over `message` with the FIPS 204 context string `ctx` (at most
+/// 255 bytes). Composite ML-DSA (RFC 10073) uses the composite `Label` as the context.
+pub fn verify_with_context(
+    set: MlDsaParameterSet,
+    public_key: &[u8],
+    message: &[u8],
+    signature: &[u8],
+    ctx: &[u8],
+) -> Result<()> {
+    if ctx.len() > 255 {
+        return Err(anyhow!(
+            "{} context must be at most 255 bytes (got {})",
+            set.name(),
+            ctx.len()
+        ));
+    }
     let ok = match set {
-        MlDsaParameterSet::MlDsa44 => verify_typed::<MlDsa44>(public_key, message, signature),
-        MlDsaParameterSet::MlDsa65 => verify_typed::<MlDsa65>(public_key, message, signature),
-        MlDsaParameterSet::MlDsa87 => verify_typed::<MlDsa87>(public_key, message, signature),
+        MlDsaParameterSet::MlDsa44 => verify_typed::<MlDsa44>(public_key, message, signature, ctx),
+        MlDsaParameterSet::MlDsa65 => verify_typed::<MlDsa65>(public_key, message, signature, ctx),
+        MlDsaParameterSet::MlDsa87 => verify_typed::<MlDsa87>(public_key, message, signature, ctx),
     }
     .map_err(|e| anyhow!("{}: {e}", set.name()))?;
     if ok {
@@ -236,6 +256,7 @@ fn verify_typed<P: MlDsaParams>(
     public_key: &[u8],
     message: &[u8],
     signature: &[u8],
+    ctx: &[u8],
 ) -> Result<bool, String> {
     let encoded = EncodedVerifyingKey::<P>::try_from(public_key)
         .map_err(|_| format!("public key has invalid length {}", public_key.len()))?;
@@ -244,7 +265,7 @@ fn verify_typed<P: MlDsaParams>(
         // Wrong length or malformed hint encoding: not a valid signature.
         return Ok(false);
     };
-    Ok(vk.verify_with_context(message, &[], &sig))
+    Ok(vk.verify_with_context(message, ctx, &sig))
 }
 
 /// Verify a pure ML-DSA signature over `message` with the key in `spki`.
