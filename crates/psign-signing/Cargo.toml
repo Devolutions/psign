@@ -30,10 +30,10 @@ p256 = { version = "0.14", features = ["ecdsa", "pkcs8"] }
 p384 = { version = "0.14", features = ["ecdsa", "pkcs8"] }
 p521 = { version = "0.14", features = ["ecdsa", "pkcs8"] }
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
-picky = { version = "7.0.0-rc.23", default-features = false, features = ["pkcs12"] }
+picky = { version = "7.0.0-rc.31", default-features = false, features = ["pkcs12"] }
 picky-asn1 = "0.10"
 picky-asn1-der = "0.5"
-picky-asn1-x509 = "0.15"
+picky-asn1-x509 = "0.16"
 psign-core = { workspace = true }
 quick-xml = "0.38"
 rand = "0.8"

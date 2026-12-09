@@ -70,7 +70,7 @@ sha2 = "0.10"
 sha1 = "0.10"
 base64 = "0.22"
 goblin = "0.9"
-picky = { version = "7.0.0-rc.23", default-features = false, features = ["pkcs12"] }
+picky = { version = "7.0.0-rc.31", default-features = false, features = ["pkcs12"] }
 cms = { version = "0.2.3", features = ["builder"], optional = true }
 der = { version = "0.7", features = ["derive"], optional = true }
 glob = "0.3"
@@ -123,14 +123,3 @@ required-features = ["timestamp-server"]
 [[bin]]
 name = "psign-gen-msi-signature-stub"
 path = "src/bin/gen_msi_sig_stub.rs"
-
-# Temporary: composite ML-DSA (RFC 10073) OID parsing landed on picky-rs master
-# (Devolutions/picky-rs#619) after picky-asn1-x509 0.15.6 was published, so no crates.io
-# release has it yet. Patch the whole picky ASN.1 family from a pinned picky-rs master
-# commit so picky-asn1-x509 and its picky-asn1 / picky-asn1-der dependencies share one
-# source. `[patch]` does not apply to published crates: psign-core / psign-signing
-# releases must wait for a picky-asn1-x509 release and a bumped version requirement.
-[patch.crates-io]
-picky-asn1 = { git = "https://github.com/Devolutions/picky-rs", rev = "2e7fe2f7ee3e37d186e2306f015a67f8ed110efe" }
-picky-asn1-der = { git = "https://github.com/Devolutions/picky-rs", rev = "2e7fe2f7ee3e37d186e2306f015a67f8ed110efe" }
-picky-asn1-x509 = { git = "https://github.com/Devolutions/picky-rs", rev = "2e7fe2f7ee3e37d186e2306f015a67f8ed110efe" }

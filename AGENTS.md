@@ -61,7 +61,7 @@ On Linux/macOS, match **`ci-unix`** by running **`bash scripts/linux-portable-va
 | **`docs/migration-azuresigntool.md`** | Migration notes for AzureSignTool-style Key Vault signing. |
 | **`docs/migration-artifact-signing.md`** | Migration notes for Azure Artifact Signing / Trusted Signing. |
 | **`docs/ml-dsa-authenticode.md`** | Pure ML-DSA-44/65/87 (FIPS 204) Authenticode: RFC 9881/9882 encodings, key/PFX formats, Windows interop, unsupported paths (XMLDSig, remote signers). |
-| **`docs/composite-ml-dsa-authenticode.md`** | Composite ML-DSA (RFC 10073 / RFC 10082) Authenticode: supported ML-DSA + RSA/ECDSA algorithms, digest rule, key formats, Windows 26200 interop, picky-rs git patch. |
+| **`docs/composite-ml-dsa-authenticode.md`** | Composite ML-DSA (RFC 10073 / RFC 10082) Authenticode: supported ML-DSA + RSA/ECDSA algorithms, digest rule, key formats, Windows 26200 interop. |
 | **`docs/artifact-signing-validation.md`** | Artifact Signing verification: publisher ID (certificate profile EKU) encoding, pinned Microsoft root CAs, validation algorithm. |
 | **`docs/roadmap-authenticode-linux.md`** | Unix/portable subset and **`psign-tool portable`**. |
 | **`docs/authenticode-trust-stack.md`** | Portable trust crate split (picky vs digest vs CMS). |
