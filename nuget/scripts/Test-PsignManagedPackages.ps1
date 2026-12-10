@@ -65,6 +65,14 @@ try {
                 'Devolutions.Psign.Signing.Zip.ZipAuthenticodeSigner'
             )
         }
+        @{
+            Name = 'websign-consumer'
+            PackageId = 'Devolutions.Psign.WebSign'
+            Types = @(
+                'Devolutions.Psign.WebSign.WebSignSigner'
+                'Devolutions.Psign.WebSign.WebSignFormat'
+            )
+        }
     )
 
     foreach ($item in $consumers) {
@@ -102,9 +110,17 @@ $types
                 throw 'The validation-only Core consumer unexpectedly resolved the Signing package.'
             }
         }
+
+        if ($item.PackageId -eq 'Devolutions.Psign.WebSign') {
+            $assetsPath = Join-Path (Join-Path $consumer 'obj') 'project.assets.json'
+            $assets = Get-Content -LiteralPath $assetsPath -Raw | ConvertFrom-Json
+            if ($assets.libraries.PSObject.Properties.Name -contains "Devolutions.Psign.Signing/$Version") {
+                throw 'The WebSign consumer unexpectedly resolved the Signing package.'
+            }
+        }
     }
 
-    Write-Host "Managed NuGet packages $Version passed validation-only and signing consumer smoke tests."
+    Write-Host "Managed NuGet packages $Version passed validation-only, signing and WebSign consumer smoke tests."
 }
 finally {
     $env:NUGET_PACKAGES = $originalPackages

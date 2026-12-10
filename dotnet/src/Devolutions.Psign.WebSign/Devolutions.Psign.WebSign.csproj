@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFrameworks>net8.0;net10.0</TargetFrameworks>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <!-- NativeAOT / trimming safe: enables the trim, AOT and single-file analyzers. -->
+    <IsAotCompatible>true</IsAotCompatible>
+    <IsPackable>true</IsPackable>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);CS1591</NoWarn>
+    <AssemblyName>Devolutions.Psign.WebSign</AssemblyName>
+    <RootNamespace>Devolutions.Psign.WebSign</RootNamespace>
+    <PackageId>Devolutions.Psign.WebSign</PackageId>
+    <PackageTags>$(PackageTags);websign;ed25519</PackageTags>
+    <Description>Pure C# WebSign compatible with psign: Ed25519 PE signatures bound to a domain key record (https://&lt;domain&gt;/.well-known/webkeys/v1/&lt;kid&gt;). Signing, offline and online verification, removal, JWK and key-record handling, and a managed strict Ed25519 implementation.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Devolutions.Psign.Core\Devolutions.Psign.Core.csproj" />
+  </ItemGroup>
+
+</Project>

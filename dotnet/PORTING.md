@@ -9,6 +9,7 @@ the port consistent across contributors.
 |---------|----------|---------------|
 | `Devolutions.Psign.Core` | Format parsing, SIP digest recomputation, signature *extraction*, portable trust (anchors, chain building, AuthRoot CTL / CAB cache, RFC 3161 validation, revocation / online fetch, Artifact Signing identity checks), and `trust-verify-*` verifiers for every format. **No** private keys or CMS production. | BCL |
 | `Devolutions.Psign.Signing` | CMS / PKCS#7 producers (`Cms/Pkcs7Builder.cs`), format signers, timestamp clients, remote signers (Azure Key Vault, Azure Artifact Signing), key / PFX / cert-store loading, test PKI generation, signature removal, `code` orchestration. | Core |
+| `Devolutions.Psign.WebSign` | WebSign (port of the Rust `psign-websign` crate): managed strict Ed25519, payload / carrier format, signing keys, PE signing and verification, key records and the HTTPS key-record fetch. Does not reference Signing. | Core |
 | `Devolutions.Psign.Cli` | `psign-tool` (managed) — argv-compatible with the Rust `psign-tool` portable surface. | all |
 | `Devolutions.Psign.Server` | `psign-server` (managed) — port of `src/bin/psign-server.rs`: raw `Socket` HTTP/1.1, clap-compatible CLI, x509-cert builder / serde_json / base64 emulation for byte-identical deterministic output. | Core |
 | `Devolutions.Psign.DepGraph` | `psign-depgraph` (managed, not packed) — port of `src/bin/depgraph.rs`; PE imports via `Core/Pe/PeImports` (goblin semantics). | Core |
@@ -59,6 +60,16 @@ files 1:1 (for example `msi_digest.rs` → `Core/Msi/MsiDigest.cs`).
     pure and composite ML-DSA.
   - `CmsSignerKeyKind.CompositeMlDsa` counts as ML-DSA (`IsMlDsa()`). `VerifyMlDsaSignature` requires the composite
     pre-hash as the CMS `digestAlgorithm`.
+- WebSign (`Devolutions.Psign.WebSign`, Rust `psign-websign`, see `docs/websign.md`):
+  - `Ed25519` is the managed RFC 8032 primitive (the BCL has none): seed keygen, deterministic `Sign`, and a `Verify`
+    that applies the `ed25519-dalek` `verify_strict` rules (canonical S, no small-order A or R, exact R match).
+  - `WebSignFormat` mirrors the Rust `format` module (payload, key-domain field, linear PE digest, both carriers,
+    `Embed` / `Remove`, JWK and key-record validation, `InterpretWebKeyResponse`) with the same error texts.
+  - `WebSignSigner` mirrors the Rust `signing` module: `WebSignSigningKey` (private JWK in the reference member order)
+    and the HTTPS key-record fetch (no redirects, 64 KiB cap, optional injected `HttpMessageHandler`; the CLI passes
+    `SigningCommands.HttpHandlerFactory`).
+  - Signatures are deterministic, so `Tests/Cli/WebSignRustDifferentialTests.cs` requires byte-identical signed images
+    from both CLIs. Unit tests live in `Tests/WebSign`.
 - `Pe/PeFile` (offsets, sections, cert table, Authenticode digest ranges), `Pe/PeAuthenticode` (digest, consistency, nth PKCS#7), `Pe/PeEmbed` (checksum, `WIN_CERTIFICATE`, prepare/append/replace/remove).
 - ZIP (Rust `zip` 0.6.6 + `miniz_oxide` 0.8.9 emulation, all under `Core/Zip`): `ZipCrateArchive` / `ZipCrateEntry` /
   `ZipFormatException` (reader: `ByName` / `RequireByName` for metadata, `ByIndex` / `OpenByName` / `TryOpenByName` for

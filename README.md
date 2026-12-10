@@ -9,7 +9,8 @@ Canonical repository: <https://github.com/Devolutions/psign>.
 psign is dual-language: besides the Rust implementation, [`dotnet/`](dotnet/README.md) contains a pure C#
 implementation of the whole portable stack (digests, verification, trust, signing, remote signers, and the managed
 `psign-tool` CLI), published as NuGet packages. The `Devolutions.Psign.Core` package contains digest and verification
-capabilities without signing code; `Devolutions.Psign.Signing` adds signing and depends on Core. The C# code is tested
+capabilities without signing code; `Devolutions.Psign.Signing` adds signing and depends on Core; `Devolutions.Psign.WebSign`
+(like the Rust `psign-websign` crate) holds [WebSign](docs/websign.md) signing and verification. The C# code is tested
 byte-for-byte against the Rust tool.
 
 ## CLI surface
@@ -79,9 +80,9 @@ The package is built from native `psign-tool` artifacts for `win-x64`, `win-arm6
 
 Before dispatching the release workflow, run `pwsh ./scripts/bump-version.ps1 -Version <version>` and commit the updated files, including `Cargo.lock`. The release preflight runs the same script with `-Check` and rejects a version mismatch in any of those files.
 
-The bump script first runs `scripts/check-semver.ps1`, which requires [`cargo-semver-checks`](https://github.com/obi1kenobi/cargo-semver-checks) (`cargo install cargo-semver-checks --locked`) and the .NET SDK. It compares each published crate (`psign-core`, `psign-signing`) with the previous `vX.Y.Z` release tag, and each managed NuGet library (`Devolutions.Psign.Core`, `Devolutions.Psign.Signing`) with the previous release on nuget.org using .NET SDK package validation. It refuses a version whose bump is too small for the API changes, following Cargo SemVer (for `0.y.z`, a `y` bump is breaking). For NuGet packages, removed or changed APIs need a breaking bump and additions need a minor bump. Crates and packages absent from the previous release are skipped. `Devolutions.Psign.Tool` wraps the native CLI and has no managed API to check. Run `pwsh ./scripts/check-semver.ps1 -Suggest` to print the smallest allowed version. The release preflight runs the same check.
+The bump script first runs `scripts/check-semver.ps1`, which requires [`cargo-semver-checks`](https://github.com/obi1kenobi/cargo-semver-checks) (`cargo install cargo-semver-checks --locked`) and the .NET SDK. It compares each published crate (`psign-core`, `psign-signing`, `psign-websign`) with the previous `vX.Y.Z` release tag, and each managed NuGet library (`Devolutions.Psign.Core`, `Devolutions.Psign.Signing`, `Devolutions.Psign.WebSign`) with the previous release on nuget.org using .NET SDK package validation. It refuses a version whose bump is too small for the API changes, following Cargo SemVer (for `0.y.z`, a `y` bump is breaking). For NuGet packages, removed or changed APIs need a breaking bump and additions need a minor bump. Crates and packages absent from the previous release are skipped. `Devolutions.Psign.Tool` wraps the native CLI and has no managed API to check. Run `pwsh ./scripts/check-semver.ps1 -Suggest` to print the smallest allowed version. The release preflight runs the same check.
 
-After merging, dispatch the release workflow on `master` with `publish_nuget=true`, `publish_crates=true`, and `dry_run_nuget=false` to publish the native tool, the managed `Core` and `Signing` NuGet packages, and the `psign-core` and `psign-signing` crates to crates.io. The managed `Cli`, `Server`, and separate `Verification` packages and the internal `psign` / `psign-ffi` crates are not published. The defaults are a dry run with publishing disabled. The `publish-prod` environment requires approval: its NuGet trusted-publishing policy for `release.yml` must allow both new packages and new versions for `Devolutions.Psign.*` under the publishing owner, and crates.io trusted publishing for `release.yml` (environment `publish-prod`) must be configured on both `psign-core` and `psign-signing` (or a `CARGO_REGISTRY_TOKEN` secret supplied in `publish-prod` for initial crate creation).
+After merging, dispatch the release workflow on `master` with `publish_nuget=true`, `publish_crates=true`, and `dry_run_nuget=false` to publish the native tool, the managed `Core`, `Signing` and `WebSign` NuGet packages, and the `psign-core`, `psign-signing` and `psign-websign` crates to crates.io. The managed `Cli`, `Server`, and separate `Verification` packages and the internal `psign` / `psign-ffi` crates are not published. The defaults are a dry run with publishing disabled. The `publish-prod` environment requires approval: its NuGet trusted-publishing policy for `release.yml` must allow both new packages and new versions for `Devolutions.Psign.*` under the publishing owner, and crates.io trusted publishing for `release.yml` (environment `publish-prod`) must be configured on `psign-core`, `psign-signing` and `psign-websign` (or a `CARGO_REGISTRY_TOKEN` secret supplied in `publish-prod` for initial crate creation).
 
 ## Linux / portable tooling
 
@@ -175,8 +176,8 @@ cargo build -p psign --bin psign-tool --locked
 # Optional portable REST helpers (Linux/macOS):
 # cargo build -p psign --bin psign-tool --locked --features artifact-signing-rest
 # cargo build -p psign --bin psign-tool --locked --features azure-kv-sign
-cargo test -p psign-core -p psign-signing -p psign-ffi -p psign --locked
-cargo check -p psign-core -p psign-signing -p psign-ffi --all-features --locked
+cargo test -p psign-core -p psign-signing -p psign-websign -p psign-ffi -p psign --locked
+cargo check -p psign-core -p psign-signing -p psign-websign -p psign-ffi --all-features --locked
 ```
 
 Unix CI (`ci-unix`) runs **`cargo fmt`**, strict **`clippy -D warnings`** on portable / REST crates plus the **`psign` library**, and the digest CLI tests. Local mirror (bash): **`scripts/linux-portable-validation.sh`** from the repo root.

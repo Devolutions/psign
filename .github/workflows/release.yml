@@ -13,7 +13,7 @@ on:
         default: false
         type: boolean
       publish_crates:
-        description: Publish psign-core and psign-signing to crates.io
+        description: Publish psign-core, psign-signing and psign-websign to crates.io
         required: false
         default: false
         type: boolean
@@ -631,6 +631,7 @@ jobs:
           path: |
             dist/managed/Devolutions.Psign.Core.*.nupkg
             dist/managed/Devolutions.Psign.Signing.*.nupkg
+            dist/managed/Devolutions.Psign.WebSign.*.nupkg
           if-no-files-found: error
 
   pack_powershell_module:
@@ -1010,11 +1011,11 @@ jobs:
 
       - name: Verify crate packaging (dry run)
         if: steps.publish_mode.outputs.dry_run == 'true'
-        run: cargo publish --dry-run --locked -p psign-core -p psign-signing
+        run: cargo publish --dry-run --locked -p psign-core -p psign-signing -p psign-websign
 
       - name: Verify crate packaging
         if: steps.publish_mode.outputs.dry_run != 'true'
-        run: cargo package --locked -p psign-core -p psign-signing
+        run: cargo package --locked -p psign-core -p psign-signing -p psign-websign
 
       - name: crates.io login (OIDC)
         if: steps.publish_mode.outputs.dry_run != 'true' && steps.publish_mode.outputs.has_registry_token != 'true'
@@ -1034,7 +1035,7 @@ jobs:
           }
 
           $version = $tag.Substring(1)
-          $crates = @('psign-core', 'psign-signing')
+          $crates = @('psign-core', 'psign-signing', 'psign-websign')
           $toPublish = @()
 
           foreach ($crate in $crates) {

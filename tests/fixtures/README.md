@@ -60,6 +60,9 @@ Composite ML-DSA test vectors live under `tests/fixtures/composite-ml-dsa/`. `rf
 official RFC 10073 Appendix E vectors for all 18 composite algorithms: keys, self-signed certificates and signatures.
 See its `README.md` for the source and license. Composite Authenticode tests generate their PKI at run time.
 
+WebSign interop fixtures (a PE signed by the reference `websign-pe` tool and its published key record) live under
+`tests/fixtures/websign/`. See its `README.md` and [`docs/websign.md`](../../docs/websign.md).
+
 MSIX/AppX edge-case fixtures live under `tests/fixtures/msix-edge-cases/`:
 
 - `unsigned/` and `signed/` cover SHA-384 and SHA-512 block maps, `/nc` stored

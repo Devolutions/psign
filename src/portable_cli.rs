@@ -2183,6 +2183,18 @@ enum Command {
     },
     /// Require embedded PKCS#7; compare indirect digest to Rust PE recomputation for each Authenticode cert.
     VerifyPe { path: PathBuf },
+    /// WebSign: generate an Ed25519 key pair as private/public JWK files.
+    WebsignKeygen(crate::portable_websign::WebsignKeygenArgs),
+    /// WebSign: build the key record served at `https://<domain>/.well-known/webkeys/v1/<kid>`.
+    WebsignWebkey(crate::portable_websign::WebsignWebkeyArgs),
+    /// WebSign: Ed25519-sign a PE image digest bound to a key domain (keeps Authenticode valid).
+    WebsignSign(crate::portable_websign::WebsignSignArgs),
+    /// WebSign: print the embedded payload (carrier, signature, kid, key domain, key-record URL).
+    WebsignInspect(crate::portable_websign::WebsignInspectArgs),
+    /// WebSign: verify against a JWK / key record, or fetch the key record over HTTPS (`--online`).
+    WebsignVerify(crate::portable_websign::WebsignVerifyArgs),
+    /// WebSign: remove the payload (carrier entry or SignerInfo attribute), keeping Authenticode.
+    WebsignRemove(crate::portable_websign::WebsignRemoveArgs),
     /// Verify PE Authenticode **trust**: PKCS#7 CMS validation + certificate chain to portable anchors (no OS store).
     ///
     /// Uses the automatic Microsoft AuthRoot CAB cache when no replacing anchors are supplied. Supply **`--anchor-dir`** (Phase A: `.crt`/`.cer`/`.pem`) and/or **`--authroot-cab`** (extract certs + CTL thumbs from AuthRoot-style CAB `.stl` payloads) for explicit trust inputs, or **`--additional-trusted-ca`** to augment the selected trust set. **`verify-pe`** remains digest-only; this subcommand adds chain + policy checks.
@@ -4653,6 +4665,12 @@ where
                 ));
             }
         }
+        Command::WebsignKeygen(args) => crate::portable_websign::run_keygen(args)?,
+        Command::WebsignWebkey(args) => crate::portable_websign::run_webkey(args)?,
+        Command::WebsignSign(args) => crate::portable_websign::run_sign(args)?,
+        Command::WebsignInspect(args) => crate::portable_websign::run_inspect(args)?,
+        Command::WebsignVerify(args) => crate::portable_websign::run_verify(args)?,
+        Command::WebsignRemove(args) => crate::portable_websign::run_remove(args)?,
         Command::VerifyPe { path } => {
             let bytes = std::fs::read(&path).with_context(|| format!("read {}", path.display()))?;
             verify_pe::verify_pe_authenticode_digest_consistency(&bytes)

@@ -17,6 +17,7 @@ internal static class PortableCli
         VsixCommands.Register(portable);
         ClickOnceCommands.Register(portable);
         SigningCommands.Register(portable);
+        WebSignCommands.Register(portable);
         return portable;
     }
 }

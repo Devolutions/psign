@@ -106,7 +106,7 @@ function Update-WorkspaceCargoVersion {
             "$($match.Groups[1].Value)$Version$($match.Groups[3].Value)"
         }
 
-    foreach ($dep in @('psign-core', 'psign-signing')) {
+    foreach ($dep in @('psign-core', 'psign-signing', 'psign-websign')) {
         $escaped = [regex]::Escape($dep)
         Update-RequiredRegex `
             -Path $Path `

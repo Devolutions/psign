@@ -13,6 +13,7 @@ The Rust implementation remains the reference: the C# port is tested differentia
 |---------|------------|------------|
 | `Devolutions.Psign.Core` | Format parsing and SIP digest recomputation; **signature validation only** with explicit trust anchors or Microsoft AuthRoot, RFC 3161 and revocation checks, Artifact Signing identity checks, and per-format trust verifiers. Contains no signing code or private-key handling. | BCL only |
 | `Devolutions.Psign.Signing` | Portable signing compatible with psign: CMS / PKCS#7 producers, per-format signers and embedding, RFC 3161 timestamp client, Azure Key Vault and Azure Artifact Signing remote signers, PFX / PEM / DER key loading, portable certificate store, test PKI generation, signature removal, `code` orchestration. | Core |
+| `Devolutions.Psign.WebSign` | [WebSign](../docs/websign.md): Ed25519 PE signatures bound to a domain key record. Signing, offline and online verification, removal, JWK and key-record handling, managed strict Ed25519. Mirrors the Rust `psign-websign` crate. | Core |
 | `Devolutions.Psign.Cli` | The managed `psign-tool` dotnet tool (portable backend only). | all |
 | `Devolutions.Psign.Server` | The managed `psign-server` dotnet tool: local loopback test services (RFC 3161 TSA, code-signing PKI with AIA / CRL / OCSP, Azure Key Vault-compatible signing, Azure Artifact Signing / Trusted Signing data plane). | Core |
 
@@ -21,8 +22,9 @@ dependency graph generator used by the parity harness (`parity-output/binary-man
 `parity-output/dependency-graph.json`).
 
 A validation-only consumer references just `Devolutions.Psign.Core`; it does not bring in signing code. A signing
-consumer references `Devolutions.Psign.Signing`, which brings Core transitively. The release workflow packs and
-smoke-tests these two library packages, attaches them to the GitHub release, and publishes them to NuGet.org when
+consumer references `Devolutions.Psign.Signing`, which brings Core transitively. A WebSign consumer references
+`Devolutions.Psign.WebSign`, which brings Core but not Signing. The release workflow packs and smoke-tests these three
+library packages, attaches them to the GitHub release, and publishes them to NuGet.org when
 NuGet publishing is enabled.
 
 ## Layout
@@ -35,6 +37,7 @@ dotnet/
   src/
     Devolutions.Psign.Core/
     Devolutions.Psign.Signing/
+    Devolutions.Psign.WebSign/
     Devolutions.Psign.Cli/          # psign-tool (managed)
     Devolutions.Psign.Server/       # psign-server (managed local test services)
     Devolutions.Psign.DepGraph/     # psign-depgraph (managed binary manifest / dependency graph generator)

@@ -8,7 +8,7 @@ Finds the previous release tag (highest stable vX.Y.Z tag lower than -Version), 
 Cargo SemVer release type of the bump (0.y.z: a y bump is breaking), and runs
 `cargo semver-checks` on every publishable workspace crate.
 
-The managed NuGet libraries (Devolutions.Psign.Core, Devolutions.Psign.Signing) follow the same
+The managed NuGet libraries (Devolutions.Psign.Core, Devolutions.Psign.Signing, Devolutions.Psign.WebSign) follow the same
 rules: they are packed with .NET SDK package validation against the previous release on
 nuget.org. Removed or changed APIs require a major release; additions require a minor release.
 
@@ -154,7 +154,7 @@ function Invoke-SemverChecks {
 $releaseTypeRank = @{ patch = 0; minor = 1; major = 2 }
 
 # Managed libraries published to nuget.org. Devolutions.Psign.Tool wraps the native CLI and has no managed API.
-$dotnetPackages = @('Devolutions.Psign.Core', 'Devolutions.Psign.Signing')
+$dotnetPackages = @('Devolutions.Psign.Core', 'Devolutions.Psign.Signing', 'Devolutions.Psign.WebSign')
 
 function Test-NuGetPackageVersion {
     param(

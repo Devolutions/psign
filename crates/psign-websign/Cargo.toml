@@ -1,0 +1,25 @@
+[package]
+name = "psign-websign"
+version.workspace = true
+edition.workspace = true
+description = "Portable WebSign (Ed25519 PE signatures bound to a domain key record): signing, verification and key records"
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = ["http"]
+## HTTPS retrieval of key records (`https://<domain>/.well-known/webkeys/v1/<kid>`).
+http = ["dep:reqwest"]
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+ed25519-dalek = "3"
+rand = "0.8"
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls"], optional = true }
+serde_json = "1"
+sha2 = "0.10"
+zeroize = "1"
+
+[dev-dependencies]
+mockito = "1.6"

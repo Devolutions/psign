@@ -14,6 +14,7 @@ pub mod native_argv;
 pub mod portable_cli;
 pub mod portable_remove;
 pub mod portable_sign;
+pub mod portable_websign;
 pub mod rdp;
 pub mod response_argv;
 pub mod signing_provider;

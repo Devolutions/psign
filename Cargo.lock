@@ -2182,6 +2182,7 @@ dependencies = [
  "predicates",
  "psign-core",
  "psign-signing",
+ "psign-websign",
  "rand 0.8.6",
  "rayon",
  "reqwest",
@@ -2195,6 +2196,7 @@ dependencies = [
  "windows",
  "winresource",
  "x509-cert",
+ "zeroize",
  "zip",
 ]
 
@@ -2282,6 +2284,21 @@ dependencies = [
  "x509-cert",
  "zeroize",
  "zip",
+]
+
+[[package]]
+name = "psign-websign"
+version = "0.11.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "ed25519-dalek",
+ "mockito",
+ "rand 0.8.6",
+ "reqwest",
+ "serde_json",
+ "sha2 0.10.9",
+ "zeroize",
 ]
 
 [[package]]

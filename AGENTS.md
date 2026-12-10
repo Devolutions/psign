@@ -13,10 +13,11 @@ Canonical repository: <https://github.com/Devolutions/psign>.
 | Root package (unified CLI + lib) | `Cargo.toml` (package **`psign`**, `publish = false`) | **`psign-tool`** dispatches to Win32 code on Windows or portable Rust paths via `--mode` and `src/portable_cli.rs`; **`windows`** crate feature deps stay under **`cfg(windows)`**. |
 | Portable core library | `crates/psign-core` (published crate **`psign-core`**) | Mirrors `Devolutions.Psign.Core`: SIP/format digests, OPC/VSIX/NuGet primitives, CMS/PKCS#7 inspection, and portable Authenticode / Artifact Signing / MSIX trust verification — no `reqwest` or signing-provider code. |
 | Portable signing library | `crates/psign-signing` (published crate **`psign-signing`**) | Mirrors `Devolutions.Psign.Signing`: builds on `psign-core` with portable signing/embedding, PKCS#12/cert-store loading, test PKI, and feature-gated `timestamp-http`, `azure-kv`, and `artifact-signing` REST clients. |
+| WebSign library | `crates/psign-websign` (published crate **`psign-websign`**) | Mirrors `Devolutions.Psign.WebSign`: self-contained WebSign (Ed25519 PE signatures bound to a domain key record) format, signing, offline verification, and the feature-gated `http` key-record fetch; no dependency on the other crates. |
 | Portable C FFI | `crates/psign-ffi` (`publish = false`) | Thin JSON C ABI `cdylib` (`psign_ffi`) over `psign-signing` used by C# differential tests. |
 | Win32 implementation | `src/win/` | Verify, sign, timestamp, catalog, detached PKCS#7, etc. |
 | argv / response files | `src/native_argv.rs`, `src/response_argv.rs` | Shared by unified CLI and portable-mode builds. |
-| C# implementation | `dotnet/` (`Devolutions.Psign.slnx`) | `Devolutions.Psign.Core` (formats, digests, CMS read model, verification), `Devolutions.Psign.Signing`, `Devolutions.Psign.Cli` (managed `psign-tool`), `Devolutions.Psign.Tests` (xUnit + Rust differential tests). `dotnet/Devolutions.Psign.PowerShell` (the `Devolutions.Psign` PowerShell module, built by `PowerShell/build.ps1`) runs on `Devolutions.Psign.Signing` with no native library. |
+| C# implementation | `dotnet/` (`Devolutions.Psign.slnx`) | `Devolutions.Psign.Core` (formats, digests, CMS read model, verification), `Devolutions.Psign.Signing`, `Devolutions.Psign.WebSign`, `Devolutions.Psign.Cli` (managed `psign-tool`), `Devolutions.Psign.Tests` (xUnit + Rust differential tests). `dotnet/Devolutions.Psign.PowerShell` (the `Devolutions.Psign` PowerShell module, built by `PowerShell/build.ps1`) runs on `Devolutions.Psign.Signing` with no native library. |
 | CI / parity scripts | `scripts/`, `.github/workflows/` | Windows parity harnesses, Unix portable validation, corpus builders, and dependency graph generation. |
 
 **Important:** **`default-members`** include the root **`psign`** package plus all workspace crates under **`crates/`**. A bare **`cargo build`** at the repo root builds the unified **`psign-tool`** executable from **`src/main.rs`**; portable functionality is invoked through **`psign-tool portable ...`**.
@@ -41,7 +42,7 @@ dotnet test dotnet/src/Devolutions.Psign.Tests
 
 The differential tests use `target/debug/psign-tool` (or `PSIGN_RUST_TOOL`); tests that compare against the Rust FFI need `PSIGN_RUST_FFI` pointing at a `psign_ffi` library built with `cargo build -p psign-ffi --features "azure-kv artifact-signing"`. Missing tools make those tests skip.
 
-On Linux/macOS, match **`ci-unix`** by running **`bash scripts/linux-portable-validation.sh`**. It covers fmt check, metadata **`--locked`**, strict clippy for `psign-core`, `psign-signing` (minimal and all features), `psign-ffi`, and `psign`, unit/integration tests, **`cli_pe_digest`**, and **`psign --lib`**.
+On Linux/macOS, match **`ci-unix`** by running **`bash scripts/linux-portable-validation.sh`**. It covers fmt check, metadata **`--locked`**, strict clippy for `psign-core`, `psign-signing` (minimal and all features), `psign-websign` (with and without `http`), `psign-ffi`, and `psign`, unit/integration tests, **`cli_pe_digest`**, and **`psign --lib`**.
 
 **Windows-only parity** (when changing verify/sign/timestamp behavior): build **`psign`** and run **`scripts/run-parity-diff.ps1`** or **`scripts/ci/run-exhaustive-parity-ci.ps1`** with env vars described in **`docs/ci-parity.md`**.
 
@@ -62,6 +63,7 @@ On Linux/macOS, match **`ci-unix`** by running **`bash scripts/linux-portable-va
 | **`docs/migration-artifact-signing.md`** | Migration notes for Azure Artifact Signing / Trusted Signing. |
 | **`docs/ml-dsa-authenticode.md`** | Pure ML-DSA-44/65/87 (FIPS 204) Authenticode: RFC 9881/9882 encodings, key/PFX formats, Windows interop, unsupported paths (XMLDSig, remote signers). |
 | **`docs/composite-ml-dsa-authenticode.md`** | Composite ML-DSA (RFC 10073 / RFC 10082) Authenticode: supported ML-DSA + RSA/ECDSA algorithms, digest rule, key formats, Windows 26200 interop. |
+| **`docs/websign.md`** | WebSign (Ed25519 PE signatures bound to a domain key record): `websign-*` commands, payload and carriers, key records, online verification, ordering with Authenticode. |
 | **`docs/artifact-signing-validation.md`** | Artifact Signing verification: publisher ID (certificate profile EKU) encoding, pinned Microsoft root CAs, validation algorithm. |
 | **`docs/roadmap-authenticode-linux.md`** | Unix/portable subset and **`psign-tool portable`**. |
 | **`docs/authenticode-trust-stack.md`** | Portable trust crate split (picky vs digest vs CMS). |

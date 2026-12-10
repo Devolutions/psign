@@ -13,7 +13,7 @@ echo "== Cargo.lock =="
 cargo metadata --locked --format-version 1 >/dev/null
 
 echo "== clippy portable crates =="
-cargo clippy -p psign-core -p psign-signing -p psign-ffi \
+cargo clippy -p psign-core -p psign-signing -p psign-websign -p psign-ffi \
   --all-targets --locked -- -D warnings
 
 echo "== clippy psign-signing (no-default-features) =="
@@ -21,6 +21,9 @@ cargo clippy -p psign-signing --no-default-features --all-targets --locked -- -D
 
 echo "== clippy psign-signing (all-features) =="
 cargo clippy -p psign-signing --all-features --all-targets --locked -- -D warnings
+
+echo "== clippy psign-websign (no-default-features) =="
+cargo clippy -p psign-websign --no-default-features --all-targets --locked -- -D warnings
 
 echo "== clippy psign lib =="
 cargo clippy -p psign --lib --locked -- -D warnings
@@ -31,6 +34,11 @@ cargo test -p psign-core --locked
 echo "== unit & integration tests: psign-signing (no-default-features & all-features) =="
 cargo test -p psign-signing --no-default-features --locked
 cargo test -p psign-signing --all-features --locked
+
+echo "== unit tests: psign-websign (default & no-default-features) =="
+cargo test -p psign-websign --locked
+cargo test -p psign-websign --no-default-features --locked
+cargo test -p psign --test websign --locked
 
 echo "== unit tests: psign-ffi =="
 cargo test -p psign-ffi --all-features --locked

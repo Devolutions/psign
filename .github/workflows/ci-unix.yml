@@ -36,8 +36,11 @@ jobs:
       - name: Cache cargo artifacts
         uses: Swatinem/rust-cache@v2.9.1
 
-      - name: clippy (portable core + signing + FFI crates)
-        run: cargo clippy -p psign-core -p psign-signing -p psign-ffi --all-targets --locked -- -D warnings
+      - name: clippy (portable core + signing + WebSign + FFI crates)
+        run: cargo clippy -p psign-core -p psign-signing -p psign-websign -p psign-ffi --all-targets --locked -- -D warnings
+
+      - name: clippy (psign-websign without HTTP)
+        run: cargo clippy -p psign-websign --no-default-features --all-targets --locked -- -D warnings
 
       - name: clippy (psign-signing minimal features)
         run: cargo clippy -p psign-signing --no-default-features --all-targets --locked -- -D warnings
@@ -68,6 +71,12 @@ jobs:
         run: |
           cargo test -p psign-signing --no-default-features --locked
           cargo test -p psign-signing --all-features --locked
+
+      - name: psign-websign tests (with and without HTTP)
+        run: |
+          cargo test -p psign-websign --locked
+          cargo test -p psign-websign --no-default-features --locked
+          cargo test -p psign --test websign --locked
 
       - name: psign-ffi tests (no Win32)
         run: cargo test -p psign-ffi --all-features --locked

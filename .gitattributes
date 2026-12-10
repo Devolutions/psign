@@ -14,6 +14,7 @@ tests/fixtures/rdp/** -text -diff
 tests/fixtures/artifact-signing/** -text
 # ML-DSA Authenticode fixtures (signed scripts, PKCS#8 keys, manifest): byte-exact.
 tests/fixtures/ml-dsa-authenticode/** -text
+tests/fixtures/websign/** -text
 
 # Binary Authenticode fixtures.
 tests/fixtures/**/*.appx binary

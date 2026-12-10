@@ -9,6 +9,7 @@ $version = '0.9.0-test'
 $managedIds = @(
     'Devolutions.Psign.Core'
     'Devolutions.Psign.Signing'
+    'Devolutions.Psign.WebSign'
 )
 $excludedIds = @('Devolutions.Psign.Verification', 'Devolutions.Psign.Cli', 'Devolutions.Psign.Server')
 $rids = @('win-x64', 'win-arm64', 'linux-x64', 'linux-arm64', 'osx-x64', 'osx-arm64', 'any')

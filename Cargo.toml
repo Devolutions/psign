@@ -2,6 +2,7 @@
 members = [
     "crates/psign-core",
     "crates/psign-signing",
+    "crates/psign-websign",
     "crates/psign-ffi",
 ]
 # Bare `cargo build` / `cargo test` at the repo root includes the unified `psign-tool`
@@ -10,6 +11,7 @@ default-members = [
     ".",
     "crates/psign-core",
     "crates/psign-signing",
+    "crates/psign-websign",
     "crates/psign-ffi",
 ]
 resolver = "2"
@@ -23,6 +25,7 @@ repository = "https://github.com/Devolutions/psign"
 [workspace.dependencies]
 psign-core = { path = "crates/psign-core", version = "0.11.0" }
 psign-signing = { path = "crates/psign-signing", version = "0.11.0" }
+psign-websign = { path = "crates/psign-websign", version = "0.11.0" }
 
 [package]
 name = "psign"
@@ -40,6 +43,7 @@ default = [
     "artifact-signing-rest",
     "timestamp-http",
     "timestamp-server",
+    "websign-http",
 ]
 ## Azure Key Vault signing (`AuthenticatorDigestSign` callback + REST); enables Azure-shaped CLI flags on `sign`.
 azure-kv-sign = [
@@ -55,12 +59,17 @@ timestamp-http = [
     "dep:reqwest",
     "psign-signing/timestamp-http",
 ]
+## HTTPS retrieval of WebSign key records for `portable websign-verify --online`.
+websign-http = [
+    "psign-websign/http",
+]
 ## Local RFC 3161 timestamp test server (`psign-server`).
 timestamp-server = ["dep:cms", "dep:der", "dep:rand", "x509-cert/builder"]
 
 [dependencies]
 psign-core = { workspace = true }
 psign-signing = { workspace = true, default-features = false }
+psign-websign = { workspace = true, default-features = false }
 anyhow = "1"
 cfb = "0.14"
 clap = { version = "4", features = ["derive"] }
@@ -79,6 +88,7 @@ rayon = "1.10"
 rsa = { version = "0.9.10", features = ["sha2"] }
 x509-cert = "0.2.5"
 zip = { version = "0.6.6", default-features = false, features = ["deflate"] }
+zeroize = "1"
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "rustls"], optional = true }
 
 [target.'cfg(windows)'.dependencies]

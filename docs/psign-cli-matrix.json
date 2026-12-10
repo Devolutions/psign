@@ -255,6 +255,12 @@
     "commands": [
       {"name": "pe-digest", "maps_to_native_concept": "PE SIP image hash (algorithm-selectable)"},
       {"name": "verify-pe", "maps_to_native_concept": "Consistency check after conceptual WinTrust success — similar to `psign-tool verify --rust-sip-pe-digest-check`"},
+      {"name": "websign-keygen", "maps_to_native_concept": "No native equivalent — WebSign Ed25519 key pair as private/public JWKs (RFC 8037 `OKP`/`Ed25519`, `kid` = RFC 7638 thumbprint); see `docs/websign.md`"},
+      {"name": "websign-webkey", "maps_to_native_concept": "No native equivalent — WebSign key record JSON for `https://<domain>/.well-known/webkeys/v1/<kid>` (`--state active|revoked`, `--revoked-at`, `--revocation-reason`, `--description`)"},
+      {"name": "websign-sign", "maps_to_native_concept": "No native equivalent — WebSign Ed25519 signature over the linear SHA-256 PE digest and the key domain; unsigned PEs get a `WIN_CERTIFICATE` (0x0300/0x0010) entry, Authenticode-signed PEs an unauthenticated attribute (OID 1.3.6.1.4.1.66218.1.1) in the first SignerInfo; `--key-jwk`, `--key-raw` or `--ephemeral`"},
+      {"name": "websign-inspect", "maps_to_native_concept": "No native equivalent — print the embedded WebSign payload (carrier, signature, kid, key domain, key record URL); `--json`"},
+      {"name": "websign-verify", "maps_to_native_concept": "No native equivalent — verify WebSign against a public/private JWK or an active key record (`--key-jwk`), or fetch the key record over HTTPS (`--online`, feature `websign-http`)"},
+      {"name": "websign-remove", "maps_to_native_concept": "No native equivalent — strip WebSign carriers (entry or SignerInfo attribute) leaving any Authenticode signature intact"},
       {"name": "trust-verify-pe", "maps_to_native_concept": "Explicit-anchor PKCS#7 trust + picky chain + PE digest (not WinTrust); optional `--as-of YYYY-MM-DD` for expired fixtures; `--artifact-signing`, `--artifact-signing-publisher-id`, `--artifact-signing-private-trust-root`, `--artifact-signing-allow-missing-timestamp` (shared by every `trust-verify-*`) swap the anchors for the pinned Azure Artifact Signing policy"},
       {"name": "artifact-signing-publisher-id", "maps_to_native_concept": "Extract Azure Artifact Signing publisher ID (certificate profile identity EKU `1.3.6.1.4.1.311.97.*`) from PE / PKCS#7 / certificate as JSON, or only the ID with `--format publisher-id` (no trust decision)"},
       {"name": "trust-verify-cab", "maps_to_native_concept": "`verify-cab` digest consistency then same trust stack as PE"},

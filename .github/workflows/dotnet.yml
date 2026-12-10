@@ -121,4 +121,5 @@ jobs:
           path: |
             dotnet/artifacts/Devolutions.Psign.Core.*.nupkg
             dotnet/artifacts/Devolutions.Psign.Signing.*.nupkg
+            dotnet/artifacts/Devolutions.Psign.WebSign.*.nupkg
           if-no-files-found: error
