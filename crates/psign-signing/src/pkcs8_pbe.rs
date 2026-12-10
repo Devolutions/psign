@@ -334,7 +334,11 @@ mod tests {
         let enc = encrypt_private_key_info_pbes2_aes256(&plain, "pässwörd").unwrap();
         let dec = decrypt_encrypted_private_key_info(&enc, "pässwörd").unwrap();
         assert_eq!(dec.as_slice(), plain.as_slice());
-        assert!(decrypt_encrypted_private_key_info(&enc, "wrong").is_err());
+        // The salt and IV are random, so a wrong password yields valid-looking PKCS#7 padding
+        // about once in 256 runs; CBC decryption alone cannot always reject it. What is
+        // guaranteed is that the wrong password never recovers the plaintext.
+        let wrong = decrypt_encrypted_private_key_info(&enc, "wrong");
+        assert!(wrong.is_err() || wrong.unwrap().as_slice() != plain.as_slice());
     }
 
     #[test]
