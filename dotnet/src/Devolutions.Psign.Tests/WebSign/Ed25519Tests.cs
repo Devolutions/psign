@@ -131,5 +131,36 @@ public class Ed25519Tests
         var seed = new byte[32];
         var signature = Ed25519.Sign(seed, []);
         Assert.False(Ed25519.Verify(invalid, [], signature));
+        Assert.False(Ed25519.IsValidPublicKey(invalid));
+    }
+
+    /// <summary>Same cases as Rust <c>public_keys_must_be_canonical_curve_points</c>.</summary>
+    [Fact]
+    public void PublicKeysMustBeCanonicalCurvePoints()
+    {
+        Assert.True(Ed25519.IsValidPublicKey(Ed25519.PublicKeyFromSeed(Enumerable.Repeat((byte)7, 32).ToArray())));
+        Assert.False(Ed25519.IsValidPublicKey(new byte[31]));
+
+        // y = p (non-canonical 0) is rejected; canonical y = 0 is a curve point.
+        var yIsP = Enumerable.Repeat((byte)0xFF, 32).ToArray();
+        yIsP[0] = 0xED;
+        yIsP[31] = 0x7F;
+        Assert.False(Ed25519.IsValidPublicKey(yIsP));
+        var key = new byte[32];
+        Assert.True(Ed25519.IsValidPublicKey(key));
+
+        // x = 0 with the sign bit set (y = 1 and y = p - 1).
+        key[0] = 1;
+        Assert.True(Ed25519.IsValidPublicKey(key));
+        key[31] = 0x80;
+        Assert.False(Ed25519.IsValidPublicKey(key));
+        var minusOne = Enumerable.Repeat((byte)0xFF, 32).ToArray();
+        minusOne[0] = 0xEC;
+        Assert.False(Ed25519.IsValidPublicKey(minusOne));
+        minusOne[31] = 0x7F;
+        Assert.True(Ed25519.IsValidPublicKey(minusOne));
+
+        // Verification refuses the non-canonical encoding as a public key.
+        Assert.False(Ed25519.Verify(yIsP, [], Ed25519.Sign(new byte[32], [])));
     }
 }

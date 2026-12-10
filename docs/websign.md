@@ -64,7 +64,9 @@ Keys are Ed25519 ([RFC 8032](https://www.rfc-editor.org/rfc/rfc8032)) in JWK for
 ([RFC 8037](https://www.rfc-editor.org/rfc/rfc8037)): `{"kty":"OKP","crv":"Ed25519","x":"<base64url>","kid":"<kid>"}`.
 The **kid** is the base64url [RFC 7638](https://www.rfc-editor.org/rfc/rfc7638) SHA-256 thumbprint of
 `{"crv":"Ed25519","kty":"OKP","x":"..."}`. JWKs must contain exactly these members (plus `d` for a private key), and
-`kid` must equal the computed thumbprint. Base64url is unpadded and canonical.
+`kid` must equal the computed thumbprint. Base64url is unpadded and canonical. `x` must be a canonical
+[RFC 8032 §5.1.3](https://www.rfc-editor.org/rfc/rfc8032#section-5.1.3) point encoding (`y < p`, no `x = 0` with the
+sign bit set) of a point on the curve, so one key has exactly one kid.
 
 ### Key domain
 
@@ -78,7 +80,8 @@ embedded domain that is not canonical is rejected.
 The digest is a linear SHA-256 over the whole file except three ranges: the optional-header `CheckSum`, the security
 data-directory entry, and the attribute certificate table. Unlike the Authenticode digest it does not sort or pad
 sections. Before signing, psign pads an unsigned image to a multiple of 8 bytes so the certificate table stays
-aligned.
+aligned. The security entry must lie inside the optional header (`NumberOfRvaAndSizes` > 4 and within
+`SizeOfOptionalHeader`); otherwise the file is rejected rather than treating section-table bytes as the entry.
 
 The Ed25519 signature covers 288 bytes:
 
@@ -102,6 +105,13 @@ The 352-byte payload is `signature[64] || kid[32] || key_domain[256]` (the kid a
 Unauthenticated attributes are outside the Authenticode signature, so `WinVerifyTrust` and `signtool verify /pa` keep
 accepting the file. `tests/websign.rs` checks this with both when the Windows SDK is installed.
 
+The attribute is DER: minimal lengths, and psign inserts it at its DER `SET OF` position among the existing
+unauthenticated attributes (such as a timestamp) without reordering them, so removal restores the original bytes.
+Verifiers also accept the value wrapped in one constructed element around exactly that `OCTET STRING`.
+
+The first Authenticode `PKCS#7` is the first certificate entry that parses as `signedData`. A WebSign attribute in any
+later `PKCS#7` entry is not a carrier: verifiers reject the file, and signing or removal strips it.
+
 Verifiers ignore carriers with an unknown format version and reject a file with more than one version 1 payload.
 Signing again replaces the previous payload. When an Authenticode signature is present, any version 1 entry carrier is
 moved into the attribute.
@@ -109,8 +119,8 @@ moved into the attribute.
 ## Verification
 
 1. Extract the payload (exactly one version 1 payload; the key domain must be canonical).
-2. Recompute the digest and check the Ed25519 signature over `digest || key_domain` with strict rules (canonical `S`,
-   no small-order public key or `R`, as `ed25519-dalek` `verify_strict`).
+2. Recompute the digest and check the Ed25519 signature over `digest || key_domain` with strict rules (canonical `S`
+   and public key encoding, no small-order public key or `R`, as `ed25519-dalek` `verify_strict`).
 3. Check that the kid equals the thumbprint of the public key.
 
 Errors: `file has no WebSign signature`, `signature verification failed` (also returned for a key that did not sign the

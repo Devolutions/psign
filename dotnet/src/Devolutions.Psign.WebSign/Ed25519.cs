@@ -126,6 +126,30 @@ public static class Ed25519
         }
     }
 
+    /// <summary>
+    /// Whether <paramref name="publicKey"/> is a canonical RFC 8032 §5.1.3 encoding of a curve point:
+    /// <c>y &lt; p</c>, not <c>x = 0</c> with the sign bit set, and on the curve (Rust
+    /// <c>psign_websign::is_valid_ed25519_public_key</c>).
+    /// </summary>
+    public static bool IsValidPublicKey(ReadOnlySpan<byte> publicKey) =>
+        publicKey.Length == KeyLength && IsCanonicalPointEncoding(publicKey) && UnpackNeg(NewPoint(), publicKey);
+
+    private static bool IsCanonicalPointEncoding(ReadOnlySpan<byte> p)
+    {
+        bool sign = (p[31] & 0x80) != 0;
+        int top = p[31] & 0x7F;
+        var middle = p[1..31];
+        bool middleAllFf = !middle.ContainsAnyExcept((byte)0xFF);
+
+        // p = 2^255 - 19: the 255-bit y is >= p only as ED..FF 7F through FF..FF 7F.
+        bool yNotReduced = top == 0x7F && middleAllFf && p[0] >= 0xED;
+
+        // x = 0 exactly for y = 1 and y = p - 1; the sign bit must then be clear.
+        bool yIsOne = p[0] == 1 && !middle.ContainsAnyExcept((byte)0) && top == 0;
+        bool yIsMinusOne = p[0] == 0xEC && middleAllFf && top == 0x7F;
+        return !yNotReduced && !(sign && (yIsOne || yIsMinusOne));
+    }
+
     /// <summary>Strict verification (see the type remarks). Returns <c>false</c> for any malformed input.</summary>
     public static bool Verify(ReadOnlySpan<byte> publicKey, ReadOnlySpan<byte> message, ReadOnlySpan<byte> signature)
     {
@@ -140,7 +164,7 @@ public static class Ed25519
         }
 
         var negA = NewPoint();
-        if (!UnpackNeg(negA, publicKey) || IsSmallOrder(negA))
+        if (!IsCanonicalPointEncoding(publicKey) || !UnpackNeg(negA, publicKey) || IsSmallOrder(negA))
         {
             return false;
         }

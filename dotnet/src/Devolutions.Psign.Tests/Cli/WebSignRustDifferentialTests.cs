@@ -1,5 +1,7 @@
 using System.Net;
 using System.Text;
+using Devolutions.Psign.Tests.WebSign;
+using Devolutions.Psign.WebSign;
 using Xunit;
 
 namespace Devolutions.Psign.Tests.Cli;
@@ -225,6 +227,87 @@ public class WebSignRustDifferentialTests
         AssertSameError("portable", "websign-webkey", "--jwk", otherJwk, "--state", "revoked", "--revoked-at", "yesterday", "--revocation-reason", "policy");
         AssertSameError("portable", "websign-webkey", "--jwk", badKidJwk);
         AssertSameError("portable", "websign-webkey", "--jwk", notJson);
+        Assert.False(File.Exists(out1));
+    }
+
+    /// <summary>
+    /// Edge cases: a WebSign attribute in a second PKCS#7 entry, extra unauthenticated attributes (sorted and not),
+    /// non-DER attributes, PE headers without a security directory, off-curve keys and a clashing <c>--public-output</c>.
+    /// </summary>
+    [SkippableFact]
+    public void EdgeCaseInputsMatch()
+    {
+        RustTool.Require();
+        using var dir = new TempDir();
+        var seed = WriteSeed(dir);
+        var signedPe = Fixtures.Bytes("generated-signed/pe/tiny64-pe-alias.dll");
+        var unsignedPe = Fixtures.Bytes("generated-unsigned/pe/tiny64-pe-alias.dll");
+        var pkcs7 = WebSignTestPe.EntryBodies(signedPe)[0];
+        var payload = WebSignTestPe.SamplePayload();
+        var small = WebSignTestPe.TestAttribute(1, 4);
+        var big = WebSignTestPe.TestAttribute(2, 2000);
+        string Write(string name, byte[] bytes)
+        {
+            var path = dir.File(name);
+            File.WriteAllBytes(path, bytes);
+            return path;
+        }
+
+        // Sign and remove byte-identically.
+        var inputs = new Dictionary<string, byte[]>
+        {
+            ["stray.dll"] = WebSignTestPe.WithPkcs7Entries(signedPe, pkcs7, WebSignFormat.EmbedPayloadInPkcs7(pkcs7, payload)),
+            ["sorted.dll"] = WebSignTestPe.WithPkcs7Entries(signedPe, WebSignTestPe.WithUnsignedAttrs(pkcs7, small, big)),
+            ["unsorted.dll"] = WebSignTestPe.WithPkcs7Entries(signedPe, WebSignTestPe.WithUnsignedAttrs(pkcs7, big, small)),
+        };
+        foreach (var (name, bytes) in inputs)
+        {
+            var (rustOut, _) = SignBoth(dir, Write(name, bytes), name, "--key-raw", seed, "--key-domain", "example.com");
+            CliHarness.AssertSameOutput("portable", "websign-inspect", rustOut, "--json");
+            var rustRemoved = dir.File($"rust-removed-{name}");
+            var managedRemoved = dir.File($"managed-removed-{name}");
+            Ok(CliHarness.RunRust("portable", "websign-remove", rustOut, "-o", rustRemoved), $"rust websign-remove {name}");
+            Ok(CliHarness.RunManaged("portable", "websign-remove", rustOut, "-o", managedRemoved), $"managed websign-remove {name}");
+            Assert.Equal(File.ReadAllBytes(rustRemoved), File.ReadAllBytes(managedRemoved));
+        }
+
+        var stray = dir.File("stray.dll");
+        AssertSameError("portable", "websign-inspect", stray);
+
+        // Non-DER WebSign attributes.
+        static byte[] Tlv(byte tag, byte[] content) => [tag, .. Devolutions.Psign.Core.Asn1.Der.EncodeLength(content.Length), .. content];
+        byte[] Attribute(byte[] value) => Tlv(0x30, [.. WebSignFormat.AttributeOidDer, .. Tlv(0x31, value)]);
+        foreach (var (name, value) in new[] { ("long-form.dll", (byte[])[0x04, 0x83, 0x00, 0x01, 0x60, .. payload]), ("trailing.dll", Tlv(0xA0, [.. Tlv(0x04, payload), 0x05, 0x00])) })
+        {
+            var path = Write(name, WebSignTestPe.WithPkcs7Entries(signedPe, WebSignTestPe.WithUnsignedAttrs(pkcs7, Attribute(value))));
+            AssertSameError("portable", "websign-inspect", path);
+        }
+
+        // PE headers without a usable security directory.
+        var (peOffset, optional, dataDirs) = WebSignTestPe.HeaderOffsets(unsignedPe);
+        var headers = new Dictionary<string, byte[]>
+        {
+            ["few-dirs.dll"] = WebSignTestPe.Patched(unsignedPe, dataDirs - 4, 4, 4),
+            ["short-optional.dll"] = WebSignTestPe.Patched(unsignedPe, peOffset + 20, (uint)(dataDirs + 39 - optional), 2),
+            ["far-lfanew.dll"] = WebSignTestPe.Patched(unsignedPe, 0x3C, 0xFFFF_FFF0, 4),
+        };
+        var out1 = dir.File("out1");
+        foreach (var (name, bytes) in headers)
+        {
+            var path = Write(name, bytes);
+            AssertSameError("portable", "websign-sign", path, "-o", out1, "--key-raw", seed, "--key-domain", "example.com");
+            AssertSameError("portable", "websign-inspect", path);
+        }
+
+        // Off-curve key and a --public-output that would overwrite the signed PE.
+        var x = WebSignTestPe.OffCurvePublicKey();
+        var offCurve = dir.File("off-curve.jwk");
+        File.WriteAllText(offCurve, $"{{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"{WebSignFormat.Base64UrlEncode(x)}\",\"kid\":\"{WebSignFormat.JwkThumbprintB64(x)}\"}}");
+        var signed = dir.File("rust-sorted.dll");
+        AssertSameError("portable", "websign-verify", signed, "--key-jwk", offCurve);
+        AssertSameError("portable", "websign-webkey", "--jwk", offCurve);
+        var unsigned = Fixtures.Path("generated-unsigned/pe/tiny64-pe-alias.dll");
+        AssertSameError("portable", "websign-sign", unsigned, "-o", out1, "--ephemeral", "--public-output", out1, "--key-domain", "example.com");
         Assert.False(File.Exists(out1));
     }
 

@@ -178,7 +178,8 @@ pub fn run_keygen(args: WebsignKeygenArgs) -> Result<()> {
 
 /// `websign-webkey`
 pub fn run_webkey(args: WebsignWebkeyArgs) -> Result<()> {
-    let text = read_text(&args.jwk)?;
+    // May be a private JWK (`d`): wipe the text when done.
+    let text = zeroize::Zeroizing::new(read_text(&args.jwk)?);
     let obj = match serde_json::from_str::<serde_json::Value>(&text) {
         Ok(serde_json::Value::Object(obj)) => obj,
         _ => bail!("websign-webkey: invalid JWK JSON"),
@@ -240,6 +241,9 @@ pub fn run_sign(args: WebsignSignArgs) -> Result<()> {
     if args.ephemeral != args.public_output.is_some() {
         bail!("websign-sign: --ephemeral and --public-output must be used together");
     }
+    if args.public_output.as_deref() == Some(target.as_path()) {
+        bail!("websign-sign: --public-output must differ from the signed PE path");
+    }
     let key_domain = websign::canonicalize_key_domain(&args.key_domain)
         .map_err(|e| anyhow!("websign-sign: --key-domain: {e}"))?;
     let key = if let Some(path) = &args.key_jwk {
@@ -253,11 +257,13 @@ pub fn run_sign(args: WebsignSignArgs) -> Result<()> {
     };
     let pe = read(&args.path)?;
     let signed = sign_pe_websign(pe, &key, &key_domain).context("websign-sign")?;
-    if let Some(public_output) = &args.public_output {
-        write(public_output, key.public_jwk().to_json().as_bytes())?;
-    }
+    let public_jwk = key.public_jwk();
     drop(key);
+    // Signed PE first: a failed write must not leave a published-looking key for no file.
     write(&target, &signed.image)?;
+    if let Some(public_output) = &args.public_output {
+        write(public_output, public_jwk.to_json().as_bytes())?;
+    }
     println!("kid: {}", signed.payload.kid_b64());
     println!("key_domain: {}", signed.payload.key_domain);
     println!(

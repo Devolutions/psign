@@ -386,6 +386,15 @@ public static class WebSignFormat
             throw new PsignException("PE file too small for its data directories");
         }
 
+        // The security entry must lie inside the optional header the file declares; otherwise its
+        // 8 bytes belong to the section table and must be neither excluded from the digest nor written.
+        int sizeOfOptionalHeader = BinaryPrimitives.ReadUInt16LittleEndian(pe[((int)peOffset + 20)..]);
+        uint numberOfRvaAndSizes = BinaryPrimitives.ReadUInt32LittleEndian(pe[(dataDirs - 4)..]);
+        if (numberOfRvaAndSizes <= 4 || securityDirOffset + 8 > optional + sizeOfOptionalHeader)
+        {
+            throw new PsignException("PE optional header has no security data directory");
+        }
+
         long certOffset = BinaryPrimitives.ReadUInt32LittleEndian(pe[securityDirOffset..]);
         long certSize = BinaryPrimitives.ReadUInt32LittleEndian(pe[(securityDirOffset + 4)..]);
         if (certSize == 0)
@@ -723,13 +732,24 @@ public static class WebSignFormat
         if ((value.Tag & 0x20) != 0)
         {
             var inner = ParseTlv(data, value.ContentStart, value.End);
-            if (inner.Tag == 0x04)
+            if (inner.Tag == 0x04 && inner.End == value.End)
             {
+                RequireDerLength(inner);
                 return WebSignPayload.Parse(data.AsSpan(inner.ContentStart, inner.End - inner.ContentStart));
             }
         }
 
         throw new PsignException("WebSign attribute value is not an OCTET STRING");
+    }
+
+    /// <summary>Rejects a non-minimal length encoding (DER requires the shortest form).</summary>
+    private static void RequireDerLength(Tlv tlv)
+    {
+        int contentLength = tlv.End - tlv.ContentStart;
+        if (tlv.ContentStart - tlv.Start != 1 + Devolutions.Psign.Core.Asn1.Der.EncodeLength(contentLength).Length)
+        {
+            throw new PsignException("WebSign attribute is not DER encoded");
+        }
     }
 
     private static WebSignPayload? PayloadFromPkcs7(byte[] pkcs7)
@@ -757,6 +777,11 @@ public static class WebSignFormat
                 throw new PsignException("WebSign attribute must carry exactly one value");
             }
 
+            foreach (var tlv in new[] { seq, fields[1], values[0] })
+            {
+                RequireDerLength(tlv);
+            }
+
             found = DecodeAttributeValue(attr, values[0]);
         }
 
@@ -777,38 +802,84 @@ public static class WebSignFormat
         return DerTlv(0x30, ci);
     }
 
-    /// <summary>Place the WebSign attribute in the first SignerInfo (replacing in place, else appending).</summary>
+    /// <summary>X.690 §11.6 <c>SET OF</c> order: octet-string comparison, the shorter padded with trailing zeros.</summary>
+    private static int DerSetOrder(ReadOnlySpan<byte> a, ReadOnlySpan<byte> b)
+    {
+        int length = Math.Max(a.Length, b.Length);
+        for (int i = 0; i < length; i++)
+        {
+            int x = i < a.Length ? a[i] : 0;
+            int y = i < b.Length ? b[i] : 0;
+            if (x != y)
+            {
+                return x.CompareTo(y);
+            }
+        }
+
+        return 0;
+    }
+
+    /// <summary>First SignerInfo rebuilt with <paramref name="unsignedAttrs"/> (the <c>[1]</c> field omitted when empty).</summary>
+    private static byte[] BuildFirstSigner(List<byte[]> head, List<byte[]> unsignedAttrs)
+    {
+        var signer = head.SelectMany(h => h).ToList();
+        if (unsignedAttrs.Count > 0)
+        {
+            signer.AddRange(DerTlv(0xA1, unsignedAttrs.SelectMany(a => a).ToArray()));
+        }
+
+        return DerTlv(0x30, signer.ToArray());
+    }
+
+    /// <summary>
+    /// Place the WebSign attribute in the first SignerInfo, replacing any existing one, at its DER
+    /// <c>SET OF</c> position (before the first attribute that sorts after it; the others keep their order).
+    /// </summary>
     public static byte[] EmbedPayloadInPkcs7(byte[] pkcs7, ReadOnlySpan<byte> payload)
     {
         var parts = ParseSignedData(pkcs7);
         var attribute = AttributeDer(payload);
         var (head, attrs) = SplitSignerInfo(pkcs7, parts.SignerInfos[0]);
-        var unauth = new List<byte>();
-        bool replaced = false;
-        foreach (var attr in attrs)
-        {
-            if (AttributeIsWebSign(attr))
-            {
-                if (!replaced)
-                {
-                    unauth.AddRange(attribute);
-                    replaced = true;
-                }
-            }
-            else
-            {
-                unauth.AddRange(attr);
-            }
-        }
-
-        if (!replaced)
-        {
-            unauth.AddRange(attribute);
-        }
-
-        var signer = head.SelectMany(h => h).Concat(DerTlv(0xA1, unauth.ToArray())).ToArray();
-        return RebuildSignedData(parts, DerTlv(0x30, signer));
+        var unauth = attrs.Where(a => !AttributeIsWebSign(a)).ToList();
+        int position = unauth.FindIndex(a => DerSetOrder(a, attribute) > 0);
+        unauth.Insert(position < 0 ? unauth.Count : position, attribute);
+        return RebuildSignedData(parts, BuildFirstSigner(head, unauth));
     }
+
+    /// <summary><paramref name="pkcs7"/> without WebSign attributes in its first SignerInfo, or <c>null</c> when it has none.</summary>
+    private static byte[]? StripWebSignFromPkcs7(byte[] pkcs7)
+    {
+        if (!TryParseSignedData(pkcs7))
+        {
+            return null;
+        }
+
+        var parts = ParseSignedData(pkcs7);
+        var (head, attrs) = SplitSignerInfo(pkcs7, parts.SignerInfos[0]);
+        if (!attrs.Any(AttributeIsWebSign))
+        {
+            return null;
+        }
+
+        return RebuildSignedData(parts, BuildFirstSigner(head, attrs.Where(a => !AttributeIsWebSign(a)).ToList()));
+    }
+
+    private static bool Pkcs7HasWebSignAttribute(byte[] pkcs7)
+    {
+        try
+        {
+            var parts = ParseSignedData(pkcs7);
+            return SplitSignerInfo(pkcs7, parts.SignerInfos[0]).Attrs.Any(AttributeIsWebSign);
+        }
+        catch (PsignException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>The carrier entry: the first PKCS#7 entry that parses as signedData (-1 when none).</summary>
+    private static int PrimaryPkcs7Index(byte[] pe, List<CertEntry> entries) =>
+        entries.FindIndex(e => e.IsPkcs7 && TryParseSignedData(e.Body(pe).ToArray()));
 
     private static bool TryParseSignedData(byte[] body)
     {
@@ -832,23 +903,26 @@ public static class WebSignFormat
     {
         var layout = Layout(pe);
         var (entries, _) = CertEntries(pe, layout);
+        int primaryPkcs7 = PrimaryPkcs7Index(pe, entries);
         ExtractedWebSign? found = null;
-        foreach (var entry in entries)
+        for (int i = 0; i < entries.Count; i++)
         {
+            var entry = entries[i];
             WebSignPayload? payload = null;
             var carrier = WebSignCarrier.UnsignedEntry;
             if (entry.IsWebSign)
             {
                 payload = ParseUnsignedEntryBody(entry.Body(pe));
             }
-            else if (entry.IsPkcs7)
+            else if (i == primaryPkcs7)
             {
-                var body = entry.Body(pe).ToArray();
-                if (TryParseSignedData(body))
-                {
-                    payload = PayloadFromPkcs7(body);
-                    carrier = WebSignCarrier.Pkcs7Attribute;
-                }
+                payload = PayloadFromPkcs7(entry.Body(pe).ToArray());
+                carrier = WebSignCarrier.Pkcs7Attribute;
+            }
+            else if (entry.IsPkcs7 && Pkcs7HasWebSignAttribute(entry.Body(pe).ToArray()))
+            {
+                // Only the first signedData entry is a carrier (the one embedding writes to).
+                throw new PsignException("WebSign attribute found outside the first Authenticode signature");
             }
 
             if (payload is not null)
@@ -929,7 +1003,7 @@ public static class WebSignFormat
         }
 
         var (entries, entriesEnd) = CertEntries(pe, layout);
-        int pkcs7Index = entries.FindIndex(e => e.IsPkcs7 && TryParseSignedData(e.Body(pe).ToArray()));
+        int pkcs7Index = PrimaryPkcs7Index(pe, entries);
         var table = new List<byte>();
         bool placed = false;
         for (int i = 0; i < entries.Count; i++)
@@ -947,6 +1021,11 @@ public static class WebSignFormat
                     table.AddRange(newEntry);
                     placed = true;
                 }
+            }
+            else if (entry.IsPkcs7 && StripWebSignFromPkcs7(entry.Body(pe).ToArray()) is { } stripped)
+            {
+                // A stray attribute in a later signature would duplicate the payload.
+                PushRewrittenEntry(table, entry, stripped);
             }
             else
             {
@@ -983,24 +1062,11 @@ public static class WebSignFormat
                 continue;
             }
 
-            var body = entry.Body(pe).ToArray();
-            if (entry.IsPkcs7 && TryParseSignedData(body))
+            if (entry.IsPkcs7 && StripWebSignFromPkcs7(entry.Body(pe).ToArray()) is { } stripped)
             {
-                var parts = ParseSignedData(body);
-                var (head, attrs) = SplitSignerInfo(body, parts.SignerInfos[0]);
-                if (attrs.Any(AttributeIsWebSign))
-                {
-                    var kept = attrs.Where(a => !AttributeIsWebSign(a)).SelectMany(a => a).ToArray();
-                    var signer = head.SelectMany(h => h).ToList();
-                    if (kept.Length > 0)
-                    {
-                        signer.AddRange(DerTlv(0xA1, kept));
-                    }
-
-                    PushRewrittenEntry(table, entry, RebuildSignedData(parts, DerTlv(0x30, signer.ToArray())));
-                    removed = true;
-                    continue;
-                }
+                PushRewrittenEntry(table, entry, stripped);
+                removed = true;
+                continue;
             }
 
             table.AddRange(pe.AsSpan(entry.Offset, entry.PaddedLength).ToArray());
@@ -1130,6 +1196,11 @@ public static class WebSignFormat
         if (x.Length != 32)
         {
             throw new PsignException("JWK x must decode to 32 bytes");
+        }
+
+        if (!Ed25519.IsValidPublicKey(x))
+        {
+            throw new PsignException("JWK x is not a valid Ed25519 public key");
         }
 
         var kid = StrMember(obj, "kid", "JWK");

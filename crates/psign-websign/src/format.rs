@@ -273,11 +273,13 @@ pub fn pe_layout(pe: &[u8]) -> Result<WebSignPeLayout> {
     if pe.len() < 0x40 || read_u16(pe, 0) != Some(0x5A4D) {
         bail!("not a PE file (missing MZ header)");
     }
+    // `e_lfanew` is untrusted: keep every offset derived from it checked (32-bit targets too).
     let pe_offset = read_u32(pe, 0x3C).expect("len checked") as usize;
-    if pe.get(pe_offset..pe_offset + 4) != Some(b"PE\0\0".as_slice()) || pe_offset + 24 > pe.len() {
-        bail!("not a PE file (missing PE signature)");
-    }
-    let optional = pe_offset + 24;
+    let optional = pe_offset
+        .checked_add(24)
+        .filter(|&end| end <= pe.len() && pe[pe_offset..pe_offset + 4] == *b"PE\0\0")
+        .ok_or_else(|| anyhow!("not a PE file (missing PE signature)"))?;
+    let size_of_optional_header = read_u16(pe, pe_offset + 20).expect("len checked") as usize;
     let data_dirs = match read_u16(pe, optional) {
         Some(0x10B) => optional + 96,
         Some(0x20B) => optional + 112,
@@ -287,6 +289,13 @@ pub fn pe_layout(pe: &[u8]) -> Result<WebSignPeLayout> {
     let security_dir_offset = data_dirs + 4 * 8;
     if security_dir_offset + 8 > pe.len() || checksum_offset + 4 > pe.len() {
         bail!("PE file too small for its data directories");
+    }
+    // The security entry must lie inside the optional header the file declares; otherwise its
+    // 8 bytes belong to the section table and must be neither excluded from the digest nor written.
+    let number_of_rva_and_sizes = read_u32(pe, data_dirs - 4).expect("len checked");
+    if number_of_rva_and_sizes <= 4 || security_dir_offset + 8 > optional + size_of_optional_header
+    {
+        bail!("PE optional header has no security data directory");
     }
     let mut cert_offset = read_u32(pe, security_dir_offset).expect("len") as usize;
     let cert_size = read_u32(pe, security_dir_offset + 4).expect("len") as usize;
@@ -528,11 +537,26 @@ fn decode_attribute_value(value: &Tlv<'_>) -> Result<WebSignPayload> {
     }
     if value.tag & 0x20 != 0 {
         let inner = parse_tlv(value.content)?;
-        if inner.tag == 0x04 {
+        if inner.tag == 0x04 && inner.raw.len() == value.content.len() {
+            require_der_length(&inner)?;
             return WebSignPayload::parse(inner.content);
         }
     }
     bail!("WebSign attribute value is not an OCTET STRING")
+}
+
+/// Rejects a non-minimal length encoding (DER requires the shortest form).
+fn require_der_length(tlv: &Tlv<'_>) -> Result<()> {
+    if tlv.raw.len() - tlv.content.len() != 1 + der_length_octets(tlv.content.len()) {
+        bail!("WebSign attribute is not DER encoded");
+    }
+    Ok(())
+}
+
+fn der_length_octets(len: usize) -> usize {
+    let mut out = Vec::with_capacity(5);
+    der_length(len, &mut out);
+    out.len()
 }
 
 /// Structure of a parsed `ContentInfo { signedData }` kept as raw slices so it can be rebuilt.
@@ -619,44 +643,104 @@ fn payload_from_pkcs7(pkcs7: &[u8]) -> Result<Option<WebSignPayload>> {
         if values.len() != 1 {
             bail!("WebSign attribute must carry exactly one value");
         }
+        for tlv in [attr, &fields[1], &values[0]] {
+            require_der_length(tlv)?;
+        }
         found = Some(decode_attribute_value(&values[0])?);
     }
     Ok(found)
 }
 
-/// Returns `pkcs7` with the WebSign attribute placed in the first SignerInfo (replacing any
-/// existing one in place, otherwise appended after the existing unsigned attributes).
-pub fn embed_payload_in_pkcs7(pkcs7: &[u8], payload: &[u8; PAYLOAD_LEN]) -> Result<Vec<u8>> {
-    let parts = parse_signed_data(pkcs7)?;
-    let attribute = websign_attribute_der(payload);
-    let (head, attrs) = split_signer_info(&parts.signer_infos[0])?;
-    let mut unauth = Vec::new();
-    let mut replaced = false;
-    for attr in &attrs {
-        if attribute_is_websign(attr) {
-            if !replaced {
-                unauth.extend_from_slice(&attribute);
-                replaced = true;
-            }
-        } else {
-            unauth.extend_from_slice(attr.raw);
-        }
-    }
-    if !replaced {
-        unauth.extend_from_slice(&attribute);
-    }
+/// X.690 §11.6 `SET OF` order: encodings compared as octet strings, the shorter one padded
+/// with trailing zero octets.
+fn der_set_order(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+    let len = a.len().max(b.len());
+    (0..len)
+        .map(|i| {
+            let x = a.get(i).copied().unwrap_or(0);
+            let y = b.get(i).copied().unwrap_or(0);
+            x.cmp(&y)
+        })
+        .find(|o| o.is_ne())
+        .unwrap_or(std::cmp::Ordering::Equal)
+}
+
+/// Rebuilds `ContentInfo { signedData }` with a new first SignerInfo whose unsigned attributes
+/// are `unsigned_attrs` (the `[1]` field is omitted when empty). Everything else is kept verbatim.
+fn rebuild_signed_data(
+    parts: &SignedDataParts<'_>,
+    head: &[&[u8]],
+    unsigned_attrs: &[&[u8]],
+) -> Vec<u8> {
     let mut signer = head.concat();
-    signer.extend_from_slice(&der_tlv(0xA1, &unauth));
+    if !unsigned_attrs.is_empty() {
+        signer.extend_from_slice(&der_tlv(0xA1, &unsigned_attrs.concat()));
+    }
     let mut signer_infos = der_tlv(0x30, &signer);
     for other in &parts.signer_infos[1..] {
         signer_infos.extend_from_slice(other.raw);
     }
     let mut sd = parts.prefix.concat();
     sd.extend_from_slice(&der_tlv(0x31, &signer_infos));
-    let sd = der_tlv(0x30, &sd);
     let mut ci = parts.content_type.to_vec();
-    ci.extend_from_slice(&der_tlv(0xA0, &sd));
-    Ok(der_tlv(0x30, &ci))
+    ci.extend_from_slice(&der_tlv(0xA0, &der_tlv(0x30, &sd)));
+    der_tlv(0x30, &ci)
+}
+
+/// Returns `pkcs7` with the WebSign attribute placed in the first SignerInfo, replacing any
+/// existing one.
+///
+/// The attribute goes in its DER `SET OF` position: before the first existing attribute whose
+/// encoding sorts after it. The other attributes keep their relative order, so the result is
+/// canonical DER when the input was, and removing the attribute restores the input.
+pub fn embed_payload_in_pkcs7(pkcs7: &[u8], payload: &[u8; PAYLOAD_LEN]) -> Result<Vec<u8>> {
+    let parts = parse_signed_data(pkcs7)?;
+    let attribute = websign_attribute_der(payload);
+    let (head, attrs) = split_signer_info(&parts.signer_infos[0])?;
+    let mut unauth: Vec<&[u8]> = attrs
+        .iter()
+        .filter(|a| !attribute_is_websign(a))
+        .map(|a| a.raw)
+        .collect();
+    let position = unauth
+        .iter()
+        .position(|a| der_set_order(a, &attribute).is_gt())
+        .unwrap_or(unauth.len());
+    unauth.insert(position, attribute.as_slice());
+    Ok(rebuild_signed_data(&parts, &head, &unauth))
+}
+
+/// Returns `pkcs7` without WebSign attributes in its first SignerInfo, or `None` when it carries
+/// none (or is not a SignerInfo WebSign can use).
+fn strip_websign_from_pkcs7(pkcs7: &[u8]) -> Result<Option<Vec<u8>>> {
+    let Ok(parts) = parse_signed_data(pkcs7) else {
+        return Ok(None);
+    };
+    let (head, attrs) = split_signer_info(&parts.signer_infos[0])?;
+    if !attrs.iter().any(attribute_is_websign) {
+        return Ok(None);
+    }
+    let kept: Vec<&[u8]> = attrs
+        .iter()
+        .filter(|a| !attribute_is_websign(a))
+        .map(|a| a.raw)
+        .collect();
+    Ok(Some(rebuild_signed_data(&parts, &head, &kept)))
+}
+
+/// Whether `pkcs7` is usable signedData whose first SignerInfo has a WebSign attribute.
+fn pkcs7_has_websign_attribute(pkcs7: &[u8]) -> bool {
+    parse_signed_data(pkcs7)
+        .and_then(|parts| split_signer_info(&parts.signer_infos[0]))
+        .is_ok_and(|(_, attrs)| attrs.iter().any(attribute_is_websign))
+}
+
+/// Index of the entry that carries the WebSign attribute: the first PKCS#7 entry that parses as
+/// `signedData`. WebSign attributes in any other PKCS#7 entry are not a valid carrier.
+fn primary_pkcs7_index(pe: &[u8], entries: &[CertEntry]) -> Option<usize> {
+    entries
+        .iter()
+        .position(|e| e.is_pkcs7() && parse_signed_data(e.body(pe)).is_ok())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -665,6 +749,7 @@ pub fn embed_payload_in_pkcs7(pkcs7: &[u8], payload: &[u8; PAYLOAD_LEN]) -> Resu
 
 /// Where a payload was found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum WebSignCarrier {
     /// Dedicated `WIN_CERTIFICATE` entry (`wRevision` 0x0300, type 0x0010).
     UnsignedEntry,
@@ -698,18 +783,20 @@ pub struct ExtractedWebSign {
 pub fn extract_pe_websign(pe: &[u8]) -> Result<Option<ExtractedWebSign>> {
     let layout = pe_layout(pe)?;
     let (entries, _) = cert_entries(pe, &layout)?;
+    let primary_pkcs7 = primary_pkcs7_index(pe, &entries);
     let mut found: Option<ExtractedWebSign> = None;
-    for entry in &entries {
+    for (i, entry) in entries.iter().enumerate() {
         let payload = if entry.is_websign() {
             parse_unsigned_entry_body(entry.body(pe))?.map(|p| (p, WebSignCarrier::UnsignedEntry))
+        } else if Some(i) == primary_pkcs7 {
+            payload_from_pkcs7(entry.body(pe))?.map(|p| (p, WebSignCarrier::Pkcs7Attribute))
         } else if entry.is_pkcs7() {
-            // A PKCS#7 entry that is not parseable signedData cannot carry WebSign; skip it.
-            match parse_signed_data(entry.body(pe)) {
-                Ok(_) => {
-                    payload_from_pkcs7(entry.body(pe))?.map(|p| (p, WebSignCarrier::Pkcs7Attribute))
-                }
-                Err(_) => None,
+            // Only the first signedData entry is a carrier (the one embedding writes to). A
+            // PKCS#7 entry that is not usable signedData cannot carry WebSign; skip it.
+            if pkcs7_has_websign_attribute(entry.body(pe)) {
+                bail!("WebSign attribute found outside the first Authenticode signature");
             }
+            None
         } else {
             None
         };
@@ -742,7 +829,8 @@ pub fn prepare_pe_for_websign(mut pe: Vec<u8>) -> Result<Vec<u8>> {
 ///
 /// * No certificate table: appends a carrier entry.
 /// * Authenticode PKCS#7 present: stores the attribute in the first SignerInfo of the first
-///   signedData entry and drops any version-1 carrier entries so the payload is not duplicated.
+///   signedData entry and drops any version-1 carrier entries and WebSign attributes in other
+///   PKCS#7 entries, so the payload is not duplicated.
 /// * Otherwise replaces an existing version-1 carrier entry, or appends one to the table.
 ///
 /// The WebSign digest of the result equals the digest of the input.
@@ -762,10 +850,7 @@ pub fn embed_pe_websign(pe: &[u8], payload: &[u8; PAYLOAD_LEN]) -> Result<Vec<u8
     }
 
     let (entries, entries_end) = cert_entries(pe, &layout)?;
-    let pkcs7_index = entries
-        .iter()
-        .position(|e| e.is_pkcs7() && parse_signed_data(e.body(pe)).is_ok());
-    let is_v1_websign = |e: &CertEntry| e.is_v1_websign(pe);
+    let pkcs7_index = primary_pkcs7_index(pe, &entries);
 
     let mut table = Vec::with_capacity(layout.cert_size + new_entry.len() + 64);
     let mut placed = false;
@@ -774,12 +859,17 @@ pub fn embed_pe_websign(pe: &[u8], payload: &[u8; PAYLOAD_LEN]) -> Result<Vec<u8
             let body = embed_payload_in_pkcs7(entry.body(pe), payload)?;
             push_rewritten_entry(&mut table, entry, &body)?;
             placed = true;
-        } else if is_v1_websign(entry) {
+        } else if entry.is_v1_websign(pe) {
             if pkcs7_index.is_none() && !placed {
                 table.extend_from_slice(&new_entry);
                 placed = true;
             }
             // Otherwise drop it: the payload now lives elsewhere.
+        } else if entry.is_pkcs7()
+            && let Some(body) = strip_websign_from_pkcs7(entry.body(pe))?
+        {
+            // A stray attribute in a later signature would duplicate the payload.
+            push_rewritten_entry(&mut table, entry, &body)?;
         } else {
             table.extend_from_slice(&pe[entry.offset..entry.offset + entry.padded_length]);
         }
@@ -845,37 +935,16 @@ pub fn remove_pe_websign(pe: &[u8]) -> Result<(Vec<u8>, bool)> {
     let mut table = Vec::with_capacity(layout.cert_size);
     let mut removed = false;
     for entry in &entries {
-        let body = entry.body(pe);
         if entry.is_v1_websign(pe) {
             removed = true;
             continue;
         }
         if entry.is_pkcs7()
-            && let Ok(parts) = parse_signed_data(body)
+            && let Some(body) = strip_websign_from_pkcs7(entry.body(pe))?
         {
-            let (head, attrs) = split_signer_info(&parts.signer_infos[0])?;
-            if attrs.iter().any(attribute_is_websign) {
-                let kept: Vec<u8> = attrs
-                    .iter()
-                    .filter(|a| !attribute_is_websign(a))
-                    .flat_map(|a| a.raw.iter().copied())
-                    .collect();
-                let mut signer = head.concat();
-                if !kept.is_empty() {
-                    signer.extend_from_slice(&der_tlv(0xA1, &kept));
-                }
-                let mut signer_infos = der_tlv(0x30, &signer);
-                for other in &parts.signer_infos[1..] {
-                    signer_infos.extend_from_slice(other.raw);
-                }
-                let mut sd = parts.prefix.concat();
-                sd.extend_from_slice(&der_tlv(0x31, &signer_infos));
-                let mut ci = parts.content_type.to_vec();
-                ci.extend_from_slice(&der_tlv(0xA0, &der_tlv(0x30, &sd)));
-                push_rewritten_entry(&mut table, entry, &der_tlv(0x30, &ci))?;
-                removed = true;
-                continue;
-            }
+            push_rewritten_entry(&mut table, entry, &body)?;
+            removed = true;
+            continue;
         }
         table.extend_from_slice(&pe[entry.offset..entry.offset + entry.padded_length]);
     }
@@ -905,6 +974,7 @@ pub fn remove_pe_websign(pe: &[u8]) -> Result<(Vec<u8>, bool)> {
 
 /// Why a WebSign verification failed.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum WebSignVerifyError {
     /// The PE carries no WebSign payload.
     NotSigned,
@@ -935,12 +1005,33 @@ pub struct WebSignVerification {
     pub digest: [u8; 32],
 }
 
-/// Verifies an Ed25519 signature with the strict rules (canonical `S`, no small-order `R`/`A`).
+/// Whether `public_key` is a canonical RFC 8032 §5.1.3 encoding of an Ed25519 curve point:
+/// `y < p`, not `x = 0` with the sign bit set, and on the curve. (`ed25519-dalek` decompression
+/// alone accepts the 19 non-canonical `y` encodings, which would give one key several `kid`s.)
+pub fn is_valid_ed25519_public_key(public_key: &[u8; PUBLIC_KEY_LEN]) -> bool {
+    let sign = public_key[31] & 0x80 != 0;
+    let top = public_key[31] & 0x7F;
+    let middle_all_ff = public_key[1..31].iter().all(|&b| b == 0xFF);
+    // p = 2^255 - 19: the 255-bit y is >= p only as ED..FF 7F through FF..FF 7F.
+    let y_not_reduced = top == 0x7F && middle_all_ff && public_key[0] >= 0xED;
+    // x = 0 exactly for y = 1 and y = p - 1; the sign bit must then be clear.
+    let y_is_one = public_key[0] == 1 && public_key[1..31].iter().all(|&b| b == 0) && top == 0;
+    let y_is_minus_one = public_key[0] == 0xEC && middle_all_ff && top == 0x7F;
+    !y_not_reduced
+        && !(sign && (y_is_one || y_is_minus_one))
+        && VerifyingKey::from_bytes(public_key).is_ok()
+}
+
+/// Verifies an Ed25519 signature with the strict rules (canonical `S` and `A`, no small-order
+/// `R`/`A`).
 pub fn verify_ed25519(
     public_key: &[u8; PUBLIC_KEY_LEN],
     message: &[u8],
     signature: &[u8; SIGNATURE_LEN],
 ) -> bool {
+    if !is_valid_ed25519_public_key(public_key) {
+        return false;
+    }
     let Ok(key) = VerifyingKey::from_bytes(public_key) else {
         return false;
     };
@@ -1035,6 +1126,9 @@ pub fn parse_jwk_object(
     let public_key: [u8; PUBLIC_KEY_LEN] = x
         .try_into()
         .map_err(|_| anyhow!("JWK x must decode to 32 bytes"))?;
+    if !is_valid_ed25519_public_key(&public_key) {
+        bail!("JWK x is not a valid Ed25519 public key");
+    }
     let kid = str_member(obj, "kid", "JWK")?;
     let expected = jwk_thumbprint_b64(&public_key);
     if kid != expected {
@@ -1518,5 +1612,284 @@ mod tests {
     #[test]
     fn json_string_escaping() {
         assert_eq!(json_string("a\"b\\c\u{1}é"), "\"a\\\"b\\\\c\\u0001é\"");
+    }
+
+    // --- Tests over the workspace PE fixtures (skipped in a packaged crate, which has none) ---
+
+    fn workspace_fixture(rel: &str) -> Option<Vec<u8>> {
+        std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/fixtures")
+                .join(rel),
+        )
+        .ok()
+    }
+
+    fn err_text<T: std::fmt::Debug>(result: Result<T>) -> String {
+        format!("{:#}", result.unwrap_err())
+    }
+
+    fn sample_payload() -> [u8; PAYLOAD_LEN] {
+        let mut payload = [0u8; PAYLOAD_LEN];
+        payload[SIGNATURE_LEN..SIGNATURE_LEN + KID_LEN].fill(1);
+        payload[SIGNATURE_LEN + KID_LEN..]
+            .copy_from_slice(&key_domain_field("example.com").unwrap());
+        payload
+    }
+
+    fn first_entry_body(pe: &[u8]) -> Vec<u8> {
+        let layout = pe_layout(pe).unwrap();
+        let (entries, _) = cert_entries(pe, &layout).unwrap();
+        entries[0].body(pe).to_vec()
+    }
+
+    fn entry_bodies(pe: &[u8]) -> Vec<Vec<u8>> {
+        let layout = pe_layout(pe).unwrap();
+        let (entries, _) = cert_entries(pe, &layout).unwrap();
+        entries.iter().map(|e| e.body(pe).to_vec()).collect()
+    }
+
+    /// `pkcs7` with `extra` appended to its first SignerInfo's unsigned attributes, as given.
+    fn with_unsigned_attrs(pkcs7: &[u8], extra: &[&[u8]]) -> Vec<u8> {
+        let parts = parse_signed_data(pkcs7).unwrap();
+        let (head, attrs) = split_signer_info(&parts.signer_infos[0]).unwrap();
+        let mut all: Vec<&[u8]> = attrs.iter().map(|a| a.raw).collect();
+        all.extend_from_slice(extra);
+        rebuild_signed_data(&parts, &head, &all)
+    }
+
+    fn unsigned_attrs(pkcs7: &[u8]) -> Vec<Vec<u8>> {
+        let parts = parse_signed_data(pkcs7).unwrap();
+        let (_, attrs) = split_signer_info(&parts.signer_infos[0]).unwrap();
+        attrs.iter().map(|a| a.raw.to_vec()).collect()
+    }
+
+    /// A placeholder attribute `{ 1.2.3.<last>, SET { OCTET STRING [value_len] } }`.
+    fn test_attribute(last: u8, value_len: usize) -> Vec<u8> {
+        let mut body = vec![0x06, 0x03, 0x2A, 0x03, last];
+        body.extend(der_tlv(0x31, &der_tlv(0x04, &vec![0xAB; value_len])));
+        der_tlv(0x30, &body)
+    }
+
+    /// `pe` (whose certificate table ends the file) with a second PKCS#7 entry holding `body`.
+    fn with_second_entry(pe: &[u8], body: &[u8]) -> Vec<u8> {
+        let layout = pe_layout(pe).unwrap();
+        assert_eq!(layout.cert_offset + layout.cert_size, pe.len());
+        let (entries, _) = cert_entries(pe, &layout).unwrap();
+        let mut table = Vec::new();
+        push_rewritten_entry(&mut table, &entries[0], body).unwrap();
+        let mut out = pe.to_vec();
+        out.extend_from_slice(&table);
+        let cert_offset = u32::try_from(layout.cert_offset).unwrap();
+        write_security_dir(
+            &mut out,
+            &layout,
+            cert_offset,
+            layout.cert_size + table.len(),
+        )
+        .unwrap();
+        out
+    }
+
+    #[test]
+    fn pe_layout_requires_a_security_directory_inside_the_optional_header() {
+        let Some(pe) = workspace_fixture("generated-unsigned/pe/tiny64-pe-alias.exe") else {
+            return;
+        };
+        pe_layout(&pe).unwrap();
+        let pe_offset = read_u32(&pe, 0x3C).unwrap() as usize;
+        let optional = pe_offset + 24;
+        let data_dirs = optional
+            + if read_u16(&pe, optional) == Some(0x20B) {
+                112
+            } else {
+                96
+            };
+
+        // NumberOfRvaAndSizes = 4: the "security entry" would be section table bytes.
+        let mut few_dirs = pe.clone();
+        few_dirs[data_dirs - 4..data_dirs].copy_from_slice(&4u32.to_le_bytes());
+        assert!(err_text(pe_layout(&few_dirs)).contains("no security data directory"));
+        let key = crate::signing::WebSignSigningKey::from_seed(&[1; 32]);
+        assert!(crate::signing::sign_pe_websign(few_dirs, &key, "example.com").is_err());
+
+        // SizeOfOptionalHeader one byte short of the security entry, then exactly enough.
+        let needed = u16::try_from(data_dirs + 5 * 8 - optional).unwrap();
+        let mut short = pe.clone();
+        short[pe_offset + 20..pe_offset + 22].copy_from_slice(&(needed - 1).to_le_bytes());
+        assert!(err_text(pe_layout(&short)).contains("no security data directory"));
+        short[pe_offset + 20..pe_offset + 22].copy_from_slice(&needed.to_le_bytes());
+        pe_layout(&short).unwrap();
+
+        // An e_lfanew near u32::MAX is an error, not an overflow.
+        let mut far = pe.clone();
+        far[0x3C..0x40].copy_from_slice(&0xFFFF_FFF0u32.to_le_bytes());
+        assert!(err_text(pe_layout(&far)).contains("missing PE signature"));
+    }
+
+    #[test]
+    fn attribute_is_inserted_in_der_set_order_and_removal_restores_the_input() {
+        let Some(pe) = workspace_fixture("generated-signed/pe/tiny64-pe-alias.exe") else {
+            return;
+        };
+        let pkcs7 = first_entry_body(&pe);
+        let small = test_attribute(1, 4); // 30 0c ... sorts before 30 82 01 74 (WebSign)
+        let big = test_attribute(2, 2000); // 30 82 07 ... sorts after it
+        let websign = websign_attribute_der(&sample_payload());
+        assert!(der_set_order(&small, &websign).is_lt());
+        assert!(der_set_order(&websign, &big).is_lt());
+
+        let sorted = with_unsigned_attrs(&pkcs7, &[&small, &big]);
+        let embedded = embed_payload_in_pkcs7(&sorted, &sample_payload()).unwrap();
+        assert_eq!(
+            unsigned_attrs(&embedded),
+            [small.clone(), websign.clone(), big.clone()]
+        );
+        assert_eq!(
+            payload_from_pkcs7(&embedded)
+                .unwrap()
+                .unwrap()
+                .to_bytes()
+                .unwrap(),
+            sample_payload()
+        );
+        assert_eq!(
+            strip_websign_from_pkcs7(&embedded).unwrap().unwrap(),
+            sorted
+        );
+
+        // Re-embedding replaces the attribute and keeps the position.
+        let mut other = sample_payload();
+        other[0] = 9;
+        let again = embed_payload_in_pkcs7(&embedded, &other).unwrap();
+        assert_eq!(
+            unsigned_attrs(&again),
+            [small.clone(), websign_attribute_der(&other), big.clone()]
+        );
+
+        // Unsorted input: the others keep their order, so removal still restores it exactly.
+        let unsorted = with_unsigned_attrs(&pkcs7, &[&big, &small]);
+        let embedded = embed_payload_in_pkcs7(&unsorted, &sample_payload()).unwrap();
+        assert_eq!(unsigned_attrs(&embedded), [websign, big, small]);
+        assert_eq!(
+            strip_websign_from_pkcs7(&embedded).unwrap().unwrap(),
+            unsorted
+        );
+    }
+
+    #[test]
+    fn only_the_first_signed_data_entry_carries_the_attribute() {
+        let Some(pe) = workspace_fixture("generated-signed/pe/tiny64-pe-alias.exe") else {
+            return;
+        };
+        let pkcs7 = first_entry_body(&pe);
+        let clean = with_second_entry(&pe, &pkcs7);
+        assert!(extract_pe_websign(&clean).unwrap().is_none());
+
+        // A WebSign attribute in a later signature is not a valid carrier.
+        let stray = embed_payload_in_pkcs7(&pkcs7, &sample_payload()).unwrap();
+        let tampered = with_second_entry(&pe, &stray);
+        assert!(
+            err_text(extract_pe_websign(&tampered))
+                .contains("outside the first Authenticode signature")
+        );
+
+        // Removal strips it; signing replaces it with the payload in the first signature.
+        assert_eq!(remove_pe_websign(&tampered).unwrap(), (clean.clone(), true));
+        let key = crate::signing::WebSignSigningKey::from_seed(&[2; 32]);
+        let signed = crate::signing::sign_pe_websign(tampered, &key, "example.com").unwrap();
+        let bodies = entry_bodies(&signed.image);
+        assert!(pkcs7_has_websign_attribute(&bodies[0]));
+        assert_eq!(bodies[1], pkcs7);
+        let extracted = extract_pe_websign(&signed.image).unwrap().unwrap();
+        assert_eq!(extracted.carrier, WebSignCarrier::Pkcs7Attribute);
+        assert_eq!(remove_pe_websign(&signed.image).unwrap(), (clean, true));
+    }
+
+    #[test]
+    fn websign_attribute_must_be_der() {
+        let Some(pe) = workspace_fixture("generated-signed/pe/tiny64-pe-alias.exe") else {
+            return;
+        };
+        let pkcs7 = first_entry_body(&pe);
+        let payload = sample_payload();
+        let attribute = |value: &[u8]| {
+            let mut body = WEBSIGN_ATTRIBUTE_OID_DER.to_vec();
+            body.extend(der_tlv(0x31, value));
+            der_tlv(0x30, &body)
+        };
+        let carried = |attr: &[u8]| payload_from_pkcs7(&with_unsigned_attrs(&pkcs7, &[attr]));
+        let octets = der_tlv(0x04, &payload);
+
+        assert_eq!(
+            carried(&attribute(&octets))
+                .unwrap()
+                .unwrap()
+                .to_bytes()
+                .unwrap(),
+            payload
+        );
+        // A constructed wrapper is accepted, but only around exactly one OCTET STRING.
+        assert!(
+            carried(&attribute(&der_tlv(0xA0, &octets)))
+                .unwrap()
+                .is_some()
+        );
+        let mut trailing = octets.clone();
+        trailing.extend_from_slice(&[0x05, 0x00]);
+        assert!(
+            err_text(carried(&attribute(&der_tlv(0xA0, &trailing))))
+                .contains("not an OCTET STRING")
+        );
+        // Non-minimal length (0x83 00 01 60 for 352).
+        let mut long_form = vec![0x04, 0x83, 0x00, 0x01, 0x60];
+        long_form.extend_from_slice(&payload);
+        assert!(err_text(carried(&attribute(&long_form))).contains("not DER encoded"));
+    }
+
+    #[test]
+    fn public_keys_must_be_canonical_curve_points() {
+        let valid = crate::signing::WebSignSigningKey::from_seed(&[7; 32]).public_key();
+        assert!(is_valid_ed25519_public_key(&valid));
+
+        // y = p (non-canonical 0): dalek's decompression alone accepts it.
+        let mut y_is_p = [0xFF; 32];
+        y_is_p[0] = 0xED;
+        y_is_p[31] = 0x7F;
+        assert!(VerifyingKey::from_bytes(&y_is_p).is_ok());
+        assert!(!is_valid_ed25519_public_key(&y_is_p));
+        let mut zero = [0u8; 32];
+        assert!(is_valid_ed25519_public_key(&zero));
+
+        // x = 0 with the sign bit set (y = 1 and y = p - 1).
+        zero[0] = 1;
+        assert!(is_valid_ed25519_public_key(&zero));
+        zero[31] = 0x80;
+        assert!(VerifyingKey::from_bytes(&zero).is_ok());
+        assert!(!is_valid_ed25519_public_key(&zero));
+        let mut minus_one = [0xFF; 32];
+        minus_one[0] = 0xEC;
+        assert!(!is_valid_ed25519_public_key(&minus_one));
+        minus_one[31] = 0x7F;
+        assert!(is_valid_ed25519_public_key(&minus_one));
+
+        // Off the curve: rejected by JWK parsing, with the RFC 7638 kid otherwise correct.
+        let off_curve = (2u8..)
+            .map(|y| {
+                let mut key = [0u8; 32];
+                key[0] = y;
+                key
+            })
+            .find(|k| VerifyingKey::from_bytes(k).is_err())
+            .unwrap();
+        assert!(!is_valid_ed25519_public_key(&off_curve));
+        let jwk = serde_json::json!({
+            "kty": "OKP",
+            "crv": "Ed25519",
+            "x": base64url_encode(&off_curve),
+            "kid": jwk_thumbprint_b64(&off_curve),
+        });
+        let error = err_text(parse_jwk_object(jwk.as_object().unwrap(), &[]));
+        assert_eq!(error, "JWK x is not a valid Ed25519 public key");
     }
 }

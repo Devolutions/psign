@@ -132,6 +132,11 @@ internal static class WebSignCommands
                     throw new PsignException("websign-sign: --ephemeral and --public-output must be used together");
                 }
 
+                if (publicOutput is not null && string.Equals(publicOutput, target, StringComparison.Ordinal))
+                {
+                    throw new PsignException("websign-sign: --public-output must differ from the signed PE path");
+                }
+
                 string keyDomain;
                 try
                 {
@@ -166,17 +171,21 @@ internal static class WebSignCommands
                 }
 
                 WebSignSignedPe signed;
+                string publicJwk;
                 using (key)
                 {
                     var pe = Output.ReadFile(path);
                     signed = PeCommands.Wrap("websign-sign", () => WebSignSigner.SignPe(pe, key, keyDomain));
-                    if (publicOutput is not null)
-                    {
-                        Output.WriteFile(publicOutput, Encoding.UTF8.GetBytes(key.PublicJwk.ToJson()));
-                    }
+                    publicJwk = key.PublicJwk.ToJson();
                 }
 
+                // Signed PE first: a failed write must not leave a published-looking key for no file.
                 Output.WriteFile(target, signed.Image);
+                if (publicOutput is not null)
+                {
+                    Output.WriteFile(publicOutput, Encoding.UTF8.GetBytes(publicJwk));
+                }
+
                 Output.Line($"kid: {signed.Payload.KidB64}");
                 Output.Line($"key_domain: {signed.Payload.KeyDomain}");
                 Output.Line($"webkey_url: {WebSignFormat.WebKeyUrl(signed.Payload.KeyDomain, signed.Payload.KidB64)}");

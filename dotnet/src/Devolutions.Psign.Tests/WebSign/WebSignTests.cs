@@ -315,7 +315,124 @@ public class WebSignTests
         Assert.Throws<PsignException>(() => WebSignSigner.SignPe(Fixtures.Bytes(UnsignedPe), key, "10.0.0.1"));
     }
 
+    [Fact]
+    public void LayoutRequiresASecurityDirectoryInsideTheOptionalHeader()
+    {
+        var pe = Fixtures.Bytes(UnsignedPe);
+        WebSignFormat.Layout(pe);
+        var (peOffset, optional, dataDirs) = WebSignTestPe.HeaderOffsets(pe);
+
+        // NumberOfRvaAndSizes = 4: the "security entry" would be section table bytes.
+        var fewDirs = WebSignTestPe.Patched(pe, dataDirs - 4, 4, 4);
+        Assert.Contains("no security data directory", Assert.Throws<PsignException>(() => WebSignFormat.Layout(fewDirs)).Message, StringComparison.Ordinal);
+        using var key = TestKey();
+        Assert.Throws<PsignException>(() => WebSignSigner.SignPe(fewDirs, key, "example.com"));
+
+        // SizeOfOptionalHeader one byte short of the security entry, then exactly enough.
+        uint needed = (uint)(dataDirs + (5 * 8) - optional);
+        var shortHeader = WebSignTestPe.Patched(pe, peOffset + 20, needed - 1, 2);
+        Assert.Contains("no security data directory", Assert.Throws<PsignException>(() => WebSignFormat.Layout(shortHeader)).Message, StringComparison.Ordinal);
+        WebSignFormat.Layout(WebSignTestPe.Patched(pe, peOffset + 20, needed, 2));
+
+        // An e_lfanew near uint.MaxValue is an error, not an overflow.
+        var far = WebSignTestPe.Patched(pe, 0x3C, 0xFFFF_FFF0, 4);
+        Assert.Contains("missing PE signature", Assert.Throws<PsignException>(() => WebSignFormat.Layout(far)).Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void AttributeIsInsertedInDerSetOrderAndRemovalRestoresTheInput()
+    {
+        var pe = Fixtures.Bytes(AuthenticodePe);
+        var pkcs7 = WebSignTestPe.EntryBodies(pe)[0];
+        var small = WebSignTestPe.TestAttribute(1, 4); // 30 0c ... sorts before 30 82 01 74 (WebSign)
+        var big = WebSignTestPe.TestAttribute(2, 2000); // 30 82 07 ... sorts after it
+        var payload = WebSignTestPe.SamplePayload();
+        var websign = WebSignFormat.AttributeDer(payload);
+
+        var sorted = WebSignTestPe.WithUnsignedAttrs(pkcs7, small, big);
+        var embedded = WebSignFormat.EmbedPayloadInPkcs7(sorted, payload);
+        Assert.Equal([small, websign, big], WebSignTestPe.UnsignedAttrs(embedded));
+
+        // Re-embedding replaces the attribute and keeps the position.
+        var other = (byte[])payload.Clone();
+        other[0] = 9;
+        Assert.Equal([small, WebSignFormat.AttributeDer(other), big], WebSignTestPe.UnsignedAttrs(WebSignFormat.EmbedPayloadInPkcs7(embedded, other)));
+
+        // Through a PE: sign, then remove restores the input byte for byte (sorted or not).
+        using var key = TestKey();
+        foreach (var attrs in new[] { new[] { small, big }, new[] { big, small } })
+        {
+            var input = WebSignTestPe.WithPkcs7Entries(pe, WebSignTestPe.WithUnsignedAttrs(pkcs7, attrs));
+            var signed = WebSignSigner.SignPe(input, key, "example.com").Image;
+            var attribute = WebSignFormat.AttributeDer(WebSignFormat.Extract(signed)!.Payload.ToBytes());
+            List<byte[]> expected = attrs[0] == small ? [small, attribute, big] : [attribute, big, small];
+            Assert.Equal(expected, WebSignTestPe.UnsignedAttrs(WebSignTestPe.EntryBodies(signed)[0]));
+            AssertRemoved(input, signed);
+        }
+    }
+
+    private static void AssertRemoved(byte[] expected, byte[] signed)
+    {
+        var (image, removed) = WebSignFormat.Remove(signed);
+        Assert.True(removed);
+        Assert.Equal(expected, image);
+    }
+
+    [Fact]
+    public void OnlyTheFirstSignedDataEntryCarriesTheAttribute()
+    {
+        var pe = Fixtures.Bytes(AuthenticodePe);
+        var pkcs7 = WebSignTestPe.EntryBodies(pe)[0];
+        var clean = WebSignTestPe.WithPkcs7Entries(pe, pkcs7, pkcs7);
+        Assert.Null(WebSignFormat.Extract(clean));
+
+        // A WebSign attribute in a later signature is not a valid carrier.
+        var tampered = WebSignTestPe.WithPkcs7Entries(pe, pkcs7, WebSignFormat.EmbedPayloadInPkcs7(pkcs7, WebSignTestPe.SamplePayload()));
+        var error = Assert.Throws<PsignException>(() => WebSignFormat.Extract(tampered));
+        Assert.Contains("outside the first Authenticode signature", error.Message, StringComparison.Ordinal);
+
+        // Removal strips it; signing replaces it with the payload in the first signature.
+        AssertRemoved(clean, tampered);
+        using var key = TestKey();
+        var signed = WebSignSigner.SignPe(tampered, key, "example.com").Image;
+        Assert.Equal(pkcs7, WebSignTestPe.EntryBodies(signed)[1]);
+        Assert.Equal(WebSignCarrier.Pkcs7Attribute, WebSignFormat.Verify(signed, key.PublicKey).Extracted.Carrier);
+        AssertRemoved(clean, signed);
+    }
+
+    [Fact]
+    public void WebSignAttributeMustBeDer()
+    {
+        var pe = Fixtures.Bytes(AuthenticodePe);
+        var pkcs7 = WebSignTestPe.EntryBodies(pe)[0];
+        var payload = WebSignTestPe.SamplePayload();
+        static byte[] Tlv(byte tag, byte[] content) => [tag, .. Devolutions.Psign.Core.Asn1.Der.EncodeLength(content.Length), .. content];
+        byte[] Attribute(byte[] value) => Tlv(0x30, [.. WebSignFormat.AttributeOidDer, .. Tlv(0x31, value)]);
+        ExtractedWebSign? Carried(byte[] attr) =>
+            WebSignFormat.Extract(WebSignTestPe.WithPkcs7Entries(pe, WebSignTestPe.WithUnsignedAttrs(pkcs7, attr)));
+        var octets = Tlv(0x04, payload);
+
+        Assert.Equal(payload, Carried(Attribute(octets))!.Payload.ToBytes());
+
+        // A constructed wrapper is accepted, but only around exactly one OCTET STRING.
+        Assert.NotNull(Carried(Attribute(Tlv(0xA0, octets))));
+        var trailing = Assert.Throws<PsignException>(() => Carried(Attribute(Tlv(0xA0, [.. octets, 0x05, 0x00]))));
+        Assert.Contains("not an OCTET STRING", trailing.Message, StringComparison.Ordinal);
+
+        // Non-minimal length (0x83 00 01 60 for 352).
+        var longForm = Assert.Throws<PsignException>(() => Carried(Attribute([0x04, 0x83, 0x00, 0x01, 0x60, .. payload])));
+        Assert.Contains("not DER encoded", longForm.Message, StringComparison.Ordinal);
+    }
+
     // ----- keys and records
+
+    [Fact]
+    public void JwkRejectsAPublicKeyOffTheCurve()
+    {
+        var x = WebSignTestPe.OffCurvePublicKey();
+        var json = $"{{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"{WebSignFormat.Base64UrlEncode(x)}\",\"kid\":\"{WebSignFormat.JwkThumbprintB64(x)}\"}}";
+        Assert.Equal("JWK x is not a valid Ed25519 public key", Assert.Throws<PsignException>(() => WebSignFormat.ParsePublicJwk(json)).Message);
+    }
 
     [Fact]
     public void Rfc8037PrivateJwk()

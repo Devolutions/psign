@@ -159,13 +159,15 @@ public static class WebSignSigner
         using var request = new HttpRequestMessage(HttpMethod.Get, url);
         request.Headers.Accept.ParseAdd("application/json");
         request.Headers.UserAgent.ParseAdd("psign");
+        // HttpClient.Timeout stops at the response headers; this deadline also bounds the body read.
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         HttpResponseMessage response;
         try
         {
             // Async send blocked on: injected handlers (tests, proxies) need not implement the synchronous Send path.
-            response = client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead).GetAwaiter().GetResult();
+            response = client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token).GetAwaiter().GetResult();
         }
-        catch (Exception e) when (e is HttpRequestException or TaskCanceledException or InvalidOperationException)
+        catch (Exception e) when (e is HttpRequestException or OperationCanceledException or InvalidOperationException)
         {
             throw new PsignException($"fetch key record {url}", e);
         }
@@ -175,11 +177,11 @@ public static class WebSignSigner
             byte[] body;
             try
             {
-                using var stream = response.Content.ReadAsStream();
+                using var stream = response.Content.ReadAsStreamAsync(deadline.Token).GetAwaiter().GetResult();
                 using var buffer = new MemoryStream();
                 var chunk = new byte[8192];
                 int read;
-                while ((read = stream.Read(chunk, 0, chunk.Length)) > 0)
+                while ((read = stream.ReadAsync(chunk, deadline.Token).AsTask().GetAwaiter().GetResult()) > 0)
                 {
                     buffer.Write(chunk, 0, read);
                     if (buffer.Length > WebKeyMaxBytes)
@@ -190,12 +192,15 @@ public static class WebSignSigner
 
                 body = buffer.ToArray();
             }
-            catch (IOException e)
+            catch (Exception e) when (e is IOException or HttpRequestException or OperationCanceledException)
             {
                 throw new PsignException($"read key record {url}", e);
             }
 
-            var contentType = response.Content.Headers.ContentType?.ToString();
+            // The raw header, like Rust: the typed ContentType is null when a parameter fails to parse.
+            var contentType = response.Content.Headers.NonValidated.TryGetValues("Content-Type", out var values)
+                ? values.FirstOrDefault()
+                : null;
             try
             {
                 return WebSignFormat.InterpretWebKeyResponse((int)response.StatusCode, contentType, body, kid);
