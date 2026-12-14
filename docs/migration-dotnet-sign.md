@@ -111,7 +111,7 @@ The `Set-PsignSignature` and `Get-PsignSignature` cmdlets provide a PowerShell-n
 
 | Extension | Signing method |
 |-----------|---------------|
-| `.dll`, `.exe`, `.sys`, `.efi`, `.winmd` | PE Authenticode (portable digest + CMS) |
+| `.dll`, `.exe`, `.com` (PE only), `.sys`, `.efi`, `.winmd` | PE Authenticode (portable digest + CMS) |
 | `.ps1`, `.psm1`, `.psd1`, `.ps1xml`, `.psc1`, `.cdxml`, `.mof` | PowerShell script signature block |
 | `.nupkg`, `.snupkg` | NuGet package-native CMS (`.signature.p7s`) |
 | `.vsix` | VSIX OPC XMLDSig |

@@ -23,7 +23,7 @@ pub enum CodeSignFormat {
     PowerShellModule,
     /// `.psd1`
     PowerShellManifest,
-    /// `.exe`, `.dll`, `.sys`, … — PE `WIN_CERTIFICATE` embedding.
+    /// `.exe`, PE-format `.com`, `.dll`, `.sys`, … — PE `WIN_CERTIFICATE` embedding.
     PortableExecutable,
     /// `.winmd` — Windows metadata (CLI assembly); PE-based container, OS Authenticode SIP.
     WindowsMetadata,
@@ -56,7 +56,7 @@ pub fn detect(path: &Path) -> CodeSignFormat {
         "ps1" => CodeSignFormat::PowerShellScript,
         "psm1" => CodeSignFormat::PowerShellModule,
         "psd1" => CodeSignFormat::PowerShellManifest,
-        "exe" | "dll" | "sys" | "ocx" | "scr" | "cpl" | "efi" | "mui" => {
+        "exe" | "com" | "dll" | "sys" | "ocx" | "scr" | "cpl" | "efi" | "mui" => {
             CodeSignFormat::PortableExecutable
         }
         "winmd" => CodeSignFormat::WindowsMetadata,

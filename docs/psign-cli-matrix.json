@@ -198,8 +198,8 @@
       "parity": "`scripts/run-parity-diff.ps1`: `.ps1` — `sign_ps1_*`, `verify_ps1_*`, `artifact_verify_ps1_print_description_match` (`/d` `/du` + `verify /v /d` vs `--print-description`; shares `$parityDesc`/`$parityUrl` with PE). `.psm1` / `.psd1` — same plus `artifact_verify_psm1_print_description_match`, `artifact_verify_psd1_print_description_match`. Fixtures under `tests/fixtures/` or env overrides `PSIGN_PS1_UNSIGNED_FIXTURE`, `_PSM1_`, `_PSD1_`. Exact SHA256 when PKCS#7 matches native; else `artifact_semantic_match` if both `/pa` verify succeed."
     },
     {
-      "extensions": [".exe", ".dll", ".sys", ".ocx", ".efi", ".scr", ".cpl", ".mui"],
-      "windows_mechanism": "PE Authenticode (`WIN_CERTIFICATE`); SIP resolves from PE metadata.",
+      "extensions": [".exe", ".com", ".dll", ".sys", ".ocx", ".efi", ".scr", ".cpl", ".mui"],
+      "windows_mechanism": "PE Authenticode (`WIN_CERTIFICATE`); SIP resolves from PE metadata. `.com` requires a Windows PE image, not a legacy DOS binary.",
       "rust_path": "Same Win32 SIP delegation as native; optional experimental `--rust-sip pe` post-sign digest gate (`crates/psign-sip-digest`, re-exported under `sip_rust`).",
       "parity": "`run-parity-diff.ps1` `sign_pe_fixture_sha256_match_native` / `verify_pe_fixture_pa_exit_match` on `PSIGN_UNSIGNED_FIXTURE` (two-copy sign + SHA256 or verify-valid semantic match); plus `artifact_sign_two_pe_exit_parity` and semantic verify scenarios."
     },

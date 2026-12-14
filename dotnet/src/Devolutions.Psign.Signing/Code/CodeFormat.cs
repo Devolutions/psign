@@ -89,7 +89,7 @@ public static class CodeFormats
 
     private static CodeFormat FromExtension(string ext) => ext switch
     {
-        "exe" or "dll" or "sys" or "ocx" or "efi" or "scr" or "cpl" or "mui" => CodeFormat.Pe,
+        "exe" or "com" or "dll" or "sys" or "ocx" or "efi" or "scr" or "cpl" or "mui" => CodeFormat.Pe,
         "winmd" => CodeFormat.Winmd,
         "cab" => CodeFormat.Cab,
         "msi" => CodeFormat.Msi,

@@ -291,6 +291,22 @@ public class TopLevelSignTests : IClassFixture<SigningCliPki>
     }
 
     [Fact]
+    public void PortablePfxSignsUppercaseComPeWithThePfxIdentity()
+    {
+        using var dir = new TempDir();
+        var target = dir.File("launcher.COM");
+        File.Copy(Fixtures.Path("pe-authenticode-upstream/tiny32.efi"), target);
+
+        var result = CliHarness.RunManaged("--mode", "portable", "sign", "--pfx", _pki.LeafPfx, "--password", SigningCliPki.PfxPassword, "--fd", "sha256", target);
+
+        Assert.True(result.ExitCode == 0, result.Stderr);
+        var signed = File.ReadAllBytes(target);
+        PeAuthenticode.VerifyDigestConsistency(signed);
+        var signature = CmsSignedData.Parse(PeAuthenticode.FirstPkcs7(signed));
+        Assert.Contains(signature.Certificates!, cert => cert.AsSpan().SequenceEqual(_pki.LeafDer));
+    }
+
+    [Fact]
     public void PfxSignsCabAndPowerShellFromInputFileListInParallel()
     {
         using var dir = new TempDir();

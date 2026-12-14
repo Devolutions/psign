@@ -14,6 +14,7 @@ internal static class PortableModuleFiles
     {
         ".dll",
         ".exe",
+        ".com",
         ".nupkg",
         ".snupkg",
         ".vsix",
