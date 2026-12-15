@@ -269,6 +269,24 @@ Describe 'Portable PowerShell package-native coverage' {
     }
 
     Context 'Directory recursion covers newly signable PowerShell module neighbors' {
+    It 'signs and inspects a nested PE with an uppercase COM extension' {
+        $moduleRoot = Join-Path $script:TempRoot 'PortableModuleWithCom'
+        $privateRoot = Join-Path $moduleRoot 'Private'
+        New-Item -ItemType Directory -Force -Path $privateRoot | Out-Null
+        $target = Join-Path $privateRoot 'launcher.COM'
+        Copy-Item -LiteralPath (Join-Path $script:RepoRoot 'tests\fixtures\pe-authenticode-upstream\tiny32.efi') -Destination $target
+
+        $signed = @(Set-PsignSignature -LiteralPath $moduleRoot -CertificatePath $script:Signing.CertificatePath -PrivateKeyPath $script:Signing.PrivateKeyPath)
+        $signed.Count | Should -Be 1
+        $signed[0].Path | Should -BeExactly $target
+        $signed[0].Status | Should -Be 'Valid'
+
+        $inspected = @(Get-PsignSignature -LiteralPath $moduleRoot)
+        $inspected.Count | Should -Be 1
+        $inspected[0].Path | Should -BeExactly $target
+        $inspected[0].Status | Should -Be 'Valid'
+    }
+
     It 'recurses into package-native and ClickOnce files in a module tree' {
         $moduleRoot = Join-Path $script:TempRoot 'PortableModuleWithPackages'
         $privateRoot = Join-Path $moduleRoot 'Private'

@@ -362,7 +362,7 @@ internal sealed class CodeExecutor
         return name.EndsWith(".deploy", StringComparison.Ordinal) ? name[..^".deploy".Length] : null;
     }
 
-    private static bool IsPeLikeExtension(string ext) => ext is "exe" or "dll" or "sys" or "ocx" or "efi" or "scr" or "cpl" or "mui" or "winmd";
+    private static bool IsPeLikeExtension(string ext) => ext is "exe" or "com" or "dll" or "sys" or "ocx" or "efi" or "scr" or "cpl" or "mui" or "winmd";
 
     /// <summary>Rust <c>sign_pe_bytes</c>.</summary>
     private byte[] SignPeBytes(byte[] input, string label, bool skipSigned)

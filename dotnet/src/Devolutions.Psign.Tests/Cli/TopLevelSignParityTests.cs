@@ -698,6 +698,7 @@ public partial class TopLevelSignParityTests : IClassFixture<SigningCliPki>
         var mock = new ArtifactSigningMock(_pki);
         using var server = new LocalHttpServer(mock.Handle);
         using var ws = new Workspace(UnsignedPeDll, UnsignedCab, UnsignedMsi, UnsignedPsd1, UnsignedMsix, UnsignedZip);
+        ws.Add("launcher.COM", Fixtures.Bytes(UnsignedPeDll));
         string[] options =
         [
             "--artifact-signing-endpoint-base-url", server.BaseUrl, "--artifact-signing-account-name", "acct",
@@ -705,11 +706,11 @@ public partial class TopLevelSignParityTests : IClassFixture<SigningCliPki>
         ];
 
         // PE / CAB / MSI route through the in-process portable sign-* commands, scripts / MSIX through portable-core.
-        var (asBatch, _) = Same(ws, d => ["sign", .. options, "--mdop", "1", "--coe", In(d, "tiny64-pe-alias.dll"), In(d, "sample.cab"), In(d, "tiny.msi"), In(d, "unsigned-sample.psd1"), In(d, "sample.msix"), In(d, "sample.zip")]);
+        var (asBatch, _) = Same(ws, d => ["sign", .. options, "--mdop", "1", "--coe", In(d, "tiny64-pe-alias.dll"), In(d, "launcher.COM"), In(d, "sample.cab"), In(d, "tiny.msi"), In(d, "unsigned-sample.psd1"), In(d, "sample.msix"), In(d, "sample.zip")]);
         Assert.Equal(1, asBatch.ExitCode);
-        Assert.Equal(5, Regex.Count(asBatch.Stdout, "^artifact_signing_profile=prof$", RegexOptions.Multiline));
+        Assert.Equal(6, Regex.Count(asBatch.Stdout, "^artifact_signing_profile=prof$", RegexOptions.Multiline));
         Same(ws, d => ["sign", .. options, "--mdop", "1", "--as", In(d, "tiny64-pe-alias.dll"), In(d, "sample.cab")]);
-        Same(ws, d => ["sign", .. options, "--skip-signed", "--mdop", "1", In(d, "tiny64-pe-alias.dll"), In(d, "sample.cab")]);
+        Same(ws, d => ["sign", .. options, "--skip-signed", "--mdop", "1", In(d, "tiny64-pe-alias.dll"), In(d, "launcher.COM"), In(d, "sample.cab")]);
 
         var metadata = Path.Combine(ws.Scratch, "metadata.json");
         File.WriteAllText(metadata, $"{{\"Endpoint\":\"{server.BaseUrl}\",\"CodeSigningAccountName\":\"acct\",\"CertificateProfileName\":\"prof\",\"CorrelationId\":\"corr-1\"}}");

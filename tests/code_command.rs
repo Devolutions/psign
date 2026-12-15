@@ -560,6 +560,83 @@ fn code_signs_pe_with_artifact_signing_identity() {
 }
 
 #[test]
+#[cfg(all(feature = "timestamp-server", feature = "artifact-signing-rest"))]
+fn portable_sign_artifact_signing_signs_and_skips_uppercase_com_pe() {
+    let temp = tempfile::tempdir().unwrap();
+    let target = temp.path().join("launcher.COM");
+    std::fs::write(
+        &target,
+        include_bytes!("fixtures/pe-authenticode-upstream/tiny32.efi"),
+    )
+    .unwrap();
+    let (mut guard, endpoint) = spawn_artifact_signing_server(2);
+    let args = portable_artifact_sign_args(&endpoint);
+
+    psign()
+        .args(args)
+        .arg(&target)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("artifact_signing_profile=profile"));
+    let status = guard.0.wait().expect("server exit");
+    assert!(status.success(), "server failed with {status}");
+
+    psign()
+        .args(["portable", "verify-pe"])
+        .arg(&target)
+        .assert()
+        .success();
+
+    // The mock has already exited: skipping must not contact the signing backend.
+    let signed = std::fs::read(&target).unwrap();
+    psign()
+        .args(args)
+        .arg("--skip-signed")
+        .arg(&target)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Skipped (already signed):"));
+    assert_eq!(std::fs::read(&target).unwrap(), signed);
+}
+
+#[test]
+#[cfg(feature = "artifact-signing-rest")]
+fn portable_sign_artifact_signing_rejects_flat_com_at_pe_parser() {
+    let temp = tempfile::tempdir().unwrap();
+    let target = temp.path().join("legacy.com");
+    // A flat .com has no PE headers; do not generate or run executable test code.
+    let flat = b"flat fixture data without a DOS stub, long enough to reach PE magic validation";
+    std::fs::write(&target, flat).unwrap();
+
+    psign()
+        .args(portable_artifact_sign_args("http://127.0.0.1:0"))
+        .arg(&target)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("missing MZ DOS stub"));
+    assert_eq!(std::fs::read(&target).unwrap(), flat);
+}
+
+#[cfg(feature = "artifact-signing-rest")]
+fn portable_artifact_sign_args(endpoint: &str) -> [&str; 13] {
+    [
+        "--mode",
+        "portable",
+        "sign",
+        "--fd",
+        "sha256",
+        "--artifact-signing-endpoint",
+        endpoint,
+        "--artifact-signing-account-name",
+        "acct",
+        "--artifact-signing-profile-name",
+        "profile",
+        "--artifact-signing-access-token",
+        "test-token",
+    ]
+}
+
+#[test]
 fn code_skip_signed_copies_already_signed_pe() {
     let temp = tempfile::tempdir().unwrap();
     let base = temp.path();
@@ -1002,42 +1079,82 @@ fn code_signs_nested_appinstaller_inside_generic_zip() {
 }
 
 #[test]
-fn code_signs_clickonce_deploy_pe_payload_with_local_cert_key() {
+fn code_signs_com_pe_entry_inside_generic_zip() {
     let temp = tempfile::tempdir().unwrap();
     let base = temp.path();
-    let input = base.join("app.exe.deploy");
-    let output = base.join("app.signed.exe.deploy");
+    let input = base.join("bundle.zip");
+    let output = base.join("signed-bundle.zip");
     let cert = base.join("signer.der");
     let key = base.join("signer.pkcs8");
     write_test_rsa_cert_key(&cert, &key);
-    std::fs::copy(
-        repo_root().join("tests/fixtures/pe-authenticode-upstream/tiny32.efi"),
+    let entry = "tools/launcher.com";
+    write_zip(
         &input,
-    )
-    .unwrap();
+        &[(
+            entry,
+            include_bytes!("fixtures/pe-authenticode-upstream/tiny32.efi"),
+        )],
+    );
 
-    let mut cmd = psign();
-    cmd.args(["code", "--base-directory"])
+    psign()
+        .args(["code", "--base-directory"])
         .arg(base)
-        .args([
-            "--cert",
-            cert.to_str().unwrap(),
-            "--key",
-            key.to_str().unwrap(),
-            "--output",
-        ])
+        .arg("--cert")
+        .arg(&cert)
+        .arg("--key")
+        .arg(&key)
+        .arg("--output")
         .arg(&output)
-        .arg("app.exe.deploy");
-    cmd.assert()
-        .success()
-        .stdout(predicate::str::contains("ClickOnce .deploy payload"));
-
-    let mut verify = psign();
-    verify
-        .args(["portable", "verify-pe"])
-        .arg(&output)
+        .arg("bundle.zip")
         .assert()
         .success();
+
+    let extracted = base.join("launcher.com");
+    extract_zip_entry(&output, entry, &extracted);
+    psign()
+        .args(["portable", "verify-pe"])
+        .arg(extracted)
+        .assert()
+        .success();
+}
+
+#[test]
+fn code_signs_clickonce_deploy_pe_payload_with_local_cert_key() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path();
+    let cert = base.join("signer.der");
+    let key = base.join("signer.pkcs8");
+    write_test_rsa_cert_key(&cert, &key);
+
+    for extension in ["exe", "com"] {
+        let input = format!("app.{extension}.deploy");
+        let output = base.join(format!("app.signed.{extension}.deploy"));
+        std::fs::copy(
+            repo_root().join("tests/fixtures/pe-authenticode-upstream/tiny32.efi"),
+            base.join(&input),
+        )
+        .unwrap();
+
+        psign()
+            .args(["code", "--base-directory"])
+            .arg(base)
+            .arg("--cert")
+            .arg(&cert)
+            .arg("--key")
+            .arg(&key)
+            .arg("--output")
+            .arg(&output)
+            .arg(input)
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("ClickOnce .deploy payload"));
+
+        psign()
+            .args(["portable", "verify-pe"])
+            .arg(output)
+            .assert()
+            .success();
+    }
 }
 
 #[test]

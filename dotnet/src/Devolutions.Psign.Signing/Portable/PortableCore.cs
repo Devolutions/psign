@@ -85,7 +85,7 @@ public static partial class PortableCore
 
         return Core.Text.RustText.ToAsciiLowercase(ext) switch
         {
-            "exe" or "dll" or "sys" or "efi" or "winmd" or "mui" or "ocx" or "scr" or "cpl" => PortableFileFormat.Pe,
+            "exe" or "com" or "dll" or "sys" or "efi" or "winmd" or "mui" or "ocx" or "scr" or "cpl" => PortableFileFormat.Pe,
             "cab" => PortableFileFormat.Cab,
             "msi" or "msp" => PortableFileFormat.Msi,
             "msix" or "appx" or "msixbundle" or "appxbundle" => PortableFileFormat.Msix,

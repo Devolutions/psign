@@ -804,7 +804,7 @@ fn target_extension_lower(target: &Path) -> String {
 }
 
 fn is_pe_winmd_extension(ext: &str) -> bool {
-    matches!(ext, "exe" | "dll" | "sys" | "ocx" | "efi" | "winmd")
+    matches!(ext, "exe" | "com" | "dll" | "sys" | "ocx" | "efi" | "winmd")
 }
 
 fn is_portable_powershell_script_extension(ext: &str) -> bool {

@@ -779,7 +779,7 @@ internal static class SignCommand
 
     private static string TargetExtensionLower(string target) => RustText.ToAsciiLowercase(RustPath.Extension(target) ?? string.Empty);
 
-    private static bool IsPeWinmdExtension(string ext) => ext is "exe" or "dll" or "sys" or "ocx" or "efi" or "winmd";
+    private static bool IsPeWinmdExtension(string ext) => ext is "exe" or "com" or "dll" or "sys" or "ocx" or "efi" or "winmd";
 
     // ------------------------------------------------------------------ per-target signing
 

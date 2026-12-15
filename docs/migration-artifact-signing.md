@@ -59,7 +59,7 @@ For credential safety, **`--endpoint`** must be an HTTPS origin below **`codesig
 
 ## Pure REST portable signing (no Microsoft client tools)
 
-For PE/WinMD, prefer the first-class portable signer instead of manually staging a digest:
+For PE/WinMD, prefer the first-class portable signer instead of manually staging a digest. A Windows PE executable named `.com` uses the same signing path as `.exe`, including with `--mode portable sign`; legacy DOS `.com` binaries are not supported. To verify the embedded signature on a `.com` file in portable mode, use `psign-tool portable verify-pe`.
 
 ```bash
 psign-tool portable sign-pe ./MyApp.exe \

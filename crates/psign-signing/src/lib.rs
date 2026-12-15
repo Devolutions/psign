@@ -1214,7 +1214,7 @@ pub fn infer_format(path: &Path) -> PortableFileFormat {
         return PortableFileFormat::Unknown;
     };
     match ext.to_ascii_lowercase().as_str() {
-        "exe" | "dll" | "sys" | "efi" | "winmd" | "mui" | "ocx" | "scr" | "cpl" => {
+        "exe" | "com" | "dll" | "sys" | "efi" | "winmd" | "mui" | "ocx" | "scr" | "cpl" => {
             PortableFileFormat::Pe
         }
         "cab" => PortableFileFormat::Cab,

@@ -1107,7 +1107,7 @@ fn clickonce_deploy_content_name(label: &str) -> Option<String> {
 fn is_pe_like_extension(ext: &str) -> bool {
     matches!(
         ext,
-        "exe" | "dll" | "sys" | "ocx" | "efi" | "scr" | "cpl" | "mui" | "winmd"
+        "exe" | "com" | "dll" | "sys" | "ocx" | "efi" | "scr" | "cpl" | "mui" | "winmd"
     )
 }
 
@@ -3122,7 +3122,9 @@ fn detect_format(path: &Path, bytes: Option<&[u8]>) -> CodeFormat {
         .map(str::to_ascii_lowercase)
         .as_deref()
     {
-        Some("exe" | "dll" | "sys" | "ocx" | "efi" | "scr" | "cpl" | "mui") => CodeFormat::Pe,
+        Some("exe" | "com" | "dll" | "sys" | "ocx" | "efi" | "scr" | "cpl" | "mui") => {
+            CodeFormat::Pe
+        }
         Some("winmd") => CodeFormat::Winmd,
         Some("cab") => CodeFormat::Cab,
         Some("msi") => CodeFormat::Msi,
